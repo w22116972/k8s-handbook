@@ -1,0 +1,36 @@
+{
+  "name": "k8s-handbook",
+  "type": "module",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Interview-oriented, visual Kubernetes internals handbook (zh-TW + English terminology).",
+  "license": "SEE LICENSE IN LICENSE",
+  "engines": {
+    "node": ">=22.23.4"
+  },
+  "scripts": {
+    "dev": "astro dev",
+    "start": "astro dev",
+    "build": "astro build",
+    "preview": "astro preview",
+    "check": "astro check",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "check:mermaid": "node scripts/validate-mermaid.mjs",
+    "validate": "npm run format:check && npm run check && npm run check:mermaid && npm run build && node scripts/validate-dist.mjs",
+    "sources": "bash scripts/fetch-sources.sh"
+  },
+  "dependencies": {
+    "@astrojs/starlight": "^0.43.2",
+    "astro": "^7.4.14",
+    "astro-mermaid": "^2.2.2",
+    "mermaid": "^12.4.1"
+  },
+  "devDependencies": {
+    "@astrojs/check": "^0.9.12",
+    "prettier": "^3.10.2",
+    "prettier-plugin-astro": "^1.1.2",
+    "starlight-links-validator": "^0.27.1",
+    "typescript": "^6.0.3"
+  }
+}

@@ -1,0 +1,483 @@
+---
+title: 情境題 · Lifecycle and Infrastructure
+description: Five lifecycle and infrastructure incident scenarios — zone-scale node failure and eviction safeguards, control plane failover in a stacked topology, a failed cluster upgrade, a PodDisruptionBudget blocking node drain, and GPU resources disappearing — with simulated evidence and progressive reveal.
+sidebar:
+  order: 6
+  label: Lifecycle and Infrastructure
+---
+
+這一頁的 5 個情境都和**變動**有關：node 消失、control plane instance 消失、版本改變、node 被排空、硬體資源改變。Kubernetes 對每一種變動都有內建的保護機制，而事故經常發生在**保護機制正確運作、但結果出乎意料**的時候。
+
+所有證據都是**模擬（simulated）**。背景知識見 [Ch.13 Reliability and lifecycle](/k8s-handbook/chapters/13-reliability-lifecycle/) 與 [Ch.16 Failure propagation](/k8s-handbook/chapters/16-troubleshooting/#failure-propagation-and-cascading-failures)。
+
+```mermaid
+stateDiagram-v2
+  accTitle: Node failure handling over time
+  accDescr: A healthy node stops renewing its Lease. After the node monitor grace period of 50 seconds the node lifecycle controller marks it Unknown, adds the unreachable taint and marks its Pods not ready so EndpointSlices drop them. After the default 300 second toleration expires, Pods are evicted, subject to per-zone rate limits that slow down or stop evictions when a large fraction of a zone is unhealthy. Controllers then create replacement Pods elsewhere, except StatefulSet Pods, which wait until the old Pod is confirmed gone.
+  [*] --> Healthy
+  Healthy --> Unknown: no Lease renew for 50s
+  Unknown --> PodsNotReady: unreachable taint, Pods Ready=False
+  PodsNotReady --> Evicting: toleration 300s expires
+  Evicting --> Evicting: rate limited per zone
+  Evicting --> Replaced: controllers create new Pods
+  Unknown --> Healthy: kubelet resumes
+  Replaced --> [*]
+```
+
+時間軸中的每一段都是一個可調的取捨：越快搬移，越容易在暫時性的網路抖動中誤判。這張圖的細節見 [Ch.06 Node status and Node leases](/k8s-handbook/chapters/06-kubelet/#node-status-and-node-leases) 與 [Ch.13 Node failure detection and eviction](/k8s-handbook/chapters/13-reliability-lifecycle/#node-failure-detection-and-eviction)。
+
+## Node failure
+
+**症狀：** 一個 zone 發生網路故障，zone b 的 30 台 node 中有 18 台變成 `NotReady`。20 分鐘後，那 18 台 node 上的 Pod 仍然顯示 `Running`（狀態未更新），沒有被驅逐，也沒有被重建到其他 zone。其他 zone 的服務因為容量不足開始過載。
+
+**相關架構：** Node lifecycle controller 依 zone 計算健康狀態：一個 zone 中 NotReady 的 node **超過 2 台且比例 ≥ `--unhealthy-zone-threshold`（預設 0.55）** 時，zone 進入 PartialDisruption，驅逐速率從 `--node-eviction-rate`（0.1 node/s）降為 `--secondary-node-eviction-rate`（0.01 node/s）；若該 zone 的 node 數不超過 `--large-cluster-size-threshold`（50），速率直接降為 **0**。所有 zone 都完全中斷時，controller 停止所有驅逐。這些規則來自 `pkg/controller/nodelifecycle`。
+
+<details class="k-reveal">
+<summary>提示：初步調查策略</summary>
+
+- 先界定範圍：一台 node、一個 zone、還是整個 cluster？「同一個 zone 大量同時失聯」是基礎設施事件，不是 Kubernetes 的問題。
+- 計算這個 zone 的 NotReady 比例，對照 eviction 的保護規則，預測 controller 會做什麼。
+- 區分「流量」與「容量」：Pod 被標成 not ready 後 EndpointSlice 會移除它們（流量已移走），但替代的 Pod 沒有被建立（容量沒有補回）。
+- kube-controller-manager 的 log 會記錄 zone 狀態的變化。
+
+</details>
+
+<details class="k-reveal">
+<summary>假設與區分證據</summary>
+
+| 假設                           | 區分證據                                                                                                                                                              |
+| ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Zone disruption 保護停止了驅逐 | Zone NotReady 比例 ≥ 0.55、zone 內 node 數 ≤ 50；KCM log 顯示 zone 進入 PartialDisruption                                                                             |
+| Controller manager 本身不可用  | 其他 zone 的 node 狀態也沒有被更新；KCM Lease 停止 → 見 [Controller Manager unavailable](/k8s-handbook/troubleshooting/control-plane/#controller-manager-unavailable) |
+| Pod 有很長的 toleration        | Pod spec 中 `unreachable` toleration 的 `tolerationSeconds` 很長或沒有設定（永遠容忍）                                                                                |
+| 驅逐了但替代 Pod 無法排程      | Pod 已被刪除，新 Pod Pending（其他 zone 容量不足、topology spread、PV node affinity）                                                                                 |
+
+</details>
+
+<details class="k-reveal">
+<summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
+
+```text title="模擬 (simulated)"
+$ kubectl get nodes -L topology.kubernetes.io/zone --no-headers | awk '{print $NF, $2}' | sort | uniq -c
+  22 zone-a Ready
+  12 zone-b Ready
+  18 zone-b NotReady
+  22 zone-c Ready
+
+$ kubectl -n kube-system logs kube-controller-manager-cp-2 | grep -i "zone" | tail -1
+I1207 09:14:03 node_lifecycle_controller.go: "Controller detected that zone is now in new state" zone="region-1:\x00:zone-b" newState="PartialDisruption"
+
+$ kubectl get endpointslices -n shop -l kubernetes.io/service-name=web -o jsonpath='{range .items[*].endpoints[*]}{.conditions.ready} {.zone}{"\n"}{end}' | sort | uniq -c
+  14 true zone-a
+  14 true zone-c
+   8 true zone-b
+  12 false zone-b
+```
+
+</details>
+
+<details class="k-reveal">
+<summary>根因</summary>
+
+Zone b 有 30 台 node，18 台 NotReady（60%，超過 0.55 且超過 2 台），zone 進入 PartialDisruption。因為 zone 的 node 數（30）不超過 large-cluster-size-threshold（50），驅逐速率降為 0：controller **刻意停止驅逐**，避免在「可能是網路分割或監控路徑故障」時一次搬走大量 Pod，把剩下的 zone 壓垮。
+
+流量方面已經正確處理：NotReady node 上的 Pod 被標成 not ready，EndpointSlice 不再把流量送給它們。缺的是**容量**：沒有替代的 Pod，其他 zone 承擔了全部流量。
+
+</details>
+
+<details class="k-reveal">
+<summary>緩解 · 恢復驗證 · 預防</summary>
+
+**緩解：** 人類要做 controller 刻意不做的判斷。
+
+1. 確認 zone b 的狀況（雲端 status page、instance 狀態）。若 zone 會在短時間內恢復，等待可能是最好的選擇。
+2. 若要立即補回容量：在其他 zone 擴展（HPA 的 `maxReplicas`、autoscaler 的 node 上限），而不是依賴驅逐。
+3. 若確認 zone b 的 node 已經不可用：從雲端端移除它們，或刪除 Node 物件，讓 Pod 被重建；StatefulSet 搭配 `node.kubernetes.io/out-of-service` taint。
+
+**恢復驗證：**
+
+- 其他 zone 的負載回到可承受範圍；服務的 SLI 恢復。
+- Zone b 恢復後，node 回到 Ready，Pod 重新進入 EndpointSlice；確認沒有因為重複的 StatefulSet Pod 而造成資料問題。
+
+**預防：**
+
+- 容量規劃以「失去一個 zone」為前提（N+1 zone）：每個 zone 的負載不超過 cluster 的 1/2（3 個 zone 時）。
+- 告警：zone 層級的 NotReady 比例、zone 狀態的變化。
+- 準備 zone 故障的 runbook：何時等待、何時手動移除 node。
+
+</details>
+
+<details class="k-reveal">
+<summary>面試追問</summary>
+
+- **為什麼 Kubernetes 在大量 node 失聯時停止驅逐，而不是加速？** 大量 node 同時失聯，更可能是 control plane 與 node 之間的網路問題，而不是 node 真的都掛了。若此時驅逐，所有 Pod 會擠到剩下的 node 上，造成連鎖故障。見 [Ch.16 Failure propagation](/k8s-handbook/chapters/16-troubleshooting/#failure-propagation-and-cascading-failures)。
+- **Pod 被標成 not ready 和被驅逐是同一件事嗎？** 不是。標成 not ready（約 50 秒後）只影響流量；驅逐（預設 300 秒後，受速率限制）才會刪除 Pod 並讓 controller 建立替代 Pod。
+- **為什麼 `kubectl get pods` 還顯示 `Running`？** Pod status 由 kubelet 回報，kubelet 失聯後沒有人更新 phase；Ready condition 則由 node lifecycle controller 設為 `False`。
+
+</details>
+
+## Control plane failover
+
+**症狀：** 3 台 control plane node 中的 cp-2 發生磁碟故障，它上面的 etcd member 停止。之後的 40 分鐘，約三分之一的 `kubectl` 請求與 controller 請求失敗並回傳 `5xx` 或逾時，其他請求正常。etcd 仍有 quorum。
+
+**相關架構：** kubeadm 預設的 stacked topology 中，**每台 control plane node 的 etcd member 只和同一台 node 上的 kube-apiserver 通訊**，kube-controller-manager 與 kube-scheduler 也一樣。LB 把 client 的流量分散到 3 個 kube-apiserver。kube-controller-manager 與 kube-scheduler 用 Lease 做 leader election，leader 失去 Lease 後由其他 instance 接手。
+
+<details class="k-reveal">
+<summary>提示：初步調查策略</summary>
+
+- 「約三分之一失敗」強烈暗示：3 個後端中有 1 個壞了，但 LB 仍在送流量給它。
+- 分別直接打每一台 kube-apiserver 的 `/readyz?verbose`。
+- 看 LB 的 health check 設定：它檢查的是什麼？
+- 確認 leader election 是否已經轉移（Lease 的 holder）。
+
+</details>
+
+<details class="k-reveal">
+<summary>假設與區分證據</summary>
+
+| 假設                           | 區分證據                                                                                                                  |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
+| 壞掉的 apiserver 仍在 LB 中    | 直接打 cp-2 的 `/readyz` 失敗（etcd 檢查失敗），但 LB 的 target 仍標示 healthy                                            |
+| etcd 失去 quorum               | 所有 apiserver 的 `/readyz` 都失敗 → 見 [etcd quorum loss](/k8s-handbook/troubleshooting/control-plane/#etcd-quorum-loss) |
+| Leader election 沒有轉移       | Lease holder 仍是 cp-2 上的 instance 且 `renewTime` 停止 → 但它應在 lease duration 後被接手                               |
+| Client 黏在壞掉的 apiserver 上 | 長連線（watch、HTTP/2）的 client 持續失敗，新連線的 client 正常                                                           |
+
+</details>
+
+<details class="k-reveal">
+<summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
+
+```text title="模擬 (simulated)"
+cp-1$ curl -sk https://10.0.1.12:6443/readyz?verbose | grep -v "^\[+\]"
+[-]etcd failed: reason withheld
+readyz check failed
+
+cp-1$ curl -sk https://10.0.1.12:6443/livez
+ok
+
+$ etcdctl endpoint health --cluster
+https://10.0.1.11:2379 is healthy: successfully committed proposal: took = 9.8ms
+https://10.0.1.13:2379 is healthy: successfully committed proposal: took = 10.2ms
+https://10.0.1.12:2379 is unhealthy: failed to commit proposal: context deadline exceeded
+
+# LB target group health check
+protocol=TCP  port=6443  →  cp-1 healthy, cp-2 healthy, cp-3 healthy
+
+$ kubectl get lease -n kube-system kube-controller-manager -o jsonpath='{.spec.holderIdentity}{"\n"}'
+cp-3_8f1d2c4e-...      # 已轉移，正常
+```
+
+</details>
+
+<details class="k-reveal">
+<summary>根因</summary>
+
+cp-2 的 etcd member 停止後，etcd 剩 2 個 member，仍有 quorum。但在 stacked topology 中，cp-2 的 kube-apiserver 只連到本機的 etcd member，所以它活著（`/livez` ok）卻無法服務（`/readyz` 失敗）。LB 的 health check 只檢查 TCP 6443，認為 cp-2 健康，持續把約三分之一的請求送過去。
+
+Leader election 本身運作正常：controller-manager 與 scheduler 的 leader 在 lease 到期後轉移到其他 node。
+
+</details>
+
+<details class="k-reveal">
+<summary>緩解 · 恢復驗證 · 預防</summary>
+
+**緩解：**
+
+1. 把 cp-2 從 LB 移除（或停止它的 kube-apiserver）。
+2. 修復或替換 cp-2：從 etcd cluster 移除故障的 member（`etcdctl member remove`），在新 node 上以新 member 加入，再恢復 kube-apiserver。
+
+**恢復驗證：**
+
+- 所有 LB 後端的 `/readyz` 通過；錯誤率回到 0。
+- etcd 回到 3 個健康的 member；leader 穩定。
+
+**預防：**
+
+- LB health check 改用 HTTPS `/readyz`，讓「活著但不能服務」的 instance 自動被移除。
+- 告警：每個 apiserver instance 的 `/readyz` 狀態，以及 etcd member 數量。
+- 理解 stacked 與 external etcd 的取捨：external etcd 讓每個 apiserver 可以連到所有 etcd member，但需要更多機器與維運。
+
+</details>
+
+<details class="k-reveal">
+<summary>面試追問</summary>
+
+- **Control plane failover 的時間由什麼決定？** etcd leader 選舉（約 election timeout 1 秒加上選舉時間）；controller 的 Lease 接手（lease duration 15 秒內）；LB 的 health check 間隔與閾值；client 重新連線（watch 重建、informer relist）。
+- **為什麼 controller-manager 不需要 LB？** 它們透過 Lease 選出 leader，只有 leader 工作；它們是 API Server 的 client，不接收外部請求。
+- **Client 端怎麼處理 apiserver 切換？** client-go 的 watch 斷線後重新 watch，從最後的 resourceVersion 繼續；若 resourceVersion 太舊（已被 compaction），收到 `410 Gone` 後重新 LIST。
+
+</details>
+
+## Failed cluster upgrade
+
+**症狀：** 平台團隊執行 kubeadm 的 control plane 升級（v1.36 → v1.37）。`kubeadm upgrade apply` 在第一台 control plane node 失敗並回報已回滾。同一時間，另一條 pipeline 已經把一個 worker node group 的 kubelet 升級到 v1.37。
+
+**相關架構：** 升級順序是**先 control plane、後 node**，一次一個 minor 版本。kubelet 不可以比 kube-apiserver 新；可以比它舊，最多 3 個 minor 版本（Version Skew Policy）。kubeadm 升級 control plane 時，若新的元件無法正常啟動，會回滾該元件。Feature gate 在 GA 並鎖定一段時間後會被**移除**，移除後再指定它會讓元件無法啟動。
+
+<details class="k-reveal">
+<summary>提示：初步調查策略</summary>
+
+- 先確認**現在的狀態**：每台 control plane node 上各元件的版本？kubeadm 回滾後 cluster 是否健康？
+- 讀 kubeadm 的輸出與新元件的容器 log：它為什麼起不來？
+- 檢查版本差異：哪些 node 的 kubelet 比 kube-apiserver 新？這是不支援的狀態。
+- 查 release notes：新版本移除了哪些 API 與 feature gate？
+
+</details>
+
+<details class="k-reveal">
+<summary>假設與區分證據</summary>
+
+| 假設                                        | 區分證據                                                                                 |
+| ------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| 元件設定引用了已移除的 flag 或 feature gate | 新版本的元件啟動時立即退出，log 指出無法辨識的 flag 或 feature gate                      |
+| 使用了已移除的 API 版本                     | 升級後特定 client（operator、CI）收到 `404` 或 `no matches for kind`；apiserver 本身正常 |
+| etcd 升級失敗                               | kubeadm 輸出顯示 etcd 階段失敗；etcd member 的版本不一致                                 |
+| 升級順序違反 skew policy                    | 某些 kubelet 的版本比所有 kube-apiserver 新                                              |
+
+</details>
+
+<details class="k-reveal">
+<summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
+
+```text title="模擬 (simulated) — cp-1 上的 kubeadm upgrade apply 輸出（節錄）"
+[upgrade/staticpods] Moving new manifest to "/etc/kubernetes/manifests/kube-apiserver.yaml"
+[upgrade/staticpods] Waiting for the kubelet to restart the component
+[upgrade/apply] FATAL: couldn't upgrade control plane. kubeadm has tried to recover everything into the earlier state. Errors faced: static Pod hash for component kube-apiserver on Node cp-1 did not change after 5m0s: timed out waiting for the condition
+
+cp-1$ crictl logs $(crictl ps -a --name kube-apiserver -q | head -1) 2>&1 | tail -1
+E1207 22:10:41 "command failed" err="unrecognized feature gate: RelaxedDNSSearchValidation"
+```
+
+```text title="模擬 (simulated) — 版本分佈"
+$ kubectl get nodes -o custom-columns=NAME:.metadata.name,KUBELET:.status.nodeInfo.kubeletVersion | sort -k2 | uniq -f1 -c
+   3 cp-1      v1.36.4     # control plane
+  24 app-a-01  v1.36.4
+  12 app-b-01  v1.37.3     # 另一條 pipeline 升級的 node group
+```
+
+</details>
+
+<details class="k-reveal">
+<summary>根因</summary>
+
+兩個獨立的問題：
+
+1. **Feature gate 已被移除**：cluster 的 kubeadm 設定中為 kube-apiserver 明確指定了 `RelaxedDNSSearchValidation=true`（當時它還是 beta）。這個 gate 在 v1.34 GA 並鎖定，在 v1.37 被移除；v1.37 的 kube-apiserver 不認得它，啟動失敗，kubeadm 回滾。
+2. **違反 skew policy**：node group 的升級 pipeline 沒有檢查 control plane 版本，把 kubelet 升級到 v1.37，比 kube-apiserver（v1.36）新，這是不支援的組合。
+
+</details>
+
+<details class="k-reveal">
+<summary>緩解 · 恢復驗證 · 預防</summary>
+
+**緩解：**
+
+1. 確認 kubeadm 的回滾完成：cp-1 的元件回到 v1.36 並健康。
+2. 把 `app-b` node group 的 kubelet 降回 v1.36（或暫停在它上面排程，直到 control plane 升級完成）。
+3. 從 kubeadm 設定（ClusterConfiguration 的 `extraArgs`）中移除已不存在的 feature gate，再重新執行升級，一次一台 control plane node。
+
+**恢復驗證：**
+
+- 所有 control plane node 為 v1.37 並通過 `/readyz`；之後才升級 worker node。
+- 所有 kubelet 版本 ≤ kube-apiserver 版本。
+- 執行合成測試：建立 Deployment、Service、PVC，確認端到端正常。
+
+**預防：**
+
+- 升級前的檢查清單：讀 release notes 中移除的 API 與 feature gate，掃描設定與 manifest 中的引用。
+- 升級 pipeline 之間共享版本狀態，node 升級以「control plane 已升級」為前提。
+- 在 staging cluster 用相同設定先升級一次。
+
+</details>
+
+<details class="k-reveal">
+<summary>面試追問</summary>
+
+- **為什麼要先升級 control plane？** 新的 kube-apiserver 能服務舊的 client（API 相容性），但舊的 kube-apiserver 不保證能理解新 kubelet 送出的欄位與行為。
+- **為什麼不能跳過 minor 版本？** Storage version 的遷移、API 的移除與 feature gate 的生命週期都以「一次一個 minor」為假設。
+- **Managed Kubernetes（EKS 等）的升級有什麼不同？** Provider 升級 control plane，你負責 node 與 add-on；API 移除與 feature gate 的問題仍然存在，而且 add-on（CNI、CSI、CoreDNS）也有各自的相容性矩陣。
+- **已移除的 API 版本存在 etcd 中的物件怎麼辦？** etcd 中的物件以 storage version 儲存，API Server 會在讀取時轉換；但 client 用舊的 API 版本存取會失敗，所以要先遷移 manifest 與 client。
+
+</details>
+
+## PDB blocking drain
+
+**症狀：** 每月的 node 輪替作業卡住：`kubectl drain` 在 node-17 上無限重試，cluster autoscaler 也無法縮減這台 node。訊息指出某個 Pod 會違反 disruption budget。
+
+**相關架構：** `kubectl drain` 使用 **Eviction API**，它會檢查 PodDisruptionBudget；不允許時回傳 `429 Too Many Requests`，drain 會重試。PDB controller 計算 `currentHealthy`、`desiredHealthy` 與 `disruptionsAllowed`。`unhealthyPodEvictionPolicy` 決定 running 但 not ready 的 Pod 能否被驅逐：`IfHealthyBudget`（未設定時的行為）只在應用程式未受干擾時允許；`AlwaysAllow` 總是允許，官方文件建議使用它。
+
+<details class="k-reveal">
+<summary>提示：初步調查策略</summary>
+
+- 找出是哪個 PDB，讀它的 status：`currentHealthy`、`desiredHealthy`、`disruptionsAllowed`、`expectedPods`。
+- `disruptionsAllowed: 0` 的原因有兩種：PDB 設定本身不允許任何中斷，或目前已經有 Pod 不健康。
+- 不健康的 Pod 在哪裡、為什麼不健康？
+
+</details>
+
+<details class="k-reveal">
+<summary>假設與區分證據</summary>
+
+| 假設                           | 區分證據                                                                                              |
+| ------------------------------ | ----------------------------------------------------------------------------------------------------- |
+| PDB 設定不允許任何中斷         | `minAvailable` 等於 replica 數，或 `maxUnavailable: 0`；所有 Pod 都健康時 `disruptionsAllowed` 仍為 0 |
+| 已有 Pod 不健康，用掉了 budget | `currentHealthy` 小於 `desiredHealthy`；有 Pod CrashLoopBackOff 或 Pending                            |
+| 多個 PDB 選中同一個 Pod        | Eviction 回傳 `500`，訊息指出多個 PDB；需要修正 selector                                              |
+| 替代 Pod 無法排程              | 驅逐後新 Pod Pending，budget 無法恢復，下一個 Pod 無法被驅逐                                          |
+
+</details>
+
+<details class="k-reveal">
+<summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
+
+```text title="模擬 (simulated)"
+$ kubectl drain node-17 --ignore-daemonsets --delete-emptydir-data
+evicting pod search/indexer-5b8d-2xk9
+error when evicting pods/"indexer-5b8d-2xk9" -n "search" (will retry after 5s): Cannot evict pod as it would violate the pod's disruption budget.
+...
+
+$ kubectl get pdb -n search indexer -o jsonpath='{.spec}{"\n"}{.status}{"\n"}'
+{"minAvailable":3,"selector":{"matchLabels":{"app":"indexer"}}}
+{"currentHealthy":2,"desiredHealthy":3,"disruptionsAllowed":0,"expectedPods":3,"observedGeneration":4}
+
+$ kubectl get pods -n search -l app=indexer -o wide
+NAME                 READY  STATUS            RESTARTS  NODE
+indexer-5b8d-2xk9    1/1    Running           0         node-17
+indexer-5b8d-7hq4    1/1    Running           0         node-08
+indexer-5b8d-m3c1    0/1    CrashLoopBackOff  41        node-17
+```
+
+</details>
+
+<details class="k-reveal">
+<summary>根因</summary>
+
+兩個設定疊加：
+
+1. PDB 的 `minAvailable: 3` 等於 replica 數 3，即使所有 Pod 都健康，`disruptionsAllowed` 也是 0，**這個 PDB 從一開始就不允許任何自願性中斷**。
+2. 其中一個 Pod 已經 CrashLoop，`currentHealthy` 只有 2。在 `IfHealthyBudget` 下，連這個不健康的 Pod 也不能被驅逐（應用程式已經處於被干擾的狀態）。
+
+drain 只能無限重試；autoscaler 也因為同樣的原因無法移除這台 node。
+
+</details>
+
+<details class="k-reveal">
+<summary>緩解 · 恢復驗證 · 預防</summary>
+
+**緩解：**
+
+1. 和服務擁有者確認後，把 PDB 改成 `maxUnavailable: 1`（或 `minAvailable: 2`）。
+2. 設定 `unhealthyPodEvictionPolicy: AlwaysAllow`，讓不健康的 Pod 不會擋住維護。
+3. 修復 CrashLoop 的 Pod（它可能本來就需要被重建到別的 node）。
+4. 不要繞過 Eviction API 直接刪除 Pod，除非接受違反 budget 的後果並和擁有者確認。
+
+**恢復驗證：**
+
+- PDB 的 `disruptionsAllowed` ≥ 1；drain 完成，node 輪替繼續。
+- 被驅逐的 Pod 在其他 node 上變成 Ready 後，budget 才恢復，下一個驅逐才會被允許。
+
+**預防：**
+
+- 用 policy 檢查 PDB：`minAvailable` 不得等於 replica 數，單一 replica 的 workload 不得有 `minAvailable: 1` 的 PDB。
+- 預設 `unhealthyPodEvictionPolicy: AlwaysAllow`。
+- 告警：drain 時間超過預期；PDB 的 `disruptionsAllowed` 長時間為 0。
+
+</details>
+
+<details class="k-reveal">
+<summary>面試追問</summary>
+
+- **PDB 能防止 node 故障造成的 Pod 消失嗎？** 不能。PDB 只約束透過 Eviction API 的**自願性**中斷；node 故障、kernel OOM、kubelet 的 node-pressure eviction 都不受它影響。
+- **單一 replica 的服務該怎麼設定 PDB？** 沒有好的答案：`minAvailable: 1` 會永遠擋住 drain；不設 PDB 則 drain 時會中斷。真正的解法是至少 2 個 replica。
+- **Karpenter / cluster autoscaler 遇到 PDB 時怎麼做？** 它們也使用 Eviction API，被拒絕時會暫停或跳過該 node；長時間被擋住會讓 cluster 無法縮減或完成 node 輪替。
+
+</details>
+
+## GPU unavailable
+
+**症狀：** GPU node 進行 OS 修補（重啟 kubelet）後，新的訓練 Pod 全部 Pending，訊息是 `Insufficient nvidia.com/gpu`。但 node 上的 GPU 都還在，`nvidia-smi` 也正常，舊的訓練 Pod 也仍在執行。
+
+**相關架構：** GPU 是 **extended resource**，由 **device plugin** 回報給 kubelet：device plugin 透過 `/var/lib/kubelet/device-plugins/kubelet.sock` 向 kubelet 註冊，回報裝置清單與健康狀態，kubelet 再把數量寫進 Node 的 capacity 與 allocatable。Extended resource 只能是整數，**不能 overcommit**。官方文件要求 device plugin **偵測 kubelet 重啟並重新註冊**；裝置被標成 unhealthy 時，kubelet 會降低 allocatable。見 [Ch.15 Specialized infrastructure](/k8s-handbook/chapters/15-specialized-infra/)。
+
+<details class="k-reveal">
+<summary>提示：初步調查策略</summary>
+
+- Scheduler 看的是 Node 的 **allocatable**，不是硬體。先比較 Node 物件上的 `nvidia.com/gpu` capacity / allocatable 和實際 GPU 數量。
+- Allocatable 為 0 或變少：是 device plugin 沒有註冊，還是裝置被回報為 unhealthy？
+- 看 device plugin Pod 的狀態與 log，以及 kubelet 的 log 中和 device plugin 註冊有關的訊息。
+- 時間點和 kubelet 重啟吻合嗎？
+
+</details>
+
+<details class="k-reveal">
+<summary>假設與區分證據</summary>
+
+| 假設                                        | 區分證據                                                                                        |
+| ------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| Device plugin 在 kubelet 重啟後沒有重新註冊 | Allocatable 為 0；device plugin Pod Running 但 log 沒有重新註冊的紀錄；kubelet log 沒有收到註冊 |
+| 裝置被回報為 unhealthy                      | Allocatable 少於實際 GPU 數；device plugin log 或 kernel log 顯示 GPU 錯誤                      |
+| GPU 都已被其他 Pod 佔用                     | Allocatable 正確，但已排程 Pod 的 GPU requests 總和等於 allocatable                             |
+| Device plugin 沒有被排到這台 node           | 沒有 device plugin Pod（taint / nodeSelector 問題）；Node 上完全沒有 `nvidia.com/gpu` 資源      |
+
+</details>
+
+<details class="k-reveal">
+<summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
+
+```text title="模擬 (simulated)"
+$ kubectl get node gpu-07 -o jsonpath='capacity={.status.capacity.nvidia\.com/gpu} allocatable={.status.allocatable.nvidia\.com/gpu}{"\n"}'
+capacity=0 allocatable=0
+# 修補前：capacity=8 allocatable=8
+
+gpu-07$ nvidia-smi -L | wc -l
+8
+
+$ kubectl -n gpu-system logs ds/gpu-device-plugin --since=2h | tail -2
+I1207 01:02:11 Registered device plugin for 'nvidia.com/gpu' with Kubelet
+# 最後一次註冊是 01:02；kubelet 在 13:40 重啟後沒有新的註冊紀錄
+
+gpu-07$ journalctl -u kubelet --since 13:40 | grep -i "device plugin" | tail -1
+13:40:22 "Starting device plugin registration server"
+```
+
+</details>
+
+<details class="k-reveal">
+<summary>根因</summary>
+
+kubelet 重啟時會重建它的 device plugin socket，所有 device plugin 必須重新註冊。這個 node 使用的是舊版 device plugin，它沒有正確偵測 socket 被重建，所以沒有重新註冊。kubelet 認為沒有任何 plugin 提供 `nvidia.com/gpu`，資源變成 0，scheduler 便回報 `Insufficient nvidia.com/gpu`。
+
+已在執行的訓練 Pod 不受影響：它們的裝置在建立容器時就已經分配並掛進容器了。
+
+</details>
+
+<details class="k-reveal">
+<summary>緩解 · 恢復驗證 · 預防</summary>
+
+**緩解：**
+
+1. 重啟 device plugin Pod（刪除它讓 DaemonSet 重建），它啟動時會向 kubelet 註冊。
+2. 升級到會偵測 kubelet 重啟並重新註冊的 device plugin 版本。
+
+**恢復驗證：**
+
+- Node 的 `nvidia.com/gpu` capacity 與 allocatable 回到 8。
+- Pending 的訓練 Pod 被排程；在 Pod 內確認看得到分配的 GPU。
+
+**預防：**
+
+- Node 修補的流程最後要檢查 extended resource 是否恢復（capacity 與修補前相同）。
+- 告警：GPU node 的 allocatable GPU 數量低於硬體數量；device plugin 的重新註冊紀錄。
+- 升級 device plugin 時一併驗證 kubelet 重啟的情境。
+
+</details>
+
+<details class="k-reveal">
+<summary>面試追問</summary>
+
+- **為什麼 GPU 不能像 CPU 那樣 overcommit？** Extended resource 被定義為整數、不可 overcommit 的資源：kubelet 把整個裝置分配給容器，沒有時間切割的語意（GPU 共享需要 time-slicing、MIG 等廠商機制）。
+- **Device plugin 和 DRA（Dynamic Resource Allocation）差在哪？** Device plugin 只能回報「某種資源有幾個」；DRA（v1.34 GA）用 ResourceClaim 與 DeviceClass 描述裝置的屬性與需求（型號、記憶體、拓撲），由 scheduler 依屬性分配。
+- **GPU 硬體錯誤時 Pod 會怎樣？** Device plugin 把裝置回報為 unhealthy，kubelet 降低 allocatable；已使用該裝置的 Pod 不會被自動移走，需要 workload 自己偵測錯誤並重啟。
+- **為什麼 GPU node 通常帶 taint？** 避免不需要 GPU 的 Pod 佔用昂貴的 node；需要 GPU 的 Pod 加上 toleration 與 GPU request。
+
+</details>

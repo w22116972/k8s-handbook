@@ -1,0 +1,453 @@
+---
+title: 06 · kubelet Internals
+description: Pod synchronization, CRI, PLEG, Pod sandbox, static Pods, node registration, status and leases, probes, restart behavior, eviction, image GC, volumes and Node NotReady troubleshooting.
+---
+
+import Question from '../../../components/Question.astro';
+import { Steps, Tabs, TabItem } from '@astrojs/starlight/components';
+
+## Learning Objectives
+
+kubelet 是 control plane 與 Linux 之間的翻譯者。面試會考：
+
+- kubelet 如何得知要跑哪些 Pod、如何透過 CRI 把 Pod spec 變成 Linux 上的 process。
+- Node 心跳（status vs Lease）、PLEG 與 Node NotReady 的因果關係。
+- Probe、restart、eviction 的語意與常見誤用。
+
+## Mental Model
+
+> **kubelet = 每個 node 上的 Pod controller。** 它的 desired state 是「綁定到本 node 的 Pod（+ static Pod）」，observed state 來自 container runtime（經由 CRI 與 PLEG），然後持續 reconcile，並把結果寫回 Pod status 與 Node status。
+
+kubelet 不排程、不決定 Pod 該存在與否；它只負責「把指派給我的 Pod 正確地跑起來、回報真實狀態、在資源不足時保護 node」。
+
+## Architecture
+
+```mermaid
+flowchart LR
+  accTitle: kubelet internal architecture
+  accDescr: Pod sources from the API Server watch and static Pod files feed the config merger. The sync loop dispatches work to per-Pod workers, which call the container runtime through CRI. PLEG relists runtime state and generates events back to the sync loop. Managers handle probes, volumes, eviction, images, status and leases.
+  api[(kube-apiserver)]:::cp -. "watch Pods spec.nodeName=me" .-> cfg[Pod config<br/>merge sources]:::node
+  file["static Pod manifests<br/>/etc/kubernetes/manifests/"]:::ext --> cfg
+  cfg --> loop[syncLoop<br/>select on channels]:::node
+  pleg[PLEG<br/>relist every 1s]:::node --> loop
+  probe[Probe manager]:::node --> loop
+  hk[Housekeeping<br/>every 2s]:::node --> loop
+  loop --> pw[podWorkers<br/>one goroutine per Pod]:::node
+  pw --> vm[Volume manager<br/>attach-wait / mount]:::node
+  pw --> rt[kuberuntime manager]:::node
+  rt -->|CRI gRPC<br/>unix:///run/containerd/containerd.sock| cri[containerd CRI plugin]:::node
+  cri --> pleg
+  pw --> st[Status manager]:::node
+  st -->|PATCH pods/status| api
+  nl[Node status + Lease]:::node -->|Lease renew 10s<br/>status 10s / report 5m| api
+  ev[Eviction manager]:::node --> pw
+  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
+  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
+  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
+```
+
+| 子系統           | 職責                                                                 |
+| ---------------- | -------------------------------------------------------------------- |
+| Pod config       | 合併 API Server 與 static Pod 來源                                   |
+| syncLoop         | 主事件迴圈：Pod 變更、PLEG 事件、probe 結果、housekeeping、定期 sync |
+| podWorkers       | 每個 Pod 一個 goroutine，序列化對同一 Pod 的操作（sync / terminate） |
+| kuberuntime      | 將 Pod spec 轉成 CRI 呼叫（RunPodSandbox、CreateContainer…）         |
+| PLEG             | 觀察 runtime 實際狀態並產生事件                                      |
+| Status manager   | 計算並寫回 Pod status（phase、conditions、containerStatuses）        |
+| Volume manager   | 等待 attach、執行 mount（含 CSI NodeStage/NodePublish）              |
+| Eviction manager | 監看 memory / disk / inode / PID 壓力並驅逐 Pod                      |
+| Image manager    | 拉取 image、image GC                                                 |
+
+## Internal Mechanism
+
+### Pod synchronization
+
+<Steps>
+
+1. **Watch**：kubelet 以 field selector `spec.nodeName=<node>` watch Pods，因此只收到自己的 Pod。Node authorizer 也只允許它讀取這些 Pod 引用的 Secret/ConfigMap。
+
+2. **Admission（kubelet 端）**：資源是否足夠（requests vs allocatable）、node affinity、taints 中的 `NoExecute`、sysctls 等；失敗時 Pod 進入 `Failed`（例如 reason `OutOfcpu`）。
+
+3. **SyncPod**（podWorker）：建立 Pod 層級 cgroup → 等待 volume attach/mount → 取得 image pull secrets → 呼叫 runtime（sandbox → init containers → sidecars/main containers）。
+
+4. **持續 reconcile**：PLEG 事件或定期 sync（`syncFrequency` 預設 1 分鐘）觸發 `SyncPod` 比較期望與實際容器，必要時重啟。
+
+5. **Terminate**：Pod 被刪除（`deletionTimestamp`）→ 執行 `preStop` hook → SIGTERM → 等待 grace period → SIGKILL → 清理 sandbox → 以 grace period 0 刪除 API 物件。
+
+</Steps>
+
+### CRI and the Pod sandbox
+
+```mermaid
+sequenceDiagram
+  accTitle: Pod sandbox creation and container start through CRI
+  accDescr: The kubelet asks the runtime to run a pod sandbox. containerd first creates and pins a network namespace, calls the CNI plugin to configure it, and then creates the pause container, which joins that network namespace. Then for each container the kubelet pulls the image, creates and starts the container through CRI, and the runtime uses a shim and runc to create Linux processes.
+  autonumber
+  participant K as kubelet
+  participant C as containerd (CRI plugin)
+  participant N as CNI plugin
+  participant S as shim + runc
+  K->>C: RunPodSandbox(PodSandboxConfig)
+  C->>C: create + pin netns<br/>/var/run/netns/cni-#lt;id#gt;
+  C->>N: CNI ADD (netns path, pod name/ns)
+  N-->>C: IP address, routes
+  C->>S: create + start pause container<br/>join netns, new IPC / UTS
+  C-->>K: sandbox ID
+  loop init containers in order, then sidecars and app containers
+    K->>C: PullImage (if not present per imagePullPolicy)
+    K->>C: CreateContainer(sandboxID, ContainerConfig)
+    C->>S: OCI bundle → runc create (join sandbox namespaces, cgroup)
+    K->>C: StartContainer(id)
+    C->>S: runc start → process runs under shim
+  end
+  K->>C: PodSandboxStatus / ListContainers (via PLEG)
+```
+
+- **Pod sandbox** 是 Pod 層級的隔離環境：在 Linux 上通常是 **pause container** 持有 network / IPC / UTS namespace，其他容器 join 這些 namespace。這就是同 Pod 容器能用 `localhost` 互通的原因。
+- **CNI 是在 RunPodSandbox 期間由 runtime 呼叫**，不是 kubelet 直接呼叫。containerd 2.x 先建立並 pin 住 netns、跑完 CNI ADD，才建立 pause container（`internal/cri/server/sandbox_run.go`）。CNI 失敗 → sandbox 建立失敗 → Pod 停在 `ContainerCreating`，Event 為 `FailedCreatePodSandBox`。
+- **Sidecar containers**（`initContainers` 中 `restartPolicy: Always`，v1.33 GA）：依序啟動、在 main containers 之前就緒、Pod 結束時在 main containers 之後才終止。
+- v1.34 起 kubelet 從 CRI 取得 **cgroup driver**（`KubeletCgroupDriverFromCRI` GA），減少 kubelet 與 runtime 設定不一致造成的問題。
+
+詳細的 runtime 與 Linux 機制在 [第 7 章](/k8s-handbook/chapters/07-linux-runtime/#container-creation-lifecycle)。
+
+### PLEG and version-dependent alternatives
+
+| 模式             | 機制                                                                                         | 狀態（v1.37）                    |
+| ---------------- | -------------------------------------------------------------------------------------------- | -------------------------------- |
+| **Generic PLEG** | 每 1 秒 relist 所有容器狀態（CRI `ListPodSandbox`/`ListContainers`），與上次結果比較產生事件 | 預設                             |
+| **Evented PLEG** | 訂閱 runtime 的 `GetContainerEvents` 串流，並以較低頻率 relist 作為保底                      | Alpha（`EventedPLEG`，預設關閉） |
+
+- **"PLEG is not healthy"**：一次 relist 超過 **3 分鐘**未完成 → kubelet 判定 runtime 不健康 → `NodeReady=False`。常見原因：runtime hang、容器數量過多、磁碟 I/O 卡住（overlay 快照操作）、某個容器的 shim 無回應。
+- Generic PLEG 的成本與 node 上容器數成正比，這也是 `maxPods` 不宜無限調高的原因之一。
+
+### Static Pods
+
+- 由 kubelet 直接從本機目錄（`staticPodPath`，kubeadm 為 `/etc/kubernetes/manifests`）讀取並執行，**不需要 API Server 與 scheduler**。
+- kubelet 會在 API Server 中建立唯讀的 **mirror Pod** 方便觀察；刪除 mirror Pod 不會停止 static Pod。
+- kubeadm 用它來 bootstrap control plane：kube-apiserver、controller-manager、scheduler、（stacked）etcd 都是 static Pod — 解決「要先有 API Server 才能建 Pod，但 API Server 本身是 Pod」的雞生蛋問題。
+
+### Node registration and TLS bootstrap
+
+1. kubelet 以 bootstrap token（或預先核發的憑證）連線，建立 CSR。
+2. kube-controller-manager 的 CSR approver / signer 核發 kubelet **client certificate**（`system:node:<nodeName>`，group `system:nodes`）。
+3. kubelet 以 `--register-node` 建立 Node 物件（labels、taints、capacity）。
+4. kubelet **serving certificate**（供 API Server 連 10250）可透過 `serverTLSBootstrap` 申請，但預設**不會自動核准**，需要另外的 approver。
+5. Client cert 輪替（`rotateCertificates`）預設啟用；若輪替失敗且憑證過期 → node NotReady。
+
+### Node status and Node leases
+
+```mermaid
+sequenceDiagram
+  accTitle: Node heartbeats with status and Lease
+  accDescr: The kubelet renews its Lease every 10 seconds and updates Node status every 10 seconds only when something changed or every 5 minutes otherwise. The node lifecycle controller watches both and marks the node Unknown after the grace period.
+  participant K as kubelet
+  participant A as kube-apiserver
+  participant N as node lifecycle controller
+  loop every 10s
+    K->>A: PUT Lease kube-node-lease/node-1 (renewTime)
+  end
+  loop compute every 10s
+    K->>A: PATCH Node status (only if changed, or at least every 5m)
+  end
+  N->>A: watch Leases + Nodes
+  Note over N: no Lease renew and no status update<br/>for node-monitor-grace-period (50s)
+  N->>A: Node Ready=Unknown, add unreachable taints
+```
+
+- **Lease**（`kube-node-lease` namespace）是輕量心跳：物件很小、每 10 秒更新（lease duration 40s 的 1/4）。
+- **Node status** 物件很大（images、conditions、addresses），只在變化時或每 5 分鐘（`nodeStatusReportFrequency`）回報，以降低 etcd 與 watch 流量。
+- 這是 KEP-589（efficient node heartbeats）的成果：大 cluster 的 heartbeat 成本從「每 10 秒寫一次大物件」降為「每 10 秒寫一次小物件」。
+
+### Container restart behavior
+
+- `restartPolicy`（Pod 層級）：`Always`、`OnFailure`、`Never`；sidecar 另有自己的 `restartPolicy: Always`。
+- **CrashLoopBackOff**：重啟之間的延遲從 10 秒開始倍增，上限 5 分鐘；容器穩定運行 10 分鐘後重置。v1.35 起可透過 `KubeletCrashLoopBackOffMax`（beta，預設啟用）設定 node 層級上限。
+- **重啟發生在本機**：kubelet 在同一個 sandbox 中重新建立容器；Pod 名稱、IP 不變。這與 controller「刪除並重建 Pod」完全不同。
+
+### Readiness, liveness and startup probes
+
+| Probe     | 失敗時                                         | 用途                                          | 常見誤用                                              |
+| --------- | ---------------------------------------------- | --------------------------------------------- | ----------------------------------------------------- |
+| Startup   | 達到 `failureThreshold` → 重啟容器             | 保護慢啟動應用；成功前停用 liveness/readiness | 未設定 → 慢啟動應用被 liveness 殺掉                   |
+| Liveness  | 重啟容器                                       | 偵測死鎖等無法自行恢復的狀態                  | 檢查下游依賴（DB 掛 → 全部重啟 → 雪崩）；timeout 太短 |
+| Readiness | 從 EndpointSlice 移除（`ready=false`），不重啟 | 控制流量；暖機、過載時暫時退出                | 與 liveness 用同一個 endpoint 與閾值                  |
+
+- Probe 由 **kubelet 執行**：HTTP/TCP/gRPC probe 從 kubelet（node 網路）連到 Pod IP；exec probe 透過 CRI `ExecSync` 在容器內執行。因此 NetworkPolicy 通常不會阻擋 probe（實作相依），但 probe 會消耗 node 資源。
+- Readiness 只影響 Service 流量，**不影響** Pod 是否被 Deployment 視為 Available 之外的任何事（rollout 會等待 Available）。
+
+### Eviction manager and resource pressure
+
+```mermaid
+flowchart TB
+  accTitle: Pod eviction by the kubelet
+  accDescr: The eviction manager observes memory, disk, inodes and PIDs against soft and hard thresholds. On pressure it sets node conditions and taints, first reclaims node-level resources like images and dead containers, then ranks Pods by whether usage exceeds requests, priority and usage, and evicts them.
+  obs[Observe signals every 10s<br/>memory.available, nodefs, imagefs,<br/>inodes, pid.available]:::node --> th{Threshold crossed?<br/>hard: immediate<br/>soft: after grace period}
+  th -- no --> obs
+  th -- yes --> cond[Set Node condition<br/>MemoryPressure / DiskPressure / PIDPressure<br/>+ NoSchedule taint]:::cp
+  cond --> reclaim[Reclaim node-level resources first<br/>image GC, dead containers]:::node
+  reclaim --> still{Still under pressure?}
+  still -- no --> obs
+  still -- yes --> rank[Rank Pods:<br/>1 usage > requests?<br/>2 Pod priority<br/>3 usage relative to requests]:::node
+  rank --> evict[Evict one Pod<br/>phase Failed, reason Evicted]:::fail
+  evict --> obs
+  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
+  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
+  classDef fail fill:#fee2e2,stroke:#dc2626,color:#0f172a
+```
+
+- v1.37 Linux 預設 hard thresholds：`memory.available<100Mi`、`nodefs.available<10%`、`nodefs.inodesFree<5%`、`imagefs.available<15%`、`imagefs.inodesFree<5%`。
+- **Hard eviction 不等待 grace period**（`terminationGracePeriodSeconds` 被忽略，直接以 0 終止）；soft eviction 使用 `evictionMaxPodGracePeriod`。
+- **kubelet eviction 不尊重 PDB**（PDB 只約束 Eviction API 發起的自願性中斷）。
+- **kubelet eviction ≠ kernel OOM kill**：kubelet 依取樣週期觀察記憶體，若記憶體在兩次觀察之間被耗盡，kernel OOM killer 會先動手（依 `oom_score_adj`，由 QoS class 決定）。詳見 [第 7 章 OOM](/k8s-handbook/chapters/07-linux-runtime/#memory-accounting-and-the-oom-killer)。
+- `evictionPressureTransitionPeriod`（預設 5 分鐘）防止 condition 抖動。
+
+### Image garbage collection
+
+- 磁碟使用超過 `imageGCHighThresholdPercent`（預設 85%）時刪除未使用 image，直到低於 `imageGCLowThresholdPercent`（80%）；`imageMaximumGCAge`（v1.35 GA）可刪除長時間未使用的 image。
+- 已終止容器由 container GC 清理（每個 Pod 保留部分死容器供 `kubectl logs --previous`）。
+
+### Volume management
+
+- **Volume manager** 的 desired state of world（哪些 Pod 需要哪些 volume）vs actual state（已掛載）reconcile。
+- 對 attachable volume（EBS 等）：等待 **attach/detach controller**（kube-controller-manager）完成 `ControllerPublishVolume`，kubelet 再執行 `NodeStageVolume`（格式化、掛到全域路徑）與 `NodePublishVolume`（bind mount 到 Pod 目錄）。詳見 [第 11 章 CSI](/k8s-handbook/chapters/11-storage/#csi-architecture)。
+- Mount 失敗 → Pod 停在 `ContainerCreating`，Event `FailedMount` / `FailedAttachVolume`。
+
+## Component Interactions
+
+| 互動                                         | 方向 / 協定                                | 故障時                                       |
+| -------------------------------------------- | ------------------------------------------ | -------------------------------------------- |
+| kubelet → API Server（watch、status、Lease） | HTTPS，client cert                         | Node NotReady（心跳中斷）、Pod status 不更新 |
+| API Server → kubelet :10250                  | HTTPS（logs、exec、port-forward、metrics） | `kubectl logs/exec` 失敗，但 Pod 正常運行    |
+| kubelet → container runtime                  | CRI gRPC over Unix socket                  | PLEG unhealthy → NotReady；新 Pod 無法建立   |
+| runtime → CNI                                | exec plugin binary                         | `FailedCreatePodSandBox`                     |
+| kubelet → CSI node plugin                    | gRPC over Unix socket                      | `FailedMount`                                |
+| kubelet → device plugins                     | gRPC（Register / ListAndWatch / Allocate） | Extended resources（GPU）容量消失或分配失敗  |
+
+## Design Trade-offs
+
+| 選擇                             | 好處                                | 代價                                                   |
+| -------------------------------- | ----------------------------------- | ------------------------------------------------------ |
+| Generic PLEG relist              | 簡單、與 runtime 解耦、不怕漏事件   | CPU 成本與容器數成正比；runtime 慢會直接拖垮 node 健康 |
+| Lease + 低頻 status              | 大幅降低心跳成本                    | Node 詳細狀態更新較慢                                  |
+| 本機重啟（CrashLoopBackOff）     | 不需要 control plane；保留 Pod 身份 | 錯誤可能被「重啟掩蓋」；backoff 拉長恢復時間           |
+| kubelet 可獨立運行（static Pod） | Control plane bootstrap、離線自主   | Static Pod 不受 scheduler/controller 管理              |
+| Eviction 依取樣                  | 低開銷                              | 快速記憶體尖峰時 kernel OOM 先發生                     |
+
+## Failure Modes
+
+| 情境                          | 症狀                                                                               |
+| ----------------------------- | ---------------------------------------------------------------------------------- |
+| kubelet process 停止          | 50s 後 Node `Unknown`；Pod 繼續跑但不會被重啟或回報；5 分鐘後被驅逐（從 API 角度） |
+| containerd hang               | PLEG 超過 3 分鐘 → `NodeReady=False`；新 Pod 卡住；既有容器多數仍在跑              |
+| CNI 未就緒                    | `NetworkReady=false`、Node NotReady 或 `FailedCreatePodSandBox`                    |
+| kubelet client cert 過期      | 401 → 心跳中斷 → NotReady                                                          |
+| 磁碟滿                        | `DiskPressure`、image GC、Pod 被驅逐；容器 log 無法寫入                            |
+| PID 耗盡                      | `PIDPressure`、fork 失敗                                                           |
+| API Server 不可達（網路分區） | Node `Unknown`；本機 Pod 繼續跑；分區恢復前 controller 可能已在別處建立替代 Pod    |
+
+## Troubleshooting
+
+**Node NotReady 決策路徑：**
+
+<Steps>
+
+1. `kubectl describe node`：看 conditions 的 `reason` 與 `message`（`KubeletNotReady: PLEG is not healthy`、`container runtime network not ready`、`Kubelet stopped posting node status`）。
+2. **`Unknown`（沒有心跳）** → kubelet 掛了、node 掛了、或 node → API Server 網路中斷。檢查 Lease 的 `renewTime`。
+3. **`False` 且有 message** → kubelet 活著但回報問題：runtime、CNI、壓力。
+4. 登入 node：`systemctl status kubelet containerd`、`journalctl -u kubelet`、`crictl info`、`crictl ps`、`crictl pods`。
+5. 資源：`df -h`、`df -i`、`free`、PID 數、`dmesg`（OOM、I/O error）。
+6. 憑證：`/var/lib/kubelet/pki/` 中 client cert 的到期時間。
+
+</Steps>
+
+情境題：[kubelet unavailable](/k8s-handbook/troubleshooting/linux-runtime/#kubelet-unavailable)、[containerd unavailable](/k8s-handbook/troubleshooting/linux-runtime/#containerd-unavailable)、[Node failure](/k8s-handbook/troubleshooting/lifecycle-infra/#node-failure)。
+
+## Interview Questions
+
+<Question id="kubelet-001">
+<Fragment slot="answer">
+
+The kubelet watches the API Server for Pods whose `spec.nodeName` equals its own node name, using a field selector, so it only receives its own Pods. The scheduler sets nodeName by creating a Binding. The kubelet also reads static Pod manifests from a local directory, and merges both sources. It then reconciles: for each Pod it ensures the sandbox and containers exist and match the spec, and writes the actual state back to Pod status. The Node authorizer restricts it to reading only those Pods and the Secrets, ConfigMaps and volumes they reference.
+
+</Fragment>
+
+**Visual:** [kubelet architecture](#architecture)
+
+**Follow-ups:** kubelet 在 API Server 不可用時還能啟動新 Pod 嗎？（只能啟動 static Pod）· 為什麼要用 field selector？（watch cache 也依 nodeName 建立索引以降低成本）
+
+**Common mistakes:** 「scheduler 呼叫 kubelet」。
+
+**Sources:** [kubelet](https://kubernetes.io/docs/reference/command-line-tools-reference/kubelet/) · [Node Authorization](https://kubernetes.io/docs/reference/access-authn-authz/node/)
+
+</Question>
+
+<Question id="kubelet-002">
+<Fragment slot="answer">
+
+After admitting the Pod, the kubelet creates the Pod's cgroup and waits for volumes to be attached and mounted. Then it calls the runtime through CRI: RunPodSandbox creates the sandbox — on Linux a pause container holding the network, IPC and UTS namespaces — and during that call the runtime invokes the CNI plugin to wire up networking and get an IP. Next, for each init container in order, then sidecars and app containers, the kubelet ensures the image is pulled, calls CreateContainer, which makes the runtime produce an OCI bundle and run runc under a shim to join the sandbox namespaces and cgroups, and then StartContainer. Afterwards PLEG observes the state and the status manager reports it to the API Server.
+
+</Fragment>
+
+**Visual:** [CRI sequence](#cri-and-the-pod-sandbox)、[Pod Lifecycle Explorer](/k8s-handbook/labs/pod-lifecycle/)
+
+**Follow-ups:** 為什麼需要 pause container？· CNI 失敗時 Pod 狀態是什麼？· image pull 失敗時的 backoff？（ImagePullBackOff，同樣指數退避）
+
+**Common mistakes:** 說 kubelet 直接呼叫 CNI 或 runc。
+
+**Sources:** [CRI](https://kubernetes.io/docs/concepts/architecture/cri/) · `pkg/kubelet/kuberuntime/kuberuntime_manager.go` (`SyncPod`)
+
+</Question>
+
+<Question id="kubelet-003">
+<Fragment slot="answer">
+
+PLEG, the Pod Lifecycle Event Generator, is how the kubelet learns what actually happened in the runtime. The generic PLEG relists all sandboxes and containers through CRI every second, compares with the previous snapshot and emits events like container started or died, which wake the sync loop for that Pod. If a relist hasn't completed for three minutes, the kubelet reports "PLEG is not healthy" and marks the node NotReady — usually because the runtime is hung or extremely slow, disk I/O is stuck, or there are too many containers. Evented PLEG instead subscribes to a stream of container events from the runtime and relists less often as a safety net; in v1.37 it's still alpha and off by default.
+
+</Fragment>
+
+**Visual:** [PLEG table](#pleg-and-version-dependent-alternatives)
+
+**Follow-ups:** PLEG unhealthy 時既有容器會被殺嗎？（不會，但 node NotReady 後可能被驅逐）· 如何定位哪個容器讓 relist 變慢？
+
+**Common mistakes:** 把 PLEG 問題歸因於 API Server。
+
+**Sources:** KEP-3386 Evented PLEG · `pkg/kubelet/pleg/generic.go` · `pkg/kubelet/kubelet.go`（`genericPlegRelistThreshold = 3m`）
+
+</Question>
+
+<Question id="kubelet-004">
+<Fragment slot="answer">
+
+There are two heartbeats. The kubelet renews a small Lease object in the kube-node-lease namespace every ten seconds — a quarter of the 40-second lease duration. It also computes Node status every ten seconds but only writes it when something changed or every five minutes, because the Node object is large. The node lifecycle controller treats either as a sign of life; if neither is updated within the node monitor grace period — 50 seconds by default in v1.37 — it sets the Ready condition to Unknown and adds unreachable taints, which later trigger taint-based eviction. This split exists to cut etcd write volume and watch traffic in large clusters.
+
+</Fragment>
+
+**Visual:** [Heartbeat sequence](#node-status-and-node-leases)
+
+**Follow-ups:** 為什麼 Node status 物件很大？· 在 5,000 node cluster 中 heartbeat 每秒產生多少寫入？（約 500 Lease 寫入/秒）
+
+**Common mistakes:** 認為 Node status 每 10 秒寫一次。
+
+**Sources:** [Nodes – heartbeats](https://kubernetes.io/docs/concepts/architecture/nodes/#node-heartbeats) · KEP-589 Efficient node heartbeats
+
+</Question>
+
+<Question id="kubelet-005">
+<Fragment slot="answer">
+
+A startup probe protects slow-starting apps: until it succeeds, liveness and readiness are disabled, and if it fails past its threshold the container is restarted. A liveness probe restarts the container when it fails, so it should detect only unrecoverable local states like deadlocks. A readiness probe removes the Pod from Service endpoints without restarting it, for warm-up or temporary overload. Common mistakes: liveness checks that depend on a database, so a DB outage restarts every Pod and causes a cascade; using the same endpoint and thresholds for liveness and readiness; aggressive timeouts that fail under load and amplify it; and no startup probe for slow JVM apps, causing endless restarts.
+
+</Fragment>
+
+**Visual:** [Probes table](#readiness-liveness-and-startup-probes)
+
+**Follow-ups:** Probe 是從哪裡發出的？· gRPC probe 的好處？· readiness 失敗會影響 rollout 嗎？
+
+**Common mistakes:** 認為 readiness 失敗會重啟容器。
+
+**Sources:** [Liveness, Readiness and Startup Probes](https://kubernetes.io/docs/concepts/configuration/liveness-readiness-startup-probes/)
+
+</Question>
+
+<Question id="kubelet-006">
+<Fragment slot="answer">
+
+The eviction manager compares signals — available memory, node and image filesystem space and inodes, available PIDs — against soft and hard thresholds. When one is crossed, it sets a pressure condition on the node, which also taints it so new Pods aren't scheduled there. It first tries to reclaim node-level resources, like deleting unused images and dead containers for disk pressure. If pressure remains, it ranks Pods: first whether their usage of the starved resource exceeds their requests, then Pod priority, then usage relative to requests; it evicts one at a time. Hard evictions kill immediately without the grace period. It does not respect PodDisruptionBudgets, and it is separate from the kernel OOM killer, which can act first if memory spikes quickly.
+
+</Fragment>
+
+**Visual:** [Eviction flowchart](#eviction-manager-and-resource-pressure)
+
+**Follow-ups:** Guaranteed Pod 會被 kubelet eviction 嗎？（較不可能，但仍可能 — 例如 system 程序佔滿記憶體時）· `system-reserved` 與 eviction threshold 的關係？
+
+**Common mistakes:** 認為 eviction 依 QoS class 嚴格排序（實際依「是否超過 requests + priority + 使用量」）。
+
+**Sources:** [Node-pressure Eviction](https://kubernetes.io/docs/concepts/scheduling-eviction/node-pressure-eviction/) · `pkg/kubelet/eviction/`
+
+</Question>
+
+<Question id="kubelet-007">
+<Fragment slot="answer">
+
+Static Pods are defined by manifest files in a directory the kubelet watches, so the kubelet runs them directly without the API Server or scheduler. For visibility, the kubelet creates a read-only mirror Pod in the API Server; deleting the mirror doesn't stop the real Pod — you change or remove the file. kubeadm uses static Pods to bootstrap the control plane: the API Server, controller manager, scheduler and stacked etcd run as static Pods, which solves the chicken-and-egg problem of needing an API Server to create Pods. It also means upgrading those components is done by updating the manifests.
+
+</Fragment>
+
+**Visual:** [Static Pods](#static-pods)
+
+**Follow-ups:** 為什麼 static Pod 不能引用 ConfigMap / Secret？· EKS 的 control plane 也是 static Pod 嗎？（不可見，由 AWS 管理）
+
+**Common mistakes:** 嘗試用 `kubectl delete` 刪除 static Pod。
+
+**Sources:** [Create static Pods](https://kubernetes.io/docs/tasks/configure-pod-container/static-pod/) · `cmd/kubeadm/app/phases/controlplane/`
+
+</Question>
+
+<Question id="kubelet-008">
+<Fragment slot="answer">
+
+Existing containers usually keep running, because they're supervised by containerd shims, not by containerd's main process or the kubelet. But the kubelet can't observe or change anything: PLEG relists fail or hang, and after three minutes the kubelet reports the runtime unhealthy and the node becomes NotReady. New Pods can't be created, crashed containers aren't restarted, exec and logs fail, and probes that use exec fail. If the node stays NotReady, the control plane eventually evicts its Pods and recreates them elsewhere. When containerd comes back, it reconnects to the shims and the kubelet reconciles.
+
+</Fragment>
+
+**Visual:** [Failure Simulator: container runtime](/k8s-handbook/labs/failure-simulator/)
+
+**Follow-ups:** 為什麼重啟 containerd 不會殺掉容器？（shim 是獨立 process）· 什麼情況會？（shim 也掛掉、或 systemd 設定 KillMode 不當）
+
+**Common mistakes:** 認為 containerd 重啟會停止所有容器。
+
+**Sources:** [containerd shim v2 architecture](https://github.com/containerd/containerd/blob/main/core/runtime/v2/README.md)
+
+</Question>
+
+<Question id="kubelet-009">
+<Fragment slot="answer">
+
+First I check the Ready condition's status and message. Unknown means the control plane stopped hearing from the kubelet — the kubelet or the node is down, or there's a network problem between the node and the API Server — so I check the Lease renew time, node reachability and the cloud console. False with a message means the kubelet is alive and reporting a problem: "PLEG is not healthy" points to the runtime, "network plugin not ready" to the CNI, and pressure conditions to resources. On the node I check kubelet and containerd service status and logs, `crictl` output, disk, inodes, memory, PIDs, dmesg for OOM or I/O errors, and the kubelet client certificate expiry. I also check whether many nodes are affected at once, which suggests a shared cause like an API Server or network issue.
+
+</Fragment>
+
+**Visual:** [Troubleshooting steps](#troubleshooting)
+
+**Follow-ups:** 一個 AZ 的 node 全部 NotReady 時，你會先懷疑什麼？· NotReady 對 Pod 的影響時間軸？
+
+**Common mistakes:** 直接重開機而沒有收集證據。
+
+**Sources:** [Debugging Kubernetes Nodes](https://kubernetes.io/docs/tasks/debug/debug-cluster/)
+
+</Question>
+
+<Question id="kubelet-010">
+<Fragment slot="answer">
+
+CrashLoopBackOff isn't an error itself; it's the kubelet's restart backoff after a container keeps exiting. The kubelet restarts it in the same sandbox, doubling the delay from ten seconds up to five minutes, and resets the backoff after ten minutes of stable running. To investigate, I look at the last termination state — exit code and reason — and the previous container's logs. Exit code 137 with reason OOMKilled means memory limits; 1 or similar means an application error, often configuration or a missing dependency; 139 is a segfault. I also check whether a liveness or startup probe is killing it, recent config or image changes, and events for mount or permission problems.
+
+</Fragment>
+
+**Visual:** [Container restart behavior](#container-restart-behavior)
+
+**Follow-ups:** 如何在容器啟動即崩潰時除錯？（`kubectl debug` 複製 Pod 並覆寫 command）· 為什麼 backoff 對大規模故障是好事？
+
+**Common mistakes:** 以為 CrashLoopBackOff 代表 Pod 被重新排程。
+
+**Sources:** [Pod Lifecycle – container restarts](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#restart-policy) · KEP-4603 Tune CrashLoopBackOff
+
+</Question>
+
+## Common Misconceptions
+
+| 錯誤說法                      | 正確理解                                     |
+| ----------------------------- | -------------------------------------------- |
+| Scheduler 通知 kubelet        | kubelet watch 自己的 Pod                     |
+| kubelet 直接呼叫 CNI / runc   | 由 runtime（containerd）呼叫                 |
+| Readiness 失敗會重啟容器      | 只移出 endpoints                             |
+| kubelet eviction 尊重 PDB     | 不尊重；PDB 只約束 Eviction API              |
+| containerd 重啟會殺掉所有容器 | Shim 讓容器繼續運行                          |
+| Node status 每 10 秒寫一次    | Lease 每 10 秒；status 只在變化時或每 5 分鐘 |
+
+## References
+
+- Docs: [Nodes](https://kubernetes.io/docs/concepts/architecture/nodes/) · [Pod Lifecycle](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/) · [Node-pressure Eviction](https://kubernetes.io/docs/concepts/scheduling-eviction/node-pressure-eviction/) · [CRI](https://kubernetes.io/docs/concepts/architecture/cri/) · [Sidecar Containers](https://kubernetes.io/docs/concepts/workloads/pods/sidecar-containers/)
+- Source (v1.37.3): `pkg/kubelet/kubelet.go`（`syncLoop`、PLEG constants）、`pkg/kubelet/pod_workers.go`、`pkg/kubelet/kuberuntime/`、`pkg/kubelet/eviction/defaults_linux.go`、`pkg/kubelet/apis/config/v1beta1/defaults.go`
+- KEPs: KEP-589 Efficient node heartbeats · KEP-3386 Evented PLEG · KEP-753 Sidecar containers · KEP-4603 Tune CrashLoopBackOff
+- Kubernetes The Hard Way: `docs/09-bootstrapping-kubernetes-workers.md`（kubelet、containerd、CNI 的相依關係）

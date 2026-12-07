@@ -1,0 +1,35 @@
+---
+title: Scheduling Decision Explorer
+description: Configure a Pod's resource requests, tolerations, node affinity and topology spread, mark nodes NotReady or cordoned, and see which filter rejects each node, how the remaining nodes are scored with the default plugin weights, and the FailedScheduling message an unschedulable Pod would get.
+sidebar:
+  order: 5
+  label: Scheduling
+---
+
+import SchedulingExplorer from '../../../components/labs/SchedulingExplorer.astro';
+
+調整 Pod spec 與 node 狀態，觀察 scheduler 的兩個階段：**Filter**（這個 node 能不能放）與 **Score**（能放的 nodes 中哪個最好）。
+
+:::caution[簡化模型]
+
+- Filter 的**順序**與**錯誤訊息**依 v1.37.3 預設 profile（`pkg/scheduler/apis/config/v1/default_plugins.go` 與各 plugin 的 `ErrReason`）：每個 node 在第一個失敗的 filter 停止，`0/N nodes are available` 訊息是各原因的計數排序後串接。
+- Score 使用預設權重（TaintToleration 3、NodeAffinity 2、PodTopologySpread 2、NodeResourcesFit 1、NodeResourcesBalancedAllocation 1），但每個 plugin 的分數公式是簡化版，**不是**真實 scheduler 的精確計算。
+- 省略 InterPodAffinity、ImageLocality、volumes、ports、preemption 與 `percentageOfNodesToScore`。
+
+:::
+
+<SchedulingExplorer />
+
+## 試試看
+
+1. 把 CPU request 調到 `5`：只剩少數 nodes 有空間，看 `Insufficient cpu`。
+2. 把 Memory request 調到 `10`：`node-b` CPU 很空但 memory 不夠——scheduler 看的是 **requests**，每種資源分開計算。
+3. 勾選 GPU toleration：`node-d` 變成 feasible，而且因為很空而得到高分。Toleration 只是「允許」，要「限定」到 GPU nodes 還需要 node affinity。
+4. 把 `node-c` 的 Ready 取消：它被 `node.kubernetes.io/not-ready:NoSchedule` taint 擋下，訊息是 `untolerated taint(s)`，而不是 node 狀態。
+5. Topology spread 選 `DoNotSchedule`、maxSkew `1`：`zone-a` 已經有 3 個同 app Pods，被 filter 掉。改成 `ScheduleAnyway` 則變成分數上的偏好。
+6. Required zone 選 `zone-a`，再把 memory 調高：所有 nodes 都被拒絕，看組合後的 `FailedScheduling` 訊息。
+
+## 相關內容
+
+- [Ch04 Scheduling constraints compared](/k8s-handbook/chapters/04-scheduler/#scheduling-constraints-compared)
+- [情境題 · Scheduling and Capacity](/k8s-handbook/troubleshooting/scheduling-capacity/)

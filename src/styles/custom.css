@@ -1,0 +1,572 @@
+/* ==========================================================================
+   k8s-handbook visual system
+   Component color legend (keep in sync with Mermaid classDefs, see /conventions/):
+     cp    Control Plane      blue
+     store etcd / state       purple
+     node  Node / data plane  green
+     net   Network            orange
+     ext   External / user    gray
+     fail  Failure            red
+   ========================================================================== */
+
+:root {
+  --k-cp: #2563eb;
+  --k-store: #7c3aed;
+  --k-node: #16a34a;
+  --k-net: #ea580c;
+  --k-ext: #64748b;
+  --k-fail: #dc2626;
+  --k-foundation: #0891b2;
+  --k-intermediate: #ca8a04;
+  --k-advanced: #c026d3;
+  --k-radius: 0.6rem;
+  --sl-content-width: 50rem;
+}
+
+/* ---------- Reading progress ---------- */
+.k-progress {
+  position: fixed;
+  inset: 0 0 auto 0;
+  height: 3px;
+  z-index: 1000;
+  pointer-events: none;
+}
+.k-progress-bar {
+  height: 100%;
+  width: 0;
+  background: var(--sl-color-accent);
+  transition: width 80ms linear;
+}
+
+/* ---------- Chapter meta ---------- */
+.k-chapter-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 0.9rem;
+  align-items: center;
+  margin-top: 0.75rem;
+  font-size: var(--sl-text-sm);
+  color: var(--sl-color-gray-3);
+}
+.k-chapter-done,
+.kq-actions button,
+.kqi-filters button,
+.kqi-reset-btn,
+.klab button {
+  font: inherit;
+  font-size: var(--sl-text-xs);
+  padding: 0.3rem 0.7rem;
+  border-radius: 999px;
+  border: 1px solid var(--sl-color-gray-5);
+  background: var(--sl-color-bg);
+  color: var(--sl-color-text);
+  cursor: pointer;
+  min-height: 2rem;
+}
+.k-chapter-done[aria-pressed='true'],
+.kq-actions button[aria-pressed='true'],
+.kqi-filters button[aria-pressed='true'],
+.klab button[aria-pressed='true'] {
+  background: var(--sl-color-accent);
+  border-color: var(--sl-color-accent);
+  color: var(--sl-color-black);
+}
+
+/* ---------- Question ---------- */
+.kq {
+  border: 1px solid var(--sl-color-gray-5);
+  border-left: 4px solid var(--sl-color-accent);
+  border-radius: var(--k-radius);
+  margin: 1.25rem 0;
+  background: var(--sl-color-bg-nav);
+  scroll-margin-top: calc(var(--sl-nav-height) + 1rem);
+}
+.kq[data-level='foundation'] {
+  border-left-color: var(--k-foundation);
+}
+.kq[data-level='intermediate'] {
+  border-left-color: var(--k-intermediate);
+}
+.kq[data-level='advanced'] {
+  border-left-color: var(--k-advanced);
+}
+.kq summary {
+  cursor: pointer;
+  padding: 0.85rem 1rem 0.6rem;
+  list-style: none;
+  display: grid;
+  gap: 0.3rem;
+}
+.kq summary::-webkit-details-marker {
+  display: none;
+}
+.kq-head {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  font-size: var(--sl-text-xs);
+}
+.kq-id {
+  font-family: var(--sl-font-mono);
+  color: var(--sl-color-gray-3);
+  text-decoration: none;
+}
+.kq-level {
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 0.05rem 0.45rem;
+  border-radius: 999px;
+  color: #fff;
+  white-space: nowrap;
+}
+.kq-level-foundation {
+  background: var(--k-foundation);
+}
+.kq-level-intermediate {
+  background: var(--k-intermediate);
+}
+.kq-level-advanced {
+  background: var(--k-advanced);
+}
+.kq-flags {
+  margin-left: auto;
+  color: var(--sl-color-accent-high);
+}
+.kq-q {
+  font-weight: 600;
+  font-size: var(--sl-text-base);
+  color: var(--sl-color-white);
+  line-height: 1.45;
+}
+.kq-hint {
+  font-size: var(--sl-text-xs);
+  color: var(--sl-color-gray-3);
+}
+.kq details[open] .kq-hint {
+  display: none;
+}
+.kq-body {
+  padding: 0 1rem 0.5rem;
+  border-top: 1px dashed var(--sl-color-gray-5);
+}
+.kq-label {
+  margin: 0.9rem 0 0.3rem;
+  font-size: var(--sl-text-xs);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--sl-color-accent-high);
+  font-weight: 700;
+}
+.kq-answer .sl-markdown-content {
+  background: var(--sl-color-accent-low);
+  border-radius: 0.4rem;
+  padding: 0.6rem 0.8rem;
+}
+.kq-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  padding: 0.5rem 1rem 0.8rem;
+}
+
+/* ---------- Question index / review ---------- */
+.kqi-summary {
+  color: var(--sl-color-gray-2);
+}
+.kqi-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin: 0.6rem 0;
+}
+.kqi-group h3 {
+  margin-top: 1.5rem;
+  font-size: var(--sl-text-lg);
+}
+.kqi-group ul {
+  list-style: none;
+  padding: 0;
+  margin: 0.5rem 0;
+}
+.kqi-group li {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  padding: 0.45rem 0;
+  border-bottom: 1px solid var(--sl-color-hairline);
+}
+.kqi-group li a {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  align-items: baseline;
+  text-decoration: none;
+  color: var(--sl-color-text);
+  flex: 1;
+}
+.kqi-group li code {
+  font-size: var(--sl-text-xs);
+  color: var(--sl-color-gray-3);
+}
+.kqi-q {
+  flex-basis: 100%;
+}
+.kqi-flags {
+  color: var(--sl-color-accent-high);
+  white-space: nowrap;
+}
+.kqi-reset {
+  margin-top: 2rem;
+}
+
+/* ---------- Dashboard ---------- */
+.kd-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(8rem, 1fr));
+  gap: 0.6rem;
+  margin: 1rem 0 0.6rem;
+}
+.kd-stats > div {
+  border: 1px solid var(--sl-color-gray-5);
+  border-radius: var(--k-radius);
+  padding: 0.7rem 0.9rem;
+  display: flex;
+  gap: 0.35rem;
+  align-items: baseline;
+}
+.kd-stats strong {
+  font-size: 1.6rem;
+  color: var(--sl-color-white);
+}
+.kd-stats span {
+  font-size: var(--sl-text-sm);
+  color: var(--sl-color-gray-3);
+}
+.kd-bar {
+  height: 0.5rem;
+  border-radius: 999px;
+  background: var(--sl-color-gray-6);
+  overflow: hidden;
+}
+.kd-bar > div {
+  height: 100%;
+  width: 0;
+  background: var(--sl-color-accent);
+}
+.kd h2 {
+  font-size: var(--sl-text-h3);
+  margin: 2rem 0 0.75rem;
+  color: var(--sl-color-white);
+}
+.kd-weeks {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.kd-weeks li {
+  display: grid;
+  grid-template-columns: 2.6rem 1fr auto;
+  gap: 0.6rem;
+  align-items: center;
+  padding: 0.5rem 0;
+  border-bottom: 1px solid var(--sl-color-hairline);
+}
+.kd-week {
+  font-weight: 700;
+  color: var(--sl-color-accent-high);
+}
+.kd-links {
+  display: flex;
+  gap: 0.3rem;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.kd-links a {
+  font-family: var(--sl-font-mono);
+  font-size: var(--sl-text-xs);
+  padding: 0.15rem 0.45rem;
+  border: 1px solid var(--sl-color-gray-5);
+  border-radius: 0.35rem;
+  text-decoration: none;
+  color: var(--sl-color-text);
+}
+.kd-links a.kd-done {
+  background: var(--sl-color-accent-low);
+  border-color: var(--sl-color-accent);
+}
+.kd-links a.kd-lab {
+  border-style: dashed;
+}
+.kd-table-wrap {
+  overflow-x: auto;
+}
+.kd-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--sl-text-sm);
+}
+.kd-table th,
+.kd-table td {
+  padding: 0.45rem 0.5rem;
+  border-bottom: 1px solid var(--sl-color-hairline);
+  text-align: left;
+  white-space: nowrap;
+}
+.kd-table td:nth-child(2) {
+  white-space: normal;
+  min-width: 12rem;
+}
+.kd-table tr.kd-done td {
+  color: var(--sl-color-gray-3);
+}
+.kd-prio {
+  font-size: 0.65rem;
+  color: var(--sl-color-gray-3);
+  border: 1px solid var(--sl-color-gray-5);
+  border-radius: 0.25rem;
+  padding: 0 0.25rem;
+}
+
+/* ---------- Diagrams ---------- */
+.sl-markdown-content pre.mermaid,
+.sl-markdown-content .mermaid {
+  background: #ffffff;
+  border: 1px solid var(--sl-color-gray-5);
+  border-radius: var(--k-radius);
+  padding: 0.75rem;
+  overflow-x: auto;
+  text-align: center;
+}
+:root[data-theme='dark'] .sl-markdown-content pre.mermaid,
+:root[data-theme='dark'] .sl-markdown-content .mermaid {
+  background: #0f172a;
+}
+.sl-markdown-content .mermaid svg {
+  max-width: 100%;
+  height: auto;
+}
+.k-figure-caption {
+  font-size: var(--sl-text-sm);
+  color: var(--sl-color-gray-3);
+  margin-top: 0.4rem;
+}
+
+/* Legend chips */
+.k-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  padding: 0;
+  list-style: none;
+}
+.k-legend li {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: var(--sl-text-sm);
+  margin: 0 !important;
+}
+.k-legend li::before {
+  content: '';
+  width: 0.9rem;
+  height: 0.9rem;
+  border-radius: 0.2rem;
+  background: var(--chip);
+}
+
+/* ---------- Scenario (progressive reveal) ---------- */
+.sl-markdown-content details.k-reveal {
+  border: 1px solid var(--sl-color-gray-5);
+  border-radius: var(--k-radius);
+  padding: 0.4rem 0.9rem;
+  margin: 0.6rem 0;
+}
+.sl-markdown-content details.k-reveal > summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.k-sim {
+  font-size: var(--sl-text-xs);
+  font-weight: 700;
+  color: var(--k-fail);
+  letter-spacing: 0.04em;
+}
+
+/* ---------- Interactive labs ---------- */
+.klab {
+  border: 1px solid var(--sl-color-gray-5);
+  border-radius: var(--k-radius);
+  padding: 1rem;
+  margin: 1rem 0;
+  background: var(--sl-color-bg-nav);
+}
+.klab-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-bottom: 0.75rem;
+}
+.klab-controls label {
+  font-size: var(--sl-text-sm);
+  display: inline-flex;
+  gap: 0.35rem;
+  align-items: center;
+}
+.klab select,
+.klab input[type='number'] {
+  font: inherit;
+  font-size: var(--sl-text-sm);
+  padding: 0.25rem 0.4rem;
+  border-radius: 0.35rem;
+  border: 1px solid var(--sl-color-gray-5);
+  background: var(--sl-color-bg);
+  color: var(--sl-color-text);
+}
+.klab-out {
+  font-size: var(--sl-text-sm);
+}
+.klab-out h4 {
+  margin: 0.8rem 0 0.3rem;
+  font-size: var(--sl-text-sm);
+  color: var(--sl-color-accent-high);
+}
+.klab-out ul {
+  margin: 0.2rem 0 0.4rem;
+  padding-left: 1.2rem;
+}
+.klab-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+  gap: 0.6rem;
+}
+.klab-card {
+  border: 1px solid var(--sl-color-gray-5);
+  border-radius: 0.45rem;
+  padding: 0.55rem 0.7rem;
+  background: var(--sl-color-bg);
+}
+.klab-card.ok {
+  border-left: 4px solid var(--k-node);
+}
+.klab-card.warn {
+  border-left: 4px solid var(--k-intermediate);
+}
+.klab-card.bad {
+  border-left: 4px solid var(--k-fail);
+}
+.klab-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  margin: 0.5rem 0;
+}
+ol.klab-steps {
+  list-style: none;
+  padding: 0;
+}
+ol.klab-steps li {
+  margin: 0;
+}
+.klab button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.klab button.klab-tier-cp {
+  border-left: 4px solid var(--k-cp);
+}
+.klab button.klab-tier-store {
+  border-left: 4px solid var(--k-store);
+}
+.klab button.klab-tier-node {
+  border-left: 4px solid var(--k-node);
+}
+.klab button.klab-tier-net {
+  border-left: 4px solid var(--k-net);
+}
+.klab button.klab-tier-ext {
+  border-left: 4px solid var(--k-ext);
+}
+.klab pre {
+  font-size: var(--sl-text-xs);
+  padding: 0.6rem 0.8rem;
+  border-radius: 0.45rem;
+  background: var(--sl-color-bg);
+  border: 1px solid var(--sl-color-gray-5);
+  overflow-x: auto;
+  white-space: pre;
+}
+.klab-card p {
+  margin: 0.25rem 0;
+}
+.klab-kv dd p {
+  margin: 0;
+}
+.klab .kd-table input[type='checkbox'] {
+  width: 1.1rem;
+  height: 1.1rem;
+}
+.klab-steps button[data-active='true'] {
+  outline: 2px solid var(--sl-color-accent);
+}
+.klab-nodes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin: 0.6rem 0;
+}
+.klab-member {
+  width: 5.2rem;
+  padding: 0.5rem 0.3rem;
+  text-align: center;
+  border-radius: 0.5rem;
+  border: 2px solid var(--k-node);
+  font-size: var(--sl-text-xs);
+  cursor: pointer;
+  background: var(--sl-color-bg);
+  color: var(--sl-color-text);
+  font: inherit;
+}
+.klab-member[data-down='true'] {
+  border-color: var(--k-fail);
+  opacity: 0.55;
+  text-decoration: line-through;
+}
+.klab-member[data-leader='true'] {
+  box-shadow: 0 0 0 3px var(--k-store);
+}
+.klab-member[data-side='B'] {
+  border-style: dashed;
+}
+.klab-kv {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.2rem 0.8rem;
+  font-size: var(--sl-text-sm);
+}
+.klab-kv dt {
+  color: var(--sl-color-gray-3);
+}
+.klab-kv dd {
+  margin: 0;
+}
+.klab-note {
+  font-size: var(--sl-text-xs);
+  color: var(--sl-color-gray-3);
+  margin-top: 0.6rem;
+}
+
+@media (max-width: 50rem) {
+  .kq summary {
+    padding: 0.75rem 0.8rem 0.5rem;
+  }
+  .kq-body {
+    padding: 0 0.8rem 0.4rem;
+  }
+  .kd-weeks li {
+    grid-template-columns: 2.3rem 1fr;
+  }
+  .kd-links {
+    grid-column: 2;
+    justify-content: flex-start;
+  }
+}

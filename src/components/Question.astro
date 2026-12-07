@@ -1,0 +1,103 @@
+---
+/**
+ * Collapsible interview question.
+ * Metadata (level, English question) comes from src/data/questions/ — the single source of truth.
+ *
+ * Usage in MDX:
+ *   <Question id="api-001">
+ *     <Fragment slot="answer">Concise English answer (30–90 s spoken).</Fragment>
+ *     zh-TW deep explanation, then **Visual:** / **Follow-ups:** / **Common mistakes:** / **Sources:** lists.
+ *   </Question>
+ */
+import { getQuestion, levelLabel } from '../data/questions';
+
+interface Props {
+  id: string;
+}
+
+const { id } = Astro.props;
+const meta = getQuestion(id);
+---
+
+<section class="kq not-content" id={id} data-qid={id} data-level={meta.level}>
+  <details class="kq-details">
+    <summary>
+      <span class="kq-head">
+        <a class="kq-id" href={`#${id}`} aria-label={`Permalink ${id}`}>
+          {id}
+        </a>
+        <span class={`kq-level kq-level-${meta.level}`}>{levelLabel[meta.level]}</span>
+        <span class="kq-flags" aria-hidden="true"></span>
+      </span>
+      <span class="kq-q">{meta.q}</span>
+      <span class="kq-hint">先口頭回答，再點開對照 ▸</span>
+    </summary>
+    <div class="kq-body">
+      <div class="kq-answer">
+        <p class="kq-label">English answer · 30–90 s</p>
+        <div class="sl-markdown-content">
+          <slot name="answer" />
+        </div>
+      </div>
+      <div class="kq-explain">
+        <p class="kq-label">中文深入解析</p>
+        <div class="sl-markdown-content">
+          <slot />
+        </div>
+      </div>
+    </div>
+  </details>
+  <div class="kq-actions" role="group" aria-label={`${id} progress`}>
+    <button type="button" data-flag="understood" aria-pressed="false">
+      ✓ 已理解
+    </button>
+    <button type="button" data-flag="review" aria-pressed="false">
+      ↻ 待複習
+    </button>
+    <button type="button" data-flag="bookmark" aria-pressed="false">
+      ★ 書籤
+    </button>
+  </div>
+</section>
+
+<script>
+  import { load, getFlag, toggleFlag, onChange, type QuestionFlag } from '../scripts/progress';
+
+  const icons: Record<QuestionFlag, string> = { understood: '✓', review: '↻', bookmark: '★' };
+
+  function render() {
+    const state = load();
+    document.querySelectorAll<HTMLElement>('.kq[data-qid]').forEach((el) => {
+      const id = el.dataset.qid!;
+      const flags: string[] = [];
+      el.querySelectorAll<HTMLButtonElement>('button[data-flag]').forEach((btn) => {
+        const flag = btn.dataset.flag as QuestionFlag;
+        const on = getFlag(state, id, flag);
+        btn.setAttribute('aria-pressed', String(on));
+        if (on) flags.push(icons[flag]);
+      });
+      const f = el.querySelector('.kq-flags');
+      if (f) f.textContent = flags.join(' ');
+    });
+  }
+
+  document.addEventListener('click', (e) => {
+    const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('.kq button[data-flag]');
+    if (!btn) return;
+    const id = btn.closest<HTMLElement>('.kq')?.dataset.qid;
+    if (id) toggleFlag(id, btn.dataset.flag as QuestionFlag);
+  });
+
+  // Open a question when navigated to by its anchor (e.g. from the Review page).
+  function openFromHash() {
+    const id = decodeURIComponent(location.hash.slice(1));
+    if (!id) return;
+    const el = document.getElementById(id);
+    el?.querySelector('details')?.setAttribute('open', '');
+  }
+
+  render();
+  openFromHash();
+  onChange(render);
+  window.addEventListener('hashchange', openFromHash);
+</script>

@@ -1,0 +1,522 @@
+---
+title: 11 · Storage Internals
+description: PersistentVolume, PersistentVolumeClaim and StorageClass ownership, CSI architecture and sidecars, dynamic provisioning, external provisioner and attacher, ControllerPublishVolume, NodeStageVolume and NodePublishVolume, volume topology and WaitForFirstConsumer, access modes, StatefulSet storage, and attachment, mount and latency troubleshooting.
+---
+
+import Question from '../../../components/Question.astro';
+import { Steps } from '@astrojs/starlight/components';
+
+## Learning Objectives
+
+Storage 是 Kubernetes 裡**最多元件接力**的路徑：一個 PVC 從建立到 Pod 內能寫入，會經過 kube-apiserver、PV controller、scheduler、external-provisioner、attach/detach controller、external-attacher、kubelet 與 CSI node plugin。面試會考：
+
+- PV / PVC / StorageClass 各自由誰建立、誰擁有、誰綁定；Binding 為什麼是一對一且雙向。
+- CSI 的元件切分：controller plugin + sidecars（provisioner、attacher、resizer…）、node plugin + node-driver-registrar，以及它們**透過 API 物件**而不是互相呼叫來協調。
+- 四個關鍵 CSI 呼叫：`CreateVolume`、`ControllerPublishVolume`、`NodeStageVolume`、`NodePublishVolume`，各在哪一步、由誰觸發、失敗時長什麼樣。
+- Volume topology 與 `WaitForFirstConsumer`：為什麼 `Immediate` binding 會讓 Pod 永遠排程不上。
+- Access modes 的真實語意（`ReadWriteOnce` 是 per node，不是 per Pod）、StatefulSet 的 PVC 行為。
+- 掛載失敗、Multi-Attach、I/O 延遲的系統化排查。
+
+## Mental Model
+
+> **PVC 是需求，PV 是供給，StorageClass 是「怎麼生產供給」的配方。** Kubernetes 本身不懂任何儲存系統：它把「需要一顆 volume」「把 volume 接到這台 node」「把 volume 掛到這個 Pod」寫成 API 物件，由 CSI driver 的元件 watch 這些物件並呼叫儲存後端。
+
+| 物件                    | 範圍                    | 誰建立                                             | 意義                                                                         |
+| ----------------------- | ----------------------- | -------------------------------------------------- | ---------------------------------------------------------------------------- |
+| `PersistentVolumeClaim` | Namespace               | 使用者 / StatefulSet controller                    | 「我需要 X Gi、某 access mode、某 class 的儲存」                             |
+| `PersistentVolume`      | Cluster                 | 管理者（static）或 external-provisioner（dynamic） | 一顆實際存在的 volume，記錄 driver 與 `volumeHandle`                         |
+| `StorageClass`          | Cluster                 | 管理者                                             | Provisioner、參數、`reclaimPolicy`、`volumeBindingMode`、`allowedTopologies` |
+| `VolumeAttachment`      | Cluster                 | Attach/detach controller（KCM）                    | 「把 PV 接到 node N」的意圖與結果                                            |
+| `CSIDriver`             | Cluster                 | Driver 安裝時                                      | Driver 能力：是否需要 attach、是否要 Pod 資訊、fsGroup 政策                  |
+| `CSINode`               | Cluster（每 node 一個） | kubelet（driver 註冊時）                           | 這台 node 上有哪些 driver、node ID、topology keys、可接的 volume 數          |
+
+三層狀態要分清楚：**Provisioned**（儲存後端有這顆 volume）→ **Attached**（volume 接到某台 node，例如雲端磁碟出現在 VM 上）→ **Mounted**（掛載到 node 的 staging 路徑，再 bind mount 進 Pod）。大多數 storage 事故就是卡在其中一層。
+
+## Architecture
+
+```mermaid
+flowchart LR
+  accTitle: CSI components and the API objects they coordinate through
+  accDescr: kube-apiserver stores PVCs, PVs, StorageClasses, VolumeAttachments, CSIDriver and CSINode objects. In the control plane, the PV controller and attach/detach controller run in kube-controller-manager, and the scheduler's VolumeBinding plugin chooses a node. The CSI controller plugin runs as a Deployment with sidecars, external-provisioner and external-attacher, which watch PVCs and VolumeAttachments and call the driver over a Unix socket using gRPC. The driver then calls the storage backend's API. On each node, the kubelet calls the CSI node plugin's gRPC socket to stage and publish volumes, and node-driver-registrar registers the driver with the kubelet.
+  api["kube-apiserver<br/>PVC, PV, StorageClass,<br/>VolumeAttachment, CSINode"]:::cp
+  kcm["kube-controller-manager<br/>PV controller, A/D controller"]:::cp -. watch / write .-> api
+  sched["kube-scheduler<br/>VolumeBinding plugin"]:::cp -. watch / write .-> api
+  subgraph ctrl["CSI controller Deployment"]
+    prov["external-provisioner"]:::node
+    att["external-attacher"]:::node
+    drvc["CSI driver<br/>(controller service)"]:::node
+  end
+  prov -. "watch PVC" .-> api
+  att -. "watch VolumeAttachment" .-> api
+  prov -->|"gRPC CreateVolume<br/>Unix socket"| drvc
+  att -->|"gRPC ControllerPublish<br/>Unix socket"| drvc
+  drvc -->|"cloud / array API"| backend["Storage backend"]:::ext
+  subgraph node["Each node"]
+    kubelet["kubelet<br/>volume manager"]:::node
+    drvn["CSI driver<br/>(node service)"]:::node
+  end
+  kubelet -. watch .-> api
+  kubelet -->|"gRPC NodeStage /<br/>NodePublish"| drvn
+  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
+  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
+  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
+```
+
+| 元件                              | 跑在哪                | Watch 什麼                  | 做什麼                                                                               |
+| --------------------------------- | --------------------- | --------------------------- | ------------------------------------------------------------------------------------ |
+| PV controller（KCM）              | Control plane         | PVC、PV、StorageClass       | Binding、標記需要哪個 provisioner、reclaim（Delete / Retain）                        |
+| VolumeBinding plugin（scheduler） | Control plane         | PVC、PV、CSIStorageCapacity | 依 topology 與容量過濾 node；`WaitForFirstConsumer` 時寫入 selected node             |
+| Attach/detach controller（KCM）   | Control plane         | Pods、Nodes、PV             | 依「哪些 Pod 排到哪台 node」建立 / 刪除 `VolumeAttachment`                           |
+| external-provisioner              | Controller Deployment | PVC                         | 呼叫 `CreateVolume` / `DeleteVolume`，建立 PV 物件                                   |
+| external-attacher                 | Controller Deployment | `VolumeAttachment`          | 呼叫 `ControllerPublishVolume` / `ControllerUnpublishVolume`，回寫 `status.attached` |
+| external-resizer、snapshotter 等  | Controller Deployment | PVC、VolumeSnapshot         | 擴充、快照                                                                           |
+| kubelet volume manager            | 每個 node             | 本機 Pods                   | 等待 attach 完成、呼叫 `NodeStageVolume` / `NodePublishVolume`、處理 fsGroup         |
+| node-driver-registrar             | 每 node 的 sidecar    | —                           | 透過 kubelet plugin registration 註冊 driver socket，讓 kubelet 寫入 `CSINode`       |
+
+**沒有元件直接呼叫另一個元件的 controller**：A/D controller 不呼叫 external-attacher，它只建立 `VolumeAttachment`；scheduler 不呼叫 provisioner，它只在 PVC 上加 annotation。這與 [Ch.05](/k8s-handbook/chapters/05-controllers/) 的 controller 模式完全一致，也讓每一段可以獨立失敗、獨立重試。
+
+## Internal Mechanism
+
+### PV, PVC and binding
+
+- **Binding**：PV controller watch 新的 PVC，找到符合（容量 ≥ 需求、access modes、class、selector）的 PV 並綁定。綁定是**一對一**、透過 `claimRef` 的**雙向**連結，綁定後具排他性；找不到時 PVC 會**無限期**保持 unbound，直到有符合的 PV 出現（`concepts/storage/persistent-volumes.md`）。可能綁到比需求大的 PV。
+- **Phases**：PV 有 `Available`、`Bound`、`Released`（PVC 刪了但資源還沒回收）、`Failed`。
+- **Storage Object in Use Protection**：使用中的 PVC 帶 `kubernetes.io/pvc-protection` finalizer，被 Pod 使用時刪除只會進入 `Terminating`；綁定中的 PV 帶 `kubernetes.io/pv-protection`。這是「PVC 刪不掉」最常見的原因，**不是 bug**。
+- **Reclaim policy**：`Delete`（刪除 PV 時一併刪掉後端 volume）、`Retain`（手動回收），`Recycle` 已 deprecated。動態建立的 PV 繼承 StorageClass 的 `reclaimPolicy`，**未設定時預設 `Delete`**（`concepts/storage/storage-classes.md`）。`HonorPVReclaimPolicy`（v1.33 GA）以 finalizer 確保 `Delete` policy 的 PV 只在後端 volume 刪除後才移除，即使 PV 比 PVC 先被刪。
+
+:::caution[預設 `Delete` 的風險]
+資料庫的 PVC 被誤刪（例如刪掉整個 namespace），在預設 `Delete` 下後端磁碟也會被刪除。重要資料使用 `reclaimPolicy: Retain` 的 StorageClass，或在 PV 上改為 `Retain`。
+:::
+
+### CSI architecture
+
+CSI（Container Storage Interface）是 container orchestrator 與儲存 driver 之間的 gRPC 規格。Kubernetes 端把它拆成兩組元件：
+
+| 部分                  | 部署方式                                                       | 實作的 CSI services       | 搭配的 sidecars                                                                                 |
+| --------------------- | -------------------------------------------------------------- | ------------------------- | ----------------------------------------------------------------------------------------------- |
+| **Controller plugin** | Deployment / StatefulSet（通常 2 replicas + leader election）  | Identity + **Controller** | external-provisioner、external-attacher、external-resizer、external-snapshotter、liveness-probe |
+| **Node plugin**       | DaemonSet（每 node 一個，privileged，掛載 `/var/lib/kubelet`） | Identity + **Node**       | node-driver-registrar、liveness-probe                                                           |
+
+為什麼要 sidecar：CSI 規格是**與 orchestrator 無關**的；driver 作者只實作 gRPC services，Kubernetes 專屬的 watch / 寫回 API 邏輯由社群維護的 sidecars 負責。Sidecar 與 driver 在同一個 Pod 內，透過 **Unix domain socket** 上的 gRPC 溝通。
+
+`CSIDriver` 物件告訴 Kubernetes driver 的能力：
+
+- `attachRequired: false` → 不需要 attach 階段（例如 NFS 類 driver），A/D controller 不建立 `VolumeAttachment`，跳過 `ControllerPublishVolume`。
+- `podInfoOnMount: true` → `NodePublishVolume` 會收到 Pod 名稱、namespace、UID 等資訊。
+- `fsGroupPolicy` → 由誰處理 fsGroup 的權限變更（kubelet 或 driver）。
+
+### Dynamic provisioning end to end
+
+```mermaid
+sequenceDiagram
+  accTitle: From PVC creation to a running Pod with WaitForFirstConsumer
+  accDescr: A user creates a PVC and a Pod. The scheduler's VolumeBinding plugin filters nodes by topology and capacity, picks a node, and writes the selected-node annotation onto the PVC. The PV controller marks the claim with the provisioner name. external-provisioner sees the PVC, calls CreateVolume with that node's topology, and creates a PV that kube-apiserver binds to the PVC. The scheduler then binds the Pod to the node. The attach/detach controller creates a VolumeAttachment, external-attacher calls ControllerPublishVolume and sets attached to true. The kubelet waits for the attachment, calls NodeStageVolume once per node to format and mount the device at a staging path, then NodePublishVolume to bind-mount it into the Pod's directory, and starts the containers.
+  autonumber
+  participant A as kube-apiserver
+  participant S as kube-scheduler
+  participant P as external-provisioner
+  participant D as A/D controller
+  participant T as external-attacher
+  participant K as kubelet
+  participant N as CSI node plugin
+  Note over A: PVC Pending, Pod created
+  A--)S: watch Pod with unbound PVC
+  S->>A: PVC annotation selected-node = node-a
+  A--)P: watch PVC
+  P->>P: CreateVolume with node-a topology
+  P->>A: create PV, bind to PVC
+  S->>A: bind Pod to node-a
+  A--)D: watch Pod on node-a
+  D->>A: create VolumeAttachment
+  A--)T: watch VolumeAttachment
+  T->>T: ControllerPublishVolume
+  T->>A: status.attached = true
+  A--)K: watch Pod and attachment
+  K->>N: NodeStageVolume (format + mount at staging path)
+  K->>N: NodePublishVolume (bind mount into Pod)
+  Note over K: containers start
+```
+
+逐步對應的 CSI 呼叫：
+
+| 步驟      | CSI RPC                   | 觸發者                                       | 作用範圍         | 典型動作                                                                                         |
+| --------- | ------------------------- | -------------------------------------------- | ---------------- | ------------------------------------------------------------------------------------------------ |
+| Provision | `CreateVolume`            | external-provisioner（看到 PVC）             | Cluster          | 在雲端 / 陣列上建立 volume，回傳 `volume_id` 與 topology                                         |
+| Attach    | `ControllerPublishVolume` | external-attacher（看到 `VolumeAttachment`） | Volume × node    | 把雲端磁碟接到 VM、在陣列上做 LUN masking                                                        |
+| Stage     | `NodeStageVolume`         | kubelet                                      | **每 node 一次** | 找到裝置、必要時 format、mount 到 node 的 global staging 路徑                                    |
+| Publish   | `NodePublishVolume`       | kubelet                                      | **每 Pod 一次**  | 從 staging 路徑 bind mount 到 `/var/lib/kubelet/pods/<uid>/volumes/kubernetes.io~csi/<pv>/mount` |
+
+拆成 stage 與 publish 的原因：同一顆 `ReadWriteOnce` volume 在同一台 node 上可以給多個 Pod 用，format 與裝置 mount 只做一次（stage），每個 Pod 只需要一次便宜的 bind mount（publish）。刪除時順序相反：`NodeUnpublishVolume` → `NodeUnstageVolume` → `ControllerUnpublishVolume` →（PVC 刪除且 policy 為 `Delete` 時）`DeleteVolume`。
+
+Provisioning 的事件路徑可以直接在 PVC 上看到。PV controller 判斷要交給外部 provisioner 時會發出 `ExternalProvisioning` event（`pkg/controller/volume/persistentvolume/pv_controller.go`）：
+
+```text
+# 模擬 (simulated) — kubectl describe pvc data-db-0（節錄）
+Events:
+  Type    Reason                Age   From                         Message
+  ----    ------                ----  ----                         -------
+  Normal  WaitForFirstConsumer  41s   persistentvolume-controller  waiting for first consumer to be created before binding
+  Normal  ExternalProvisioning  12s   persistentvolume-controller  Waiting for a volume to be created either by the external provisioner 'ebs.csi.aws.com' or manually by the system administrator. If volume creation is delayed, please verify that the provisioner is running and correctly registered.
+  Normal  Provisioning          12s   ebs.csi.aws.com_csi-controller-7d9…  External provisioner is provisioning volume for claim "shop/data-db-0"
+```
+
+前兩個 event 的文字來自 v1.37.3 原始碼；`Provisioning` 來自 external-provisioner（未在本 repo 鏡像，格式為近似）。只看到 `ExternalProvisioning` 而沒有 provisioner 的後續 event，代表 **provisioner 沒在跑、沒有 leader、或 driver 名稱不符**。
+
+### Volume topology and WaitForFirstConsumer
+
+很多儲存是**有拓撲的**：雲端區塊磁碟只能接到同一個 zone 的 VM；local volume 只存在於單一 node。PV 用 `spec.nodeAffinity` 表達「這顆 volume 只能在哪些 node 使用」，scheduler 的 VolumeBinding plugin 會遵守它。
+
+`StorageClass.volumeBindingMode` 決定**何時**綁定與 provision：
+
+| 模式                          | 何時 provision / bind                             | 問題或好處                                                                                       |
+| ----------------------------- | ------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `Immediate`（未設定時的預設） | PVC 一建立就做，**不考慮** Pod 的排程需求         | Volume 可能建在 zone a，但 Pod 的 nodeSelector / affinity / 資源只允許 zone b → Pod 永遠 Pending |
+| `WaitForFirstConsumer`        | 等到有 Pod 使用這個 PVC，並由 scheduler 選好 node | Scheduler 同時考慮 Pod 的所有限制（資源、affinity、taints、topology spread）與 volume 拓撲       |
+
+`WaitForFirstConsumer` 的機制：
+
+<Steps>
+
+1. PVC 建立後保持 `Pending`，PV controller 發出 `WaitForFirstConsumer` event（「waiting for first consumer to be created before binding」）；有 Pod 在等它時 reason 改為 `WaitForPodScheduled`。
+2. Scheduler 排程使用它的 Pod：VolumeBinding plugin 在 Filter 階段檢查每個候選 node 是否能滿足 volume（已有 PV 的 node affinity；動態 provisioning 時檢查 `allowedTopologies` 與 `CSIStorageCapacity`）。
+3. 選定 node 後，scheduler 在 PVC 上寫入 `volume.kubernetes.io/selected-node` annotation，並等待綁定完成（PreBind）。
+4. external-provisioner 看到 annotation，依該 node 的 topology（例如 `topology.ebs.csi.aws.com/zone`，來自 `CSINode`）呼叫 `CreateVolume`。
+5. Provisioning 失敗時，PV controller 會移除 selected-node annotation（`rescheduleProvisioning`），讓 scheduler 重新選 node。
+
+</Steps>
+
+其他要點：
+
+- 使用 `WaitForFirstConsumer` 時**不要在 Pod 上直接設 `nodeName`**：那會繞過 scheduler，PVC 永遠等不到 selected node（文件建議改用 `nodeSelector` 指定 hostname）。
+- **Storage capacity tracking**（`CSIStorageCapacity`，v1.24 GA）：driver 回報每個 topology 區段的剩餘容量，scheduler 避免把 Pod 排到容量不足的區段（例如 local LVM）。
+- 已綁定的 PV 會**把 Pod 鎖在該拓撲**。zone b 的 PV 只能讓 Pod 在 zone b 執行；zone b 沒有可用 node 時 Pod 就是 Pending，這也是 StatefulSet 在單一 zone 故障時無法「自動遷移」的原因。
+
+Scheduler 對 volume 的拒絕原因（`pkg/scheduler/framework/plugins/volumebinding/binder.go`）：
+
+| 訊息                                                                        | 意義                                    |
+| --------------------------------------------------------------------------- | --------------------------------------- |
+| `node(s) didn't match PersistentVolume's node affinity`                     | 已綁定的 PV 只能在其他 node / zone 使用 |
+| `node(s) didn't find available persistent volumes to bind`                  | Static provisioning 時沒有符合的 PV     |
+| `node(s) did not have enough free storage`                                  | 依 `CSIStorageCapacity`，該拓撲容量不足 |
+| `node(s) unavailable due to one or more pvc(s) bound to non-existent pv(s)` | PVC 綁到一個已不存在的 PV               |
+
+### Access modes
+
+| 模式               | 縮寫 | 語意                                                                     |
+| ------------------ | ---- | ------------------------------------------------------------------------ |
+| `ReadWriteOnce`    | RWO  | 單一 **node** 讀寫；同一台 node 上的**多個 Pod 可以同時使用**            |
+| `ReadOnlyMany`     | ROX  | 多個 node 唯讀                                                           |
+| `ReadWriteMany`    | RWX  | 多個 node 讀寫（需要共享檔案系統類的後端，如 NFS、CephFS、雲端檔案服務） |
+| `ReadWriteOncePod` | RWOP | 單一 **Pod** 讀寫（v1.29 GA，只支援 CSI volumes）                        |
+
+依 upstream 文件：access modes 主要用於**比對 PVC 與 PV**，在某些情況下也限制 volume 可以在哪裡掛載；但它們**不保證寫入保護**，例如標成 `ReadOnlyMany` 的 PV 不一定真的唯讀。只有 `ReadWriteOncePod` 是真正受限的（`concepts/storage/persistent-volumes.md`）。另外，一顆 volume 一次只能用一種 access mode 掛載。
+
+實務上 RWO 的「單一 node」限制常常來自**後端本身**（雲端區塊磁碟一次只能接到一台 VM），A/D controller 在 attach 前也會檢查：volume 已接在別台 node 時，新 Pod 收到 `FailedAttachVolume` event，v1.37 的訊息以 `Waiting for detach` 開頭（舊版本的文字是 `Multi-Attach error`，社群仍沿用這個名稱）。
+
+### StatefulSet storage behavior
+
+StatefulSet 的 `volumeClaimTemplates` 為每個 ordinal 建立固定名稱的 PVC：`<template>-<statefulset>-<ordinal>`（例如 `data-db-0`）。
+
+- **身分綁定**：`db-0` 被刪除或重新排程後，新的 `db-0` 使用**同一個** `data-db-0`，所以資料跟著身分走，而不是跟著 node 走。
+- **拓撲綁定**：PVC 已綁定 zone a 的 PV 時，`db-0` 只能回到 zone a（見上節）。
+- **縮容不刪 PVC（預設）**：`persistentVolumeClaimRetentionPolicy`（`StatefulSetAutoDeletePVC`，v1.32 GA）的 `whenDeleted` 與 `whenScaled` 預設都是 `Retain`；可改為 `Delete`。它**只**在 StatefulSet 被刪除或縮容時生效，node 故障造成的 Pod 重建不會刪 PVC。
+- **修改 `volumeClaimTemplates` 不會影響既有 PVC**：要擴容既有 volume 需直接修改各 PVC（StorageClass 需 `allowVolumeExpansion: true`）。
+- **與 node 故障的互動**：node 失聯時，StatefulSet controller 不會自行建立替身 Pod（避免兩個 `db-0` 同時寫入）；Pod 卡在 `Terminating`，volume 也不會被 detach，直到確認舊 Pod 停止。詳見 [Ch.13 Node failure detection and eviction](/k8s-handbook/chapters/13-reliability-lifecycle/#node-failure-detection-and-eviction) 與 out-of-service taint。
+
+### Attach and detach lifecycle
+
+Attach/detach controller 維護兩份狀態：**desired**（依 Pod 排程推導出「哪些 volume 應該接在哪台 node」）與 **actual**（`VolumeAttachment.status` 與 `Node.status.volumesAttached`）。它的 reconciler 決定何時 attach / detach：
+
+- **正常 detach**：只有在 kubelet 回報 volume 已經從 node 卸載（`Node.status.volumesInUse` 不再包含它）後才 detach，避免在檔案系統仍掛載時拔掉磁碟。
+- **強制 detach**：等待安全卸載的上限是 `maxWaitForUnmountDuration`（預設 6 分鐘），逾時後「無論如何都 detach」，用來處理已崩潰或不可達的 node（`pkg/controller/volume/attachdetach/reconciler/reconciler.go`）。可用 `DisableForceDetachOnTimeout` 關閉，避免在 node 其實仍在寫入時造成資料損毀。
+- **Out-of-service taint**：管理者確認 node 已關機後加上 `node.kubernetes.io/out-of-service`，A/D controller 會立即強制 detach（metric reason `out-of-service`），Pod 也會被強制刪除，不用等逾時（`NodeOutOfServiceVolumeDetach`，v1.28 GA）。
+
+### Mount, permissions and SELinux
+
+`NodePublishVolume` 之後 kubelet 還可能做兩件昂貴的事：
+
+- **fsGroup 遞迴變更權限**：Pod 設定 `securityContext.fsGroup` 時，預設會遞迴 `chown` / `chmod` volume 內所有檔案。數百萬個檔案的 volume 會讓 Pod 啟動卡上數分鐘。`fsGroupChangePolicy: OnRootMismatch` 只在根目錄權限不符時才遞迴變更（[Volume mount failure](/k8s-handbook/troubleshooting/storage/#volume-mount-failure) 的情境）。
+- **SELinux relabel**：在啟用 SELinux 的 node 上，遞迴 relabel 同樣昂貴。`SELinuxMount` 在 **v1.37 GA 並預設啟用**，讓 kubelet 改用 `-o context=` mount option 一次套用 label，而不是逐檔 relabel；`SELinuxChangePolicy`（v1.36 GA）讓 Pod 用 `seLinuxChangePolicy: Recursive` 選回舊行為（例如需要多個 Pod 以不同 label 共用同一顆 volume 時）。
+
+### Volume limits, expansion and performance attributes
+
+- **每 node 可接的 volume 數**：雲端 VM 能接的磁碟數有上限。CSI driver 透過 `NodeGetInfo` 回報上限，kubelet 寫入 `CSINode.spec.drivers[].allocatable.count`，scheduler 的 `NodeVolumeLimits` plugin 會遵守（`concepts/storage/storage-limits.md`）。`MutableCSINodeAllocatableCount`（v1.36 GA）允許 driver 在執行時更新這個值。
+- **Volume expansion**：StorageClass `allowVolumeExpansion: true` 時，修改 PVC 的 `spec.resources.requests.storage` 會由 external-resizer 呼叫 `ControllerExpandVolume`，必要時 kubelet 再呼叫 `NodeExpandVolume` 擴充檔案系統。`RecoverVolumeExpansionFailure`（v1.34 GA）允許把失敗的擴充請求改回較小（但仍大於原始）的值。
+- **VolumeAttributesClass**（v1.34 GA）：把 IOPS、throughput 等**可變的效能屬性**從 StorageClass 分離出來，修改 PVC 的 `volumeAttributesClassName` 就能讓 driver 呼叫 `ControllerModifyVolume` 線上調整，不需要重建 volume（[Storage I/O latency](/k8s-handbook/troubleshooting/storage/#storage-io-latency)）。
+
+## Component Interactions
+
+| 互動                                       | 介面                          | 失敗時的表現                                                                                                                                                             |
+| ------------------------------------------ | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| PV controller → API                        | HTTPS watch + update          | KCM 掛掉：PVC 不會被標記給 provisioner、不會綁定；既有 Pod 不受影響                                                                                                      |
+| Scheduler → PVC annotation                 | HTTPS update                  | `WaitForFirstConsumer` 的 PVC 一直 Pending，直到 Pod 被排程                                                                                                              |
+| external-provisioner → driver → 後端       | gRPC（Unix socket）→ 雲端 API | 權限、quota、KMS 錯誤 → PVC 上 `ProvisioningFailed` event（[PVC pending](/k8s-handbook/troubleshooting/storage/#pvc-pending)）                                           |
+| A/D controller → `VolumeAttachment`        | HTTPS                         | 舊 node 未 detach → 新 Pod `FailedAttachVolume`（`Waiting for detach`）（[Volume attachment failure](/k8s-handbook/troubleshooting/storage/#volume-attachment-failure)） |
+| external-attacher → driver → 後端          | gRPC → 雲端 API               | Attach 逾時；`VolumeAttachment.status.attachError` 記錄錯誤                                                                                                              |
+| kubelet → CSI node plugin                  | gRPC（Unix socket）           | Node plugin 不在 / 未註冊：`driver name … not found in the list of registered CSI drivers` 類錯誤；Pod 卡 `ContainerCreating`                                            |
+| kubelet → kernel（mount、format、fsGroup） | syscalls                      | 檔案系統損毀、fsGroup 遞迴耗時 → `FailedMount`、啟動逾時（[Volume mount failure](/k8s-handbook/troubleshooting/storage/#volume-mount-failure)）                          |
+
+## Design Trade-offs
+
+| 選擇            | 選項 A                  | 選項 B                                               | 取捨                                                                                                        |
+| --------------- | ----------------------- | ---------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| Binding 時機    | `Immediate`             | `WaitForFirstConsumer`                               | Immediate 立即可用但可能與 Pod 限制衝突；WFFC 讓 scheduler 一次考慮全部限制，代價是 PVC 在 Pod 出現前不可用 |
+| Provisioning    | Static（管理者預建 PV） | Dynamic（StorageClass）                              | Static 適合既有資料與特殊硬體；dynamic 自助、可擴展，但依賴 provisioner 健康                                |
+| 儲存類型        | 區塊儲存（RWO）         | 共享檔案系統（RWX）                                  | 區塊儲存延遲低、語意簡單但綁 zone / 單 node；RWX 能跨 node 共用，代價是延遲與一致性語意                     |
+| Local vs remote | Local PV / NVMe         | 網路磁碟                                             | Local 效能最好，但 node 掛了資料就不可用，應用要自己複製；網路磁碟可重新 attach 到其他 node                 |
+| Reclaim         | `Delete`（預設）        | `Retain`                                             | Delete 不留垃圾；Retain 防誤刪，但需要人工清理與成本管理                                                    |
+| 強制 detach     | 6 分鐘後強制            | `DisableForceDetachOnTimeout` / out-of-service taint | 自動強制 detach 恢復快，但 node 其實還活著時有資料損毀風險；人工確認較安全但較慢                            |
+| 權限處理        | 遞迴 fsGroup            | `OnRootMismatch` / 由 driver 處理                    | 遞迴最保險但大 volume 啟動慢；OnRootMismatch 快，但假設子目錄權限一致                                       |
+
+## Failure Modes
+
+| 故障                        | 機制                                                           | 症狀                                                                   | Troubleshooting                                                                                                             |
+| --------------------------- | -------------------------------------------------------------- | ---------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| Provisioner 無法建立 volume | 權限、quota、KMS、參數錯誤                                     | PVC `Pending`，`ProvisioningFailed` events                             | [PVC pending](/k8s-handbook/troubleshooting/storage/#pvc-pending)                                                           |
+| Provisioner 沒在跑          | Controller Deployment 不健康、driver 名稱不符                  | 只有 `ExternalProvisioning` event，沒有後續                            | [PVC pending](/k8s-handbook/troubleshooting/storage/#pvc-pending)                                                           |
+| `Immediate` 拓撲衝突        | Volume 建在 Pod 無法使用的 zone                                | Pod Pending：`didn't match PersistentVolume's node affinity`           | [Pod pending](/k8s-handbook/troubleshooting/scheduling-capacity/#pod-pending)                                               |
+| Multi-Attach                | RWO volume 仍接在舊 node（node 失聯，未 detach）               | 新 Pod `ContainerCreating`，`FailedAttachVolume`：`Waiting for detach` | [Volume attachment failure](/k8s-handbook/troubleshooting/storage/#volume-attachment-failure)                               |
+| Attach 上限                 | Node 已接滿 volume                                             | Pod Pending（`NodeVolumeLimits`）或 attach 失敗                        | 檢查 `CSINode` allocatable                                                                                                  |
+| Node plugin 未註冊          | DaemonSet 缺 toleration、crash                                 | `FailedMount`：driver 未註冊                                           | [Volume mount failure](/k8s-handbook/troubleshooting/storage/#volume-mount-failure)                                         |
+| 掛載慢 / 逾時               | fsGroup 遞迴、SELinux relabel、fsck                            | Pod 長時間 `ContainerCreating`，`FailedMount` 逾時                     | [Volume mount failure](/k8s-handbook/troubleshooting/storage/#volume-mount-failure)                                         |
+| I/O 延遲                    | 後端 IOPS / throughput 上限、burst credit 用盡、noisy neighbor | 應用延遲升高、`iowait` 高、D state process                             | [Storage I/O latency](/k8s-handbook/troubleshooting/storage/#storage-io-latency)                                            |
+| PVC 刪不掉                  | `pvc-protection` finalizer，仍有 Pod 使用                      | PVC `Terminating`                                                      | 找出使用中的 Pod                                                                                                            |
+| Volume 被誤刪               | 預設 `reclaimPolicy: Delete`                                   | Namespace / PVC 刪除後資料消失                                         | 預防：`Retain`、快照、備份（[Ch.13 Disaster recovery](/k8s-handbook/chapters/13-reliability-lifecycle/#disaster-recovery)） |
+
+## Troubleshooting
+
+依照四個階段定位卡在哪一層：
+
+<Steps>
+
+1. **Provisioned？** `kubectl get pvc` 是否 `Bound`。`Pending` → `kubectl describe pvc` 看 events：`WaitForFirstConsumer`（正常，等 Pod）、`ExternalProvisioning` 後無進展（provisioner 不健康）、`ProvisioningFailed`（看錯誤訊息：權限 / quota / KMS / 參數）。
+2. **Scheduled？** Pod `Pending` 且 events 有 volume 相關的 `FailedScheduling` 原因 → 拓撲衝突、容量、或 volume 數上限。
+3. **Attached？** `kubectl get volumeattachment` 找到該 PV 與目標 node，看 `ATTACHED` 與 `status.attachError`；Pod events 的 `FailedAttachVolume`（`Waiting for detach …`）代表舊 node 還占著 volume。
+4. **Mounted？** Pod events 的 `FailedMount` 與 kubelet logs：driver 未註冊（`kubectl get csinode <node> -o yaml` 檢查 drivers）、裝置找不到、檔案系統錯誤、fsGroup / SELinux 耗時。
+5. **效能**：Pod 已執行但延遲高 → 看 node 的 `iostat`（`await`、`%util`）、後端 metrics（IOPS / throughput 上限、burst credit），並對照 StorageClass / VolumeAttributesClass 的設定。
+
+</Steps>
+
+```text
+# 模擬 (simulated) — node 失聯後 StatefulSet Pod 在新 node 上無法啟動
+$ kubectl get volumeattachment | grep pvc-3f1c
+csi-8a2d…   ebs.csi.aws.com   pvc-3f1c…   ip-10-0-1-17.ec2.internal   true       3d
+$ kubectl describe pod db-0 -n shop | tail -3
+  Warning  FailedAttachVolume  2m   attachdetach-controller  Waiting for detach for volume "pvc-3f1c…" Volume is already exclusively attached to one node, waiting on detach before it can be attached to another node
+```
+
+讀法（event 的兩段文字來自 `pkg/controller/volume/attachdetach/reconciler/reconciler.go`，組合格式為近似）：`VolumeAttachment` 仍顯示 volume 接在舊 node（`ATTACHED true`）。A/D controller 要等 kubelet 回報卸載，或等 6 分鐘逾時強制 detach；若 node 已確認關機，加上 out-of-service taint 能立刻處理。
+
+## Interview Questions
+
+<Question id="stor-001">
+<Fragment slot="answer">
+
+A PVC is a namespaced request — size, access mode, storage class. A PV is a cluster-scoped object representing a real volume, created by an admin for static provisioning or by a CSI external-provisioner for dynamic provisioning. A StorageClass is the recipe: which provisioner, its parameters, the reclaim policy and the binding mode. The PV controller in kube-controller-manager binds a claim to a matching PV, one-to-one, through a bidirectional claimRef, and binding is exclusive. A claim with no match stays pending indefinitely. Dynamically created PVs inherit the class's reclaim policy, which defaults to Delete, so deleting the claim deletes the backend volume. Protection finalizers stop a PVC from being removed while a Pod uses it, and stop a bound PV from being removed while it's bound.
+
+</Fragment>
+
+用「**需求 / 供給 / 配方**」三個詞說明三個物件，再補 binding 的一對一、雙向、排他，以及預設 `Delete` 的風險。
+
+**Visual:** [Mental Model](#mental-model)、[PV, PVC and binding](#pv-pvc-and-binding)
+
+**Follow-ups:** PVC 一直 `Terminating` 為什麼？· `Retain` 的 PV 刪掉 PVC 後狀態是什麼？（`Released`）· 能不能把 `Released` 的 PV 重新綁給新 PVC？
+
+**Common mistakes:** 說 PV 是 namespaced；說 kubelet 負責 binding；忘記預設 reclaim policy 是 `Delete`。
+
+**Sources:** [Persistent Volumes](https://kubernetes.io/docs/concepts/storage/persistent-volumes/) · [Storage Classes](https://kubernetes.io/docs/concepts/storage/storage-classes/) · `pkg/controller/volume/persistentvolume/`
+
+</Question>
+
+<Question id="stor-002">
+<Fragment slot="answer">
+
+CSI is a gRPC spec between the orchestrator and storage drivers. In Kubernetes, a driver ships two parts. The controller plugin runs as a Deployment and implements the controller service, next to Kubernetes-maintained sidecars: external-provisioner watches PVCs and calls CreateVolume, external-attacher watches VolumeAttachment objects and calls ControllerPublishVolume, and there are resizer and snapshotter sidecars too. The node plugin is a privileged DaemonSet implementing the node service. node-driver-registrar registers its socket with the kubelet, which then records it in the CSINode object. Sidecars talk to the driver over a local Unix socket. The design keeps the driver orchestrator-agnostic, while all the Kubernetes-specific watch-and-update logic lives in shared sidecars. And components coordinate through API objects — the attach/detach controller creates a VolumeAttachment rather than calling the attacher.
+
+</Fragment>
+
+重點是 **controller plugin + sidecars / node plugin + registrar** 的切分，以及「透過 API 物件協調」。
+
+**Visual:** [Architecture](#architecture)、[CSI architecture](#csi-architecture)
+
+**Follow-ups:** 為什麼需要 sidecar 而不是讓 driver 直接 watch API？· `attachRequired: false` 會改變什麼？· Controller plugin 為什麼需要 leader election？
+
+**Common mistakes:** 說 kubelet 呼叫 `CreateVolume`；說 A/D controller 直接呼叫雲端 API。
+
+**Sources:** [Volumes — csi](https://kubernetes.io/docs/concepts/storage/volumes/#csi) · [CSI spec](https://github.com/container-storage-interface/spec/blob/master/spec.md)（未鏡像）· [Kubernetes CSI docs](https://kubernetes-csi.github.io/docs/)（未鏡像）
+
+</Question>
+
+<Question id="stor-003">
+<Fragment slot="answer">
+
+There are four steps. CreateVolume is called by external-provisioner when it sees a PVC for its driver; it creates the volume in the backend, and the provisioner creates the PV. ControllerPublishVolume is called by external-attacher when the attach/detach controller creates a VolumeAttachment because a Pod using the volume was scheduled to a node — it's the cloud "attach disk to VM" step. Then the kubelet on that node calls NodeStageVolume once per node per volume: find the device, format it if needed, and mount it at a global staging path. Finally NodePublishVolume runs once per Pod, bind-mounting from the staging path into the Pod's volume directory. Stage and publish are split so a ReadWriteOnce volume used by several Pods on one node is formatted and mounted only once. Teardown runs in reverse: unpublish, unstage, controller unpublish, and finally DeleteVolume if the reclaim policy is Delete.
+
+</Fragment>
+
+能說出 **每個 RPC 的觸發者與作用範圍**（cluster / volume×node / 每 node / 每 Pod）就是完整答案。
+
+**Visual:** [Dynamic provisioning sequence](#dynamic-provisioning-end-to-end)
+
+**Follow-ups:** 哪一步失敗會看到 `Waiting for detach`（舊稱 Multi-Attach error）？`FailedMount`？· NFS 類 driver 為什麼可以跳過 attach？· Teardown 時 kubelet 為什麼要先回報卸載？
+
+**Common mistakes:** 把 attach 與 mount 混為一談；說每個 Pod 都會重新 format。
+
+**Sources:** [CSI spec](https://github.com/container-storage-interface/spec/blob/master/spec.md)（未鏡像）· `pkg/controller/volume/attachdetach/` · `pkg/kubelet/volumemanager/`
+
+</Question>
+
+<Question id="stor-004">
+<Fragment slot="answer">
+
+Many volumes have topology: a cloud block disk can only attach to VMs in its zone, and a local volume exists on one node. With the default Immediate binding mode, the volume is provisioned as soon as the PVC exists, without knowing anything about the Pod. It may land in zone a while the Pod's node selector, affinity, taints or free capacity only allow zone b, and then the Pod is stuck Pending with "didn't match PersistentVolume's node affinity". WaitForFirstConsumer delays binding and provisioning until a Pod uses the claim. The scheduler filters nodes by all of the Pod's constraints plus volume topology and storage capacity, picks a node, and writes the selected-node annotation on the PVC. The provisioner then creates the volume in that node's topology segment. If provisioning fails, the annotation is removed so the scheduler can try again. One gotcha: don't set nodeName directly, because that bypasses the scheduler.
+
+</Fragment>
+
+這題幾乎必考。說出 **selected-node annotation** 與「失敗時移除 annotation 重新排程」能大幅加分。
+
+**Visual:** [Volume topology and WaitForFirstConsumer](#volume-topology-and-waitforfirstconsumer)
+
+**Follow-ups:** `allowedTopologies` 還需要嗎？· Storage capacity tracking 解決什麼問題？· 已綁定 zone a 的 StatefulSet Pod 在 zone a 故障時會怎樣？
+
+**Common mistakes:** 以為 `WaitForFirstConsumer` 是預設；以為 scheduler 會把 volume 移到別的 zone。
+
+**Sources:** [Storage Classes — Volume binding mode](https://kubernetes.io/docs/concepts/storage/storage-classes/#volume-binding-mode) · [Storage Capacity](https://kubernetes.io/docs/concepts/storage/storage-capacity/) · `pkg/controller/volume/persistentvolume/pv_controller.go`（`WaitForFirstConsumer`、`rescheduleProvisioning`）· `pkg/scheduler/framework/plugins/volumebinding/binder.go`
+
+</Question>
+
+<Question id="stor-005">
+<Fragment slot="answer">
+
+ReadWriteOnce means read-write by a single node, not a single Pod — several Pods on the same node can mount it at once. If you need exactly one Pod cluster-wide, use ReadWriteOncePod, which is GA since 1.29 and only for CSI volumes. ReadOnlyMany and ReadWriteMany allow many nodes, and RWX needs a shared filesystem backend like NFS or a cloud file service. The subtle part is that access modes are mainly used to match claims to volumes; they don't enforce write protection after mounting, so a ReadOnlyMany PV isn't guaranteed to be read-only. In practice the single-node limit for RWO often comes from the backend, like a block disk that can attach to one VM, and the attach/detach controller refuses a second attachment — the FailedAttachVolume "waiting for detach" event, which older versions called the Multi-Attach error.
+
+</Fragment>
+
+最常見的誤解是「RWO = 單一 Pod」。答出 **per node**、**RWOP**、**access modes 不保證寫入保護** 三點。
+
+**Visual:** [Access modes](#access-modes)
+
+**Follow-ups:** Deployment 搭配 RWO PVC 做 rolling update 會發生什麼？· 為什麼區塊儲存通常不支援 RWX？· 一顆支援多種模式的 volume 能同時以兩種模式掛載嗎？
+
+**Common mistakes:** 說 RWO 是 per Pod；說 ROX 一定唯讀。
+
+**Sources:** [Persistent Volumes — Access Modes](https://kubernetes.io/docs/concepts/storage/persistent-volumes/#access-modes)
+
+</Question>
+
+<Question id="stor-006">
+<Fragment slot="answer">
+
+volumeClaimTemplates create one PVC per ordinal with a stable name, like data-db-0. When db-0 is deleted or rescheduled, the new db-0 reuses the same PVC, so the data follows the identity, not the node. That also pins the Pod to the volume's topology: if data-db-0 is a zone-a disk, db-0 can only run in zone a. By default PVCs survive scale-down and deletion. The persistentVolumeClaimRetentionPolicy, GA since 1.32, can set whenDeleted or whenScaled to Delete, but it only applies when the StatefulSet is deleted or scaled down, not when a Pod is recreated after a node failure. Editing the templates doesn't touch existing PVCs, so you resize each PVC directly. And when a node becomes unreachable, the controller won't create a second db-0, so the volume stays attached until the old Pod is confirmed gone — which is why out-of-service taints matter.
+
+</Fragment>
+
+把「**資料跟著身分走**」與「**身分被拓撲鎖住**」講清楚，再補 retention policy 與 node 故障的互動。
+
+**Visual:** [StatefulSet storage behavior](#statefulset-storage-behavior)
+
+**Follow-ups:** 縮容後再擴容，資料還在嗎？· 怎麼擴充 StatefulSet 的 volume？· StatefulSet Pod 卡在 `Terminating` 怎麼處理？
+
+**Common mistakes:** 以為縮容會刪 PVC；以為修改 `volumeClaimTemplates` 會擴容既有 PVC。
+
+**Sources:** [StatefulSets — PersistentVolumeClaim retention](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#persistentvolumeclaim-retention) · [Non-graceful node shutdown](https://kubernetes.io/docs/concepts/cluster-administration/node-shutdown/#non-graceful-node-shutdown)
+
+</Question>
+
+<Question id="stor-007">
+<Fragment slot="answer">
+
+The usual cause is a ReadWriteOnce block volume still attached to the old node. The attach/detach controller only detaches after the kubelet reports the volume unmounted. If the old node is unreachable, the kubelet can't report that, so the controller waits up to the maximum unmount duration — six minutes by default — and then force-detaches. On top of that, the old Pod has to be deleted first, and for a StatefulSet that won't happen automatically while the node is just unreachable. To diagnose, I look at the Pod events for FailedAttachVolume saying it's waiting for detach, and list VolumeAttachments to see which node the volume is attached to and any attachError. If the node is confirmed shut down, adding the out-of-service taint force-deletes the Pods and detaches immediately. Force detach can be disabled, since detaching from a node that's actually still writing risks corruption.
+
+</Fragment>
+
+重點：**6 分鐘逾時**、**StatefulSet 不會自動替換**、**out-of-service taint**、**強制 detach 的資料風險**。
+
+**Visual:** [Attach and detach lifecycle](#attach-and-detach-lifecycle)
+
+**Follow-ups:** 為什麼不直接立即 detach？· Out-of-service taint 由誰加？什麼時候不該加？· Deployment 與 StatefulSet 的行為差異？
+
+**Common mistakes:** 直接手動刪除 `VolumeAttachment` 而沒確認 node 狀態；以為 Pod 被驅逐後 volume 立即可用。
+
+**Sources:** `pkg/controller/volume/attachdetach/reconciler/reconciler.go`（`maxWaitForUnmountDuration`）· `pkg/controller/volume/attachdetach/config/types.go`（`DisableForceDetachOnTimeout`）· [Node Shutdowns](https://kubernetes.io/docs/concepts/cluster-administration/node-shutdown/)
+
+</Question>
+
+<Question id="stor-008">
+<Fragment slot="answer">
+
+I locate which of the four stages is stuck. Is the PVC bound? If it's pending, the PVC events say whether it's waiting for a consumer, which is normal, waiting on an external provisioner that never responds, or failing with a provisioning error like permissions or quota. Is the Pod scheduled? Volume-related FailedScheduling reasons mean topology, capacity or the per-node volume limit. Is it attached? I check the VolumeAttachment for that PV and node, and the Pod events for FailedAttachVolume. Is it mounted? FailedMount events and kubelet logs tell me whether the CSI node plugin is registered on that node — I check the CSINode object — whether the device appeared, whether the filesystem is healthy, or whether a recursive fsGroup chown or SELinux relabel is timing out. Each stage has a different owner, so this tells me which component to look at.
+
+</Fragment>
+
+**Provisioned → Scheduled → Attached → Mounted** 四段法，每段對應不同的元件與證據。
+
+**Visual:** [Troubleshooting steps](#troubleshooting)
+
+**Follow-ups:** `ContainerCreating` 卡 10 分鐘，最先看什麼？· fsGroup 造成的延遲怎麼證明？· Node plugin DaemonSet 不在某台 node 上的常見原因？（缺 toleration）
+
+**Common mistakes:** 一開始就重啟 kubelet 或刪 Pod；忽略 PVC events。
+
+**Sources:** [Persistent Volumes](https://kubernetes.io/docs/concepts/storage/persistent-volumes/) · [Configure a Security Context — fsGroupChangePolicy](https://kubernetes.io/docs/tasks/configure-pod-container/security-context/)
+
+</Question>
+
+<Question id="stor-009">
+<Fragment slot="answer">
+
+First I confirm it's storage: high iowait, processes in D state, and rising await and utilization in iostat on the device backing the volume. Then I compare against the volume's limits. Cloud block volumes have provisioned IOPS and throughput caps, and burstable types have credits that run out — a common pattern is latency that's fine for hours and then cliffs, often after a backup or batch job. Other causes are noisy neighbors on shared arrays, small random I/O on a network filesystem, or a node-level bottleneck like the instance's total EBS bandwidth. Kubernetes doesn't isolate block I/O between Pods by default, so another Pod on the same disk or node can starve yours. Fixes: provision higher limits — VolumeAttributesClass, GA since 1.34, lets you change IOPS and throughput online — spread I/O-heavy Pods, use local NVMe for latency-critical workloads with replication in the app, and schedule heavy jobs away from peak.
+
+</Fragment>
+
+強調**先證明是儲存**，再對照**後端上限與 burst credits**。加分：知道 VolumeAttributesClass。
+
+**Visual:** [Volume limits, expansion and performance attributes](#volume-limits-expansion-and-performance-attributes)
+
+**Follow-ups:** 怎麼區分 volume 上限與 instance 上限？· Kubernetes 能限制 Pod 的 block I/O 嗎？· Local NVMe 的代價？
+
+**Common mistakes:** 直接加大 PVC 容量（有些後端 IOPS 與容量掛鉤，但不是普遍規則）；只看 CPU。
+
+**Sources:** [Volume Attributes Classes](https://kubernetes.io/docs/concepts/storage/volume-attributes-classes/) · `pkg/features/kube_features.go`（`VolumeAttributesClass`）
+
+</Question>
+
+<Question id="stor-010">
+<Fragment slot="answer">
+
+Two reasons usually. The first is that the PVC is still in use: PVCs carry the pvc-protection finalizer, so while any Pod references the claim, deletion only marks it Terminating, and the finalizer is removed once no Pod uses it. That's protection, not a bug — find and remove the Pods, including completed ones that still reference it. The second is on the PV side: with a Delete reclaim policy, the PV is only removed after the external provisioner deletes the backend volume. If the provisioner is down or the cloud call fails, the PV stays Terminating or Released with a VolumeFailedDelete event. Since HonorPVReclaimPolicy, GA in 1.33, a finalizer guarantees the backend volume is deleted even if the PV is deleted before its claim. Manually removing finalizers is the last resort, because it can leak volumes or delete data that's still mounted.
+
+</Fragment>
+
+先講 **finalizer 是保護機制**，再講 PV 端依賴 provisioner 刪除後端；最後提醒手動拔 finalizer 的風險。
+
+**Visual:** [PV, PVC and binding](#pv-pvc-and-binding)
+
+**Follow-ups:** 為什麼不建議直接移除 finalizer？· `Retain` 的 PV 怎麼清理？· Namespace 刪除卡住與 PVC 有什麼關係？
+
+**Common mistakes:** 直接 patch 掉 finalizer；以為刪除 PVC 一定會刪除資料（取決於 reclaim policy）。
+
+**Sources:** [Persistent Volumes — Storage Object in Use Protection](https://kubernetes.io/docs/concepts/storage/persistent-volumes/#storage-object-in-use-protection) · [PersistentVolume deletion protection finalizer](https://kubernetes.io/docs/concepts/storage/persistent-volumes/#persistentvolume-deletion-protection-finalizer)
+
+</Question>
+
+## Common Misconceptions
+
+| 錯誤說法                                      | 正確理解                                                                   |
+| --------------------------------------------- | -------------------------------------------------------------------------- |
+| `ReadWriteOnce` 表示單一 Pod                  | 單一 **node**；單一 Pod 用 `ReadWriteOncePod`                              |
+| Access modes 會強制唯讀 / 寫入保護            | 主要用於比對；只有 RWOP 有實際限制                                         |
+| StorageClass 預設 `WaitForFirstConsumer`      | 未設定時是 `Immediate`                                                     |
+| 刪除 PVC 一定保留資料                         | 動態 PV 預設 `Delete`，會刪除後端 volume                                   |
+| kubelet 負責建立 volume                       | external-provisioner 呼叫 `CreateVolume`；kubelet 只負責 stage / publish   |
+| Attach 就是 mount                             | Attach（裝置接到 node）與 mount（stage + publish）是不同階段、不同元件     |
+| StatefulSet 縮容會刪 PVC                      | 預設 `Retain`；只有設定 retention policy 才會刪                            |
+| Node 掛掉後 volume 會立即移到新 node          | 要等 Pod 刪除與 detach（預設最多 6 分鐘逾時），或使用 out-of-service taint |
+| PVC 卡在 `Terminating` 是 bug                 | 通常是 `pvc-protection` finalizer 在保護使用中的 PVC                       |
+| 修改 `volumeClaimTemplates` 會擴容既有 volume | 只影響新 PVC；既有 PVC 要個別修改                                          |
+
+## References
+
+- Docs: [Persistent Volumes](https://kubernetes.io/docs/concepts/storage/persistent-volumes/) · [Storage Classes](https://kubernetes.io/docs/concepts/storage/storage-classes/) · [Dynamic Volume Provisioning](https://kubernetes.io/docs/concepts/storage/dynamic-provisioning/) · [Volumes — csi](https://kubernetes.io/docs/concepts/storage/volumes/#csi) · [Storage Capacity](https://kubernetes.io/docs/concepts/storage/storage-capacity/) · [Node-specific Volume Limits](https://kubernetes.io/docs/concepts/storage/storage-limits/) · [Volume Attributes Classes](https://kubernetes.io/docs/concepts/storage/volume-attributes-classes/) · [StatefulSets](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/) · [Configure a Security Context](https://kubernetes.io/docs/tasks/configure-pod-container/security-context/)
+- Source (v1.37.3): `pkg/controller/volume/persistentvolume/pv_controller.go`（`WaitForFirstConsumer`、`ExternalProvisioning`、`rescheduleProvisioning`）· `pkg/controller/volume/persistentvolume/pv_controller_base.go`（`volume.kubernetes.io/storage-provisioner`）· `pkg/controller/volume/attachdetach/reconciler/reconciler.go`（`maxWaitForUnmountDuration`）· `pkg/controller/volume/attachdetach/metrics/metrics.go`（`out-of-service`）· `pkg/scheduler/framework/plugins/volumebinding/binder.go`（拒絕原因）· `pkg/kubelet/volumemanager/` · `pkg/features/kube_features.go`（`SELinuxMount`、`SELinuxChangePolicy`、`VolumeAttributesClass`、`MutableCSINodeAllocatableCount`、`RecoverVolumeExpansionFailure`）
+- KEPs: KEP-557 CSI topology · KEP-1472 Storage capacity tracking · KEP-2485 ReadWriteOncePod · KEP-2268 Non-graceful node shutdown · KEP-3751 VolumeAttributesClass · KEP-1710 SELinux relabeling · KEP-2644 Honor PV reclaim policy
+- External（未在本 repo `sources/` 中鏡像）: [CSI spec](https://github.com/container-storage-interface/spec/blob/master/spec.md) · [Kubernetes CSI developer docs](https://kubernetes-csi.github.io/docs/)（sidecars、node-driver-registrar）

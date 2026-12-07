@@ -1,0 +1,900 @@
+---
+title: 情境題 · Networking
+description: Ten networking incident scenarios — cross-node connectivity, Service connectivity, CoreDNS, CNI failure, IP exhaustion, MTU mismatch, conntrack saturation, NetworkPolicy, Ingress 502/504 and Cilium datapath failures — with simulated evidence and progressive reveal.
+sidebar:
+  order: 3
+  label: Networking
+---
+
+網路問題最有效的排查方式是**沿著封包走**：名稱解析 → Service VIP → endpoint 選擇 → Pod 網路 → 跨 node 傳輸 → 目的 Pod。每一段都有一個負責的元件和一種典型的失敗訊號。
+
+**怎麼使用：** 先讀症狀，自己決定封包會在哪一段失敗，再展開提示。所有證據都是**模擬（simulated）**。背景知識見 [Ch.08 Networking](/k8s-handbook/chapters/08-networking/) 與 [Ch.09 Service networking](/k8s-handbook/chapters/09-service-networking/)。
+
+```mermaid
+flowchart LR
+  accTitle: Follow the packet to find the failing segment
+  accDescr: A request goes through DNS resolution, the Service virtual IP and endpoint selection, the Pod network on the node, cross-node transport and finally the destination Pod. Each segment maps to scenarios. DNS maps to CoreDNS failure and NetworkPolicy. The Service segment maps to Service connectivity, conntrack saturation and Ingress errors. The node segment maps to CNI failure, IP exhaustion and Cilium datapath failure. Cross-node transport maps to cross-node connectivity and MTU mismatch.
+  dns["1 DNS<br/>CoreDNS"]:::net --> svc["2 Service VIP<br/>kube-proxy or eBPF"]:::net
+  svc --> ep["3 Endpoint<br/>EndpointSlice"]:::cp
+  ep --> pn["4 Pod network<br/>CNI, veth, policy"]:::node
+  pn --> x["5 Cross-node<br/>VXLAN or native"]:::net
+  x --> dst["6 Destination Pod"]:::node
+  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
+  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
+  classDef net fill:#ffedd5,stroke:#ea580c,color:#0f172a
+```
+
+| 段          | 典型訊號                                           | 相關情境                                                                                                                          |
+| ----------- | -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| 1 DNS       | 5 秒延遲、`SERVFAIL`、`NXDOMAIN`                   | [CoreDNS failure](#coredns-failure)、[NetworkPolicy blocking](#networkpolicy-blocking)                                            |
+| 2–3 Service | 立即 `connection refused`、間歇性逾時、502/504     | [Service connectivity](#service-connectivity)、[Conntrack saturation](#conntrack-saturation)、[Ingress 502-504](#ingress-502-504) |
+| 4 Pod 網路  | `ContainerCreating`、`NetworkPluginNotReady`       | [CNI failure](#cni-failure)、[IP exhaustion](#ip-exhaustion)、[Cilium datapath failure](#cilium-datapath-failure)                 |
+| 5 跨 node   | 同 node 正常、跨 node 失敗；小封包正常、大封包卡住 | [Cross-node connectivity](#cross-node-connectivity)、[MTU mismatch](#mtu-mismatch)                                                |
+
+**「立即失敗」和「逾時」是最有價值的單一線索**：立即的 `connection refused` 代表有東西主動回了 RST 或 ICMP reject（沒有 endpoint、port 錯誤）；逾時代表封包被默默丟棄（NetworkPolicy、防火牆、路由、MTU）。
+
+## Cross-node connectivity
+
+**症狀：** 新增一個 node group 後，新 node 上的 Pod 可以和同一台 node 上的 Pod 通訊，但連到舊 node group 上的 Pod 一律逾時，反方向也一樣。舊 node group 內部一切正常。
+
+**相關架構：** Cilium VXLAN 模式：跨 node 的 Pod 流量被封裝成 node IP 對 node IP 的 UDP，Cilium 預設使用 `8472/UDP`（不是 IANA 的 4789）。Underlay（VPC、security group、防火牆）只看外層 header。見 [Ch.08 Cross-node Pod communication](/k8s-handbook/chapters/08-networking/#cross-node-pod-communication)。
+
+<details class="k-reveal">
+<summary>提示：初步調查策略</summary>
+
+- 先用**矩陣**界定範圍：同 node、同 node group 跨 node、跨 node group。只有一種組合失敗，代表問題在那一段的路徑上。
+- 從 node 到 node（不經過 Pod 網路）測 underlay 是否通。
+- 在兩端抓封包：封包有沒有離開來源 node？有沒有到達目的 node？
+- 逾時（不是 refused）指向封包被丟棄。
+
+</details>
+
+<details class="k-reveal">
+<summary>假設與區分證據</summary>
+
+| 假設                                 | 區分證據                                                                                   |
+| ------------------------------------ | ------------------------------------------------------------------------------------------ |
+| Underlay 擋住 overlay 的 UDP port    | 來源 node 的實體介面看得到送出的 UDP 8472；目的 node 完全收不到；node 之間的 ICMP/SSH 正常 |
+| 目的 node 缺少路由或 tunnel 設定     | 目的 node 收到外層封包但沒有轉送；CNI agent 在該 node 不健康                               |
+| NetworkPolicy                        | 同 node 的 Pod 間也被擋；policy 選中這些 Pod                                               |
+| MTU                                  | 小封包（ping）正常、大封包失敗 → 見 [MTU mismatch](#mtu-mismatch)                          |
+| Native routing 下的雲端來源/目的檢查 | 只在 native routing 模式；雲端網卡丟棄來源 IP 不是自己的封包                               |
+
+</details>
+
+<details class="k-reveal">
+<summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
+
+```text title="模擬 (simulated) — 連通性矩陣（Pod 對 Pod，TCP 8080）"
+                     → same node   → old group   → new group
+from old group       ok            ok            timeout
+from new group       ok            timeout       ok
+```
+
+```text title="模擬 (simulated) — tcpdump"
+new-node-03$ tcpdump -ni ens5 udp port 8472 -c 3
+10:21:04.118 IP 10.20.8.13.48211 > 10.20.1.41.8472: OTV, flags [I] (0x08), overlay 0, instance 9
+10:21:05.141 IP 10.20.8.13.48211 > 10.20.1.41.8472: OTV, flags [I] (0x08), overlay 0, instance 9
+10:21:07.161 IP 10.20.8.13.48211 > 10.20.1.41.8472: OTV, flags [I] (0x08), overlay 0, instance 9
+
+old-node-41$ tcpdump -ni ens5 udp port 8472 and host 10.20.8.13 -c 3
+(沒有任何封包)
+
+old-node-41$ ping -c1 10.20.8.13       → 1 packets received
+# 新 node group 的 security group 只允許 node group 內部的 UDP 8472
+```
+
+</details>
+
+<details class="k-reveal">
+<summary>根因</summary>
+
+新 node group 使用新的 security group。它的規則只允許「同一個 security group」之間的 UDP 8472；舊 node group 的 security group 也只允許自己。兩組之間的 VXLAN 外層封包被 underlay 丟棄。Node 對 node 的 ICMP 與 SSH 有另外的規則允許，所以「node 之間是通的」這個直覺是錯的：**overlay 用的是另一個 port**。
+
+</details>
+
+<details class="k-reveal">
+<summary>緩解 · 恢復驗證 · 預防</summary>
+
+**緩解：** 在兩個 security group 之間允許 CNI 實際使用的 overlay port（此例 UDP 8472），以及 CNI 的 health check port。
+
+**恢復驗證：**
+
+- 連通性矩陣全部 ok；目的 node 的 tcpdump 看得到外層封包。
+- CNI 的 node 間健康檢查（例如 `cilium-health`）顯示所有 node 可達。
+
+**預防：**
+
+- Node group 範本中的 security group 規則以「所有 cluster node」為範圍，而不是 node group。
+- 加入 node 時自動執行跨 node group 的連通性測試，作為 node Ready 之後的 gate。
+
+</details>
+
+<details class="k-reveal">
+<summary>面試追問</summary>
+
+- **Overlay 與 native routing 對這個問題的差別？** Overlay 只需要 node IP 之間互通加上一個 UDP port；native routing 需要 underlay 認得 Pod CIDR（雲端路由表、BGP），且雲端要關閉來源/目的檢查或使用 VPC 原生 IP。
+- **為什麼 Cilium 預設不是 4789？** 歷史原因，Cilium 與 Flannel 沿用 Linux kernel 早期的 VXLAN 預設 port 8472；重點是防火牆規則要依 CNI 實際設定，而不是依標準。
+- **跨 node 時目的 Pod 看到的來源 IP 是什麼？** 來源 Pod 的真實 IP（Pod 對 Pod 不做 NAT），這是 Kubernetes network model 的要求。
+
+</details>
+
+## Service connectivity
+
+**症狀：** 一次 Helm chart 重構後，`orders` 服務呼叫 `payments` Service（ClusterIP）全部失敗，錯誤是**立即**回傳的 `connection refused`。直接連 `payments` 的 Pod IP 正常，Pod 都是 `Running` 且 `Ready`。
+
+**相關架構：** ClusterIP 是虛擬 IP，沒有任何介面擁有它。EndpointSlice controller 依 Service 的 `selector` 找出 Ready 的 Pod 寫入 EndpointSlice；kube-proxy（或 eBPF datapath）watch EndpointSlice，在每台 node 上把 VIP DNAT 到其中一個 endpoint。iptables 模式下，**沒有 endpoint 的 Service 會被 REJECT**，所以 client 立即收到 refused。見 [Ch.09 EndpointSlices](/k8s-handbook/chapters/09-service-networking/#endpointslices)、[iptables mode](/k8s-handbook/chapters/09-service-networking/#iptables-mode)。
+
+<details class="k-reveal">
+<summary>提示：初步調查策略</summary>
+
+- 「直接連 Pod IP 正常、連 Service 失敗」把問題縮小到 **Service → endpoint** 這一段。
+- 第一個要看的永遠是 **EndpointSlice**：裡面有沒有 endpoint？IP 對嗎？port 對嗎？`ready` 是 true 嗎？
+- 立即 refused：沒有 endpoint（REJECT）或 targetPort 沒有 process 在 listen（Pod 回 RST）。逾時：NetworkPolicy、kube-proxy 沒同步、路由。
+
+</details>
+
+<details class="k-reveal">
+<summary>假設與區分證據</summary>
+
+| 假設                      | 區分證據                                                                                      |
+| ------------------------- | --------------------------------------------------------------------------------------------- |
+| Selector 對不上 Pod label | EndpointSlice 沒有 endpoint；Service 的 `selector` 和 Pod 的 labels 不一致                    |
+| `targetPort` 錯誤         | EndpointSlice 有 endpoint，但 port 不是 process 實際 listen 的 port；直接連該 port 被拒絕     |
+| Pod 不 Ready              | EndpointSlice 中 endpoint 的 `ready: false`；readiness probe 失敗                             |
+| kube-proxy 沒有同步       | EndpointSlice 正確，但某些 node 上的規則沒有該 Service；kube-proxy `/healthz` 失敗或 log 有錯 |
+| NetworkPolicy             | 逾時而不是 refused；直接連 Pod IP 也失敗                                                      |
+
+</details>
+
+<details class="k-reveal">
+<summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
+
+```text title="模擬 (simulated)"
+$ kubectl get endpointslices -n pay -l kubernetes.io/service-name=payments
+NAME             ADDRESSTYPE   PORTS     ENDPOINTS   AGE
+payments-7xq2d   IPv4          <unset>   <unset>     214d
+
+$ kubectl get svc -n pay payments -o jsonpath='{.spec.selector}{"\n"}'
+{"app":"payments"}
+
+$ kubectl get pods -n pay --show-labels | head -2
+NAME                        READY  STATUS   LABELS
+payments-6c9d8f7b5c-4kq2m   1/1    Running  app.kubernetes.io/name=payments,app.kubernetes.io/instance=pay,...
+
+node-12$ iptables-save -t filter | grep "pay/payments"
+-A KUBE-SERVICES -d 10.96.41.7/32 -p tcp -m comment --comment "pay/payments:http has no endpoints" -m tcp --dport 80 -j REJECT --reject-with icmp-port-unreachable
+```
+
+</details>
+
+<details class="k-reveal">
+<summary>根因</summary>
+
+Chart 重構把 Pod label 從 `app: payments` 改成 Kubernetes 建議的 `app.kubernetes.io/name: payments`，但 Service 的 `selector` 沒有一起改（它在另一個沒被更新的 template 裡）。Selector 選不到任何 Pod，EndpointSlice 變成空的，kube-proxy 為這個 Service 安裝 REJECT 規則，所以 client 立即收到 refused。
+
+</details>
+
+<details class="k-reveal">
+<summary>緩解 · 恢復驗證 · 預防</summary>
+
+**緩解：** 修正 Service 的 selector（或暫時在 Pod template 上補回舊 label）。EndpointSlice controller 在數秒內更新，kube-proxy 接著同步規則。
+
+**恢復驗證：**
+
+- EndpointSlice 列出所有 Ready Pod 的 IP 與正確 port。
+- 從 client Pod 連 Service 成功；node 上的 REJECT 規則消失，改為 `KUBE-SVC-` chain。
+- 錯誤率回到基線。
+
+**預防：**
+
+- CI 中檢查 Service selector 至少選中 Deployment 的 Pod template（helm template + 靜態檢查）。
+- 告警：Service 的 Ready endpoint 數量為 0。
+
+</details>
+
+<details class="k-reveal">
+<summary>面試追問</summary>
+
+- **為什麼 ping ClusterIP 通常沒有回應？** ClusterIP 只對 Service 定義的 protocol/port 做 DNAT，沒有任何介面擁有這個 IP，ICMP echo 沒有對應的規則。
+- **nftables 模式下行為一樣嗎？** 一樣會拒絕沒有 endpoint 的 Service，並且對 ClusterIP 上未定義的 port 也直接拒絕。
+- **EndpointSlice 有 endpoint 但仍然失敗，下一步看什麼？** 對照 `targetPort` 與容器實際 listen 的 port；確認 kube-proxy 在 client 所在的 node 上已同步；檢查 NetworkPolicy。見 [Ch.09 Service connectivity](/k8s-handbook/chapters/09-service-networking/#service-connectivity)。
+
+</details>
+
+## CoreDNS failure
+
+**症狀：** Cluster 擴展到 400 台 node 後，多個服務間歇性出現約 5 秒的請求延遲，部分請求以 DNS 解析逾時失敗。重試通常會成功。
+
+**相關架構：** kubelet 為 `ClusterFirst` 的 Pod 寫入 `nameserver <kube-dns ClusterIP>`、search domains `<ns>.svc.cluster.local svc.cluster.local cluster.local` 與 `options ndots:5`。少於 5 個點的名稱會先依序嘗試每個 search domain；每次查詢通常同時送 A 與 AAAA。glibc resolver 預設等待 5 秒才重試，這就是「5 秒延遲」的來源。見 [Ch.09 CoreDNS and Pod DNS resolution](/k8s-handbook/chapters/09-service-networking/#coredns-and-pod-dns-resolution)。
+
+<details class="k-reveal">
+<summary>提示：初步調查策略</summary>
+
+- 5 秒的倍數 = DNS 封包遺失後的 resolver 重試，不是應用程式慢。
+- 區分「CoreDNS 太忙」與「封包在途中被丟棄」：看 CoreDNS 自己的延遲與錯誤 metric，以及它的 CPU throttling。
+- 看查詢的**組成**：NXDOMAIN 的比例高，代表 search domain 展開造成放大。
+- 擴展 node 數量後才出現：什麼東西沒有跟著擴展？
+
+</details>
+
+<details class="k-reveal">
+<summary>假設與區分證據</summary>
+
+| 假設                                      | 區分證據                                                                                                                  |
+| ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| CoreDNS 容量不足（replica 少、CPU limit） | CoreDNS 的 request duration 上升、CPU throttling 高；查詢量隨 cluster 規模成長                                            |
+| `ndots:5` 放大查詢量                      | NXDOMAIN 比例高；查詢名稱大量是 `<外部名稱>.<ns>.svc.cluster.local`                                                       |
+| 上游 DNS 失敗或限流                       | `forward` 的錯誤與延遲高；只有外部名稱失敗，cluster 內名稱正常                                                            |
+| conntrack 或 UDP 封包遺失                 | CoreDNS 的 metric 正常但 client 仍逾時；node 的 conntrack 計數接近上限 → 見 [Conntrack saturation](#conntrack-saturation) |
+| NetworkPolicy 擋住 DNS                    | 某個 namespace **完全**無法解析（不是間歇性）→ 見 [NetworkPolicy blocking](#networkpolicy-blocking)                       |
+
+</details>
+
+<details class="k-reveal">
+<summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
+
+```text title="模擬 (simulated) — CoreDNS metric（5 分鐘）"
+coredns replicas                           2   (cpu limit 200m each)
+coredns_dns_requests_total rate            41k/s
+coredns_dns_responses_total by rcode       NOERROR 24%   NXDOMAIN 75%   SERVFAIL 1%
+coredns_dns_request_duration_seconds p99   1.8s
+container_cpu_cfs_throttled_periods ratio  0.71
+```
+
+```text title="模擬 (simulated) — 從一個 Pod 觀察"
+$ cat /etc/resolv.conf
+search shop.svc.cluster.local svc.cluster.local cluster.local
+nameserver 10.96.0.10
+options ndots:5
+
+# 解析 api.partner.example.com（3 個點，少於 5）時實際送出的查詢：
+api.partner.example.com.shop.svc.cluster.local   A / AAAA   NXDOMAIN
+api.partner.example.com.svc.cluster.local        A / AAAA   NXDOMAIN
+api.partner.example.com.cluster.local            A / AAAA   NXDOMAIN
+api.partner.example.com                          A / AAAA   NOERROR
+# 每次解析 8 個查詢；client 未重用連線，每個請求都重新解析
+```
+
+</details>
+
+<details class="k-reveal">
+<summary>根因</summary>
+
+CoreDNS 仍是安裝時的 2 個 replica，各有 200m 的 CPU limit。Cluster 從 80 台成長到 400 台，查詢量跟著成長；同時，`ndots:5` 讓每次解析外部名稱都展開成 8 個查詢，75% 的回應是 NXDOMAIN。CoreDNS 被 CPU throttle，回應變慢甚至來不及回應，client 的 resolver 等待 5 秒後重試。
+
+</details>
+
+<details class="k-reveal">
+<summary>緩解 · 恢復驗證 · 預防</summary>
+
+**緩解：**
+
+1. 擴展 CoreDNS replica，移除或提高 CPU limit；使用依 node 數量自動擴展的機制（例如 cluster-proportional-autoscaler）。
+2. 部署 NodeLocal DNSCache：每台 node 上的 cache 吸收大部分查詢，並跳過 iptables DNAT 與 conntrack。
+3. 對大量查詢外部名稱的 workload：使用以點結尾的 FQDN（`api.partner.example.com.`），或用 `dnsConfig` 設定較小的 `ndots`；讓 client 重用連線。
+
+**恢復驗證：**
+
+- CoreDNS p99 回到毫秒等級、throttling 接近 0。
+- 應用程式的 5 秒延遲尖峰消失；NXDOMAIN 比例下降（若調整了 ndots）。
+
+**預防：**
+
+- CoreDNS 依 cluster 規模自動擴展；告警 CoreDNS 延遲、SERVFAIL 比例與 throttling。
+- 平台範本指引外部名稱使用 FQDN。
+
+</details>
+
+<details class="k-reveal">
+<summary>面試追問</summary>
+
+- **為什麼預設是 `ndots:5`？** 讓 `svc.ns`、`svc.ns.svc` 這類短名稱也能經由 search domain 解析；代價是外部名稱的查詢放大。
+- **NodeLocal DNSCache 為什麼能減少問題？** 查詢送到本機的 cache，不經過 Service DNAT；它跳過 conntrack，避免 UDP 條目填滿 conntrack 表與相關的競爭問題，並把到上游的查詢升級為 TCP。
+- **CoreDNS 失敗時，cluster 內的 Service 呼叫會受影響嗎？** 只要用名稱呼叫就會；已建立的連線與快取的解析結果不受影響。
+- **`dnsPolicy: Default` 和 `ClusterFirst` 差在哪？** `Default` 繼承 node 的 resolv.conf，不經過 CoreDNS，所以解析不了 cluster 內的 Service 名稱。
+
+</details>
+
+## CNI failure
+
+**症狀：** 新加入的 GPU node group 中，所有 node 停在 `NotReady`。舊 node 正常。kubelet 在這些 node 上只啟動了 hostNetwork 的 Pod。
+
+**相關架構：** CNI agent 以 DaemonSet 執行，它啟動後才把 CNI 設定寫入 `/etc/cni/net.d`。containerd 監看這個目錄；沒有有效的設定時回報 `NetworkReady=false`（reason `NetworkPluginNotReady`），kubelet 因此把 Node 設成 `Ready=False`，並且只啟動 hostNetwork Pod。見 [Ch.08 CNI invocation lifecycle](/k8s-handbook/chapters/08-networking/#cni-invocation-lifecycle)。
+
+<details class="k-reveal">
+<summary>提示：初步調查策略</summary>
+
+- 讀 Node `Ready` condition 的 message：網路未就緒和 runtime 掛掉是不同的問題。
+- 沒有 CNI 設定 → CNI agent 在這台 node 上有沒有在跑？
+- CNI agent 的 Pod 不存在 vs 存在但 crash：前者是排程問題，後者是 agent 本身的問題。
+- 只有新的 node group 受影響：它和舊 node 有什麼不同（taint、label、OS、kernel）？
+
+</details>
+
+<details class="k-reveal">
+<summary>假設與區分證據</summary>
+
+| 假設                                        | 區分證據                                                                                 |
+| ------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| CNI agent 沒有被排到這些 node               | 該 node 上沒有 CNI agent Pod；DaemonSet 的 desired 數量沒有包含這些 node                 |
+| CNI agent crash loop                        | Pod 存在但 `CrashLoopBackOff`；log 顯示 kernel 功能不支援、API 連不上等                  |
+| CNI 設定或 binary 不完整                    | Agent Running，但 `/etc/cni/net.d` 或 `/opt/cni/bin` 缺檔；containerd log 有讀取設定錯誤 |
+| 舊 node 上的 sandbox 建立失敗（另一種情況） | Node `Ready` 但新 Pod 卡在 `ContainerCreating`，event 是 `FailedCreatePodSandBox`        |
+
+</details>
+
+<details class="k-reveal">
+<summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
+
+```text title="模擬 (simulated)"
+$ kubectl get node gpu-a-01 -o jsonpath='{.status.conditions[?(@.type=="Ready")].message}{"\n"}'
+container runtime network not ready: NetworkReady=false reason:NetworkPluginNotReady message:Network plugin returns error: cni plugin not initialized
+
+$ kubectl get pods -n kube-system -o wide --field-selector spec.nodeName=gpu-a-01
+NAME               READY  STATUS   NODE
+kube-proxy-x8d2k   1/1    Running  gpu-a-01
+# 沒有 cilium agent Pod
+
+$ kubectl get ds -n kube-system cilium
+NAME     DESIRED  CURRENT  READY  NODE SELECTOR
+cilium   38       38       38     kubernetes.io/os=linux
+# cluster 共 46 台 node
+
+$ kubectl get node gpu-a-01 -o jsonpath='{.spec.taints}{"\n"}'
+[{"effect":"NoSchedule","key":"node.kubernetes.io/not-ready"},{"effect":"NoSchedule","key":"dedicated","value":"gpu"}]
+```
+
+</details>
+
+<details class="k-reveal">
+<summary>根因</summary>
+
+新的 GPU node group 帶有 `dedicated=gpu:NoSchedule` taint，但 CNI agent 的 DaemonSet 沒有對應的 toleration。DaemonSet controller 會自動為 DaemonSet Pod 加上 `not-ready`、`unreachable` 等 node 狀態 taint 的 toleration，但**不會**為自訂 taint 加。CNI agent 從未被排到這些 node，CNI 設定從未被寫入，node 永遠停在 `NetworkPluginNotReady`。
+
+kube-proxy 的 DaemonSet 有 `operator: Exists` 的萬用 toleration，所以它有被排上去，這也是一個線索。
+
+</details>
+
+<details class="k-reveal">
+<summary>緩解 · 恢復驗證 · 預防</summary>
+
+**緩解：** 為 CNI agent 的 DaemonSet 加上 toleration（node 層級的關鍵 DaemonSet 通常使用 `operator: Exists` 容忍所有 taint）。Agent 啟動後寫入設定，containerd 偵測到設定，node 變成 Ready。
+
+**恢復驗證：**
+
+- DaemonSet 的 desired 數量等於 node 總數；每台 GPU node 上都有 Ready 的 CNI agent。
+- Node `Ready=True`；一個測試 Pod 能取得 IP 並連到其他 node 上的 Pod。
+
+**預防：**
+
+- 新增 taint 的 node group 上線前，檢查所有 node 層級 DaemonSet（CNI、kube-proxy、CSI node plugin、log agent、device plugin）的 toleration。
+- 告警：DaemonSet desired 數量少於 node 數量；Node 停留在 `NetworkPluginNotReady`。
+
+</details>
+
+<details class="k-reveal">
+<summary>面試追問</summary>
+
+- **為什麼 CNI agent 能在 node NotReady 時被排上去？** DaemonSet Pod 自動容忍 `node.kubernetes.io/not-ready`；CNI agent 多半也是 hostNetwork，不需要 CNI 就能啟動。
+- **`FailedCreatePodSandBox` 時 Pod 卡在哪一步？** containerd 先建立並固定 netns，再執行 CNI ADD，成功後才啟動 pause 容器；CNI ADD 失敗會讓整個 sandbox 建立失敗並重試。
+- **CNI binary 執行失敗會留下什麼？** 可能留下部分設定（veth、已分配的 IP），所以 CNI 的 DEL 必須是 idempotent，runtime 失敗時會呼叫 DEL 清理。
+
+</details>
+
+## IP exhaustion
+
+**症狀：** Cluster autoscaler 在流量尖峰時新增 node，但第 257 台起的新 node 一直 `NotReady`，上面的 Pod 無法啟動。既有 node 正常。
+
+**相關架構：** 使用 Kubernetes host-scope IPAM：kube-controller-manager 的 nodeipam controller 從 `--cluster-cidr` 為每台 node 切出 `node.spec.podCIDRs`（IPv4 預設 `/24`），node 上的 host-local IPAM 從中分配 Pod IP。`/16` 的 cluster CIDR 切成 `/24` 只有 256 段，用完時 controller 記錄 `CIDRNotAvailable` event。見 [Ch.08 IPAM](/k8s-handbook/chapters/08-networking/#ipam-where-pod-ips-come-from)。
+
+<details class="k-reveal">
+<summary>提示：初步調查策略</summary>
+
+- IP 耗盡發生在**三個不同層級**，先判斷是哪一層：cluster CIDR（node 拿不到 podCIDR）、node 的 podCIDR（某台 node 上 Pod 拿不到 IP）、雲端 subnet（VPC 原生 IP 的 CNI）。
+- 數字是線索：「第 257 台」= 256 + 1。
+- 看新 node 的 `spec.podCIDRs` 是否為空、node 上的 event。
+
+</details>
+
+<details class="k-reveal">
+<summary>假設與區分證據</summary>
+
+| 假設                                    | 區分證據                                                                                         |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| Cluster CIDR 已切完                     | 新 node 的 `spec.podCIDRs` 為空；Node event 有 `CIDRNotAvailable`                                |
+| 單一 node 的 podCIDR 用完（含 IP 洩漏） | Node 有 podCIDR；Pod 卡在 `ContainerCreating`，錯誤是 range 中沒有可用 IP；已分配數量多於 Pod 數 |
+| 雲端 subnet IP 用完（VPC 原生 CNI）     | 雲端 API 回傳 subnet 沒有可用 IP；只在使用該 subnet 的 node 上發生                               |
+| 每台 instance 的網卡或 IP 數量上限      | VPC 原生 CNI；同類型 instance 的 Pod 數量都停在同一個上限                                        |
+
+</details>
+
+<details class="k-reveal">
+<summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
+
+```text title="模擬 (simulated)"
+$ kubectl get nodes --no-headers | wc -l
+263
+$ kubectl get node ip-10-30-77-12 -o jsonpath='podCIDRs={.spec.podCIDRs}{"\n"}'
+podCIDRs=
+
+$ kubectl get events --field-selector involvedObject.name=ip-10-30-77-12 | grep CIDR
+Normal  CIDRNotAvailable  node/ip-10-30-77-12  Node ip-10-30-77-12 status is now: CIDRNotAvailable
+
+$ kubectl -n kube-system get pod -l component=kube-controller-manager -o yaml | grep -E "cluster-cidr|node-cidr-mask"
+    - --cluster-cidr=10.244.0.0/16
+# 未設定 --node-cidr-mask-size，使用預設 /24 → 最多 256 台 node
+```
+
+</details>
+
+<details class="k-reveal">
+<summary>根因</summary>
+
+`--cluster-cidr=10.244.0.0/16` 搭配預設的 `/24` node mask，最多只能分配給 256 台 node。這個上限在 cluster 建立時就決定了，但 cluster 一直沒有超過 200 台，直到這次尖峰。第 257 台起的 node 拿不到 podCIDR，CNI 無法為它設定網路，node 停在 NotReady。
+
+</details>
+
+<details class="k-reveal">
+<summary>緩解 · 恢復驗證 · 預防</summary>
+
+**緩解：**
+
+1. 短期：限制 autoscaler 的 node 上限，或改用較大的 instance（同樣的 Pod 數用更少 node），把多餘的 NotReady node 移除。
+2. 中期：Cluster CIDR 不能直接原地改小 mask。依 CNI 而定：新增 Pod CIDR 範圍（若 CNI 支援多個 pool，例如 Cilium cluster-pool 或 Calico IP pool），或規劃遷移到較大的 cluster CIDR。
+
+**恢復驗證：**
+
+- 新 node 取得 podCIDR（或 CNI pool 中的 CIDR）並變成 Ready；Pod 能啟動。
+- 監控剩餘可分配的 node CIDR 數量。
+
+**預防：**
+
+- 建 cluster 時就計算：最大 node 數 × 每 node 所需 IP（`maxPods` 預設 110，`/24` 有 254 個可用位址）。
+- 告警：已分配 node CIDR 數量接近上限；node 數量接近規劃上限。
+
+</details>
+
+<details class="k-reveal">
+<summary>面試追問</summary>
+
+- **為什麼 `maxPods` 110 卻配 `/24`？** 保留餘裕，讓 Pod 重建時舊 IP 還沒釋放也有位址可用。
+- **IP 洩漏是怎麼發生的？** CNI DEL 沒有執行（runtime crash、node 異常重啟），host-local 的分配紀錄還在，IP 沒被歸還。
+- **VPC 原生 CNI 的 IP 耗盡有什麼不同？** Pod 直接使用 subnet 的 IP，所以受限於 subnet 大小與每台 instance 的網卡 / IP 上限；Prefix delegation 等機制可以提高每台 instance 的 IP 數。
+- **Service 的 ClusterIP 也會耗盡嗎？** 會，它來自另一個範圍（`--service-cluster-ip-range`）；v1.33 起 MultiCIDRServiceAllocator GA，可以用 ServiceCIDR 物件擴充範圍。
+
+</details>
+
+## MTU mismatch
+
+**症狀：** Cluster 的部分 node 搬到另一個透過 transit 連線的網段後，跨網段的 Pod 呼叫出現怪現象：health check 正常、小的 API 請求正常，但下載大檔案或 TLS 握手偶爾**卡住直到逾時**。
+
+**相關架構：** VXLAN 封裝每個封包增加 50 bytes。Pod 的 `eth0` MTU 必須是**整條路徑上最小的 MTU** 減去封裝 overhead。TCP 預設設定 DF，封包過大時中途的路由器丟棄它並回送 ICMP "Fragmentation Needed"；這個 ICMP 被擋時，Path MTU Discovery 失效，形成 **PMTUD black hole**。見 [Ch.08 MTU and fragmentation](/k8s-handbook/chapters/08-networking/#mtu-and-fragmentation)。
+
+<details class="k-reveal">
+<summary>提示：初步調查策略</summary>
+
+- 「小封包正常、大封包卡住」幾乎就是 MTU：TCP 握手與小請求都小於 MTU，大回應與 TLS 憑證交換會送出滿載的封包。
+- 用 DF ping 二分搜尋路徑 MTU。
+- 比較各 node 的介面 MTU 與 CNI 設定的 Pod MTU。
+- 檢查路徑上是否擋了 ICMP。
+
+</details>
+
+<details class="k-reveal">
+<summary>假設與區分證據</summary>
+
+| 假設                             | 區分證據                                                      |
+| -------------------------------- | ------------------------------------------------------------- |
+| 路徑 MTU 小於 Pod MTU + overhead | DF ping 在某個大小以上失敗；Pod MTU 是依 node 介面 MTU 計算的 |
+| ICMP Fragmentation Needed 被擋   | 來源端收不到 ICMP type 3 code 4；連線卡住而不是被重設         |
+| 應用程式或依賴本身慢             | 小請求也慢；與封包大小無關                                    |
+| 封包遺失（非 MTU）               | 重傳與封包大小無關；介面錯誤計數增加                          |
+
+</details>
+
+<details class="k-reveal">
+<summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
+
+```text title="模擬 (simulated)"
+node-a$ ip link show ens5 | grep -o "mtu [0-9]*"
+mtu 9001
+pod-on-node-a$ ip link show eth0 | grep -o "mtu [0-9]*"
+mtu 8951                       # 9001 - 50（VXLAN）
+
+# node 對 node（跨 transit），DF 設定
+node-a$ ping -M do -s 1472 -c1 10.40.2.15    → 1 received      (1472 + 28 = 1500)
+node-a$ ping -M do -s 1473 -c1 10.40.2.15    → 100% packet loss, 沒有收到任何 ICMP 錯誤
+
+# Pod 對 Pod（跨 transit）抓封包
+pod-a$ tcpdump -ni eth0 host 10.244.88.9
+10.244.3.4.51522 > 10.244.88.9.443: Flags [S]       ok
+10.244.88.9.443 > 10.244.3.4.51522: Flags [S.]      ok
+10.244.3.4.51522 > 10.244.88.9.443: Flags [P.] length 517   (ClientHello) ok
+# ServerHello + Certificate（約 4KB）遲遲沒有到達；server 端不斷重傳 length 8899 的封包
+```
+
+</details>
+
+<details class="k-reveal">
+<summary>根因</summary>
+
+原本所有 node 在同一個支援 jumbo frame（9001）的網段，CNI 依 node 介面 MTU 把 Pod MTU 設為 8951。新的網段之間經過一條 MTU 1500 的 transit，而防火牆擋掉所有 ICMP。大的封包被 transit 丟棄，ICMP Fragmentation Needed 也被擋，傳送端永遠不知道要縮小封包，連線卡住直到逾時。小封包（握手、health check）不受影響。
+
+</details>
+
+<details class="k-reveal">
+<summary>緩解 · 恢復驗證 · 預防</summary>
+
+**緩解：**
+
+1. 允許 ICMP type 3 code 4（IPv6：Packet Too Big）通過防火牆，恢復 PMTUD。
+2. 依**最小的路徑 MTU** 設定 CNI 的 Pod MTU（1500 - 50 = 1450），並重建 Pod 讓新的 MTU 生效（既有 Pod 的 veth MTU 不會自動改變）。
+3. 或在 transit 的邊界做 TCP MSS clamping。
+
+**恢復驗證：**
+
+- Pod 對 Pod 的大傳輸（例如下載 10MB）跨網段成功；TLS 握手不再卡住。
+- DF ping 在預期大小正常、超過時收到 ICMP 錯誤而不是靜默丟棄。
+
+**預防：**
+
+- 網路變更（新的 transit、VPN、peering）的檢查清單包含 MTU 與 ICMP。
+- 所有 node 的 CNI MTU 設定一致，並以最小路徑 MTU 為準。
+
+</details>
+
+<details class="k-reveal">
+<summary>面試追問</summary>
+
+- **為什麼握手成功但資料傳不過去？** 握手的封包很小；第一個滿載的資料封包才超過路徑 MTU。
+- **UDP 的 MTU 問題長什麼樣？** UDP 沒有 PMTUD 的重試機制，大的 datagram 被分片或直接丟棄；DNS 回應過大時會改用 TCP。
+- **MSS clamping 解決了什麼、沒解決什麼？** 它讓 TCP 一開始就協商較小的 segment，只對 TCP 有效，UDP 與 ICMP 不受影響。
+
+</details>
+
+## Conntrack saturation
+
+**症狀：** 某幾台 node 上的 Pod 間歇性出現新連線逾時，已建立的連線正常。問題集中在跑高流量 API gateway 的 node。
+
+**相關架構：** Service 的 DNAT 依賴 netfilter conntrack 記住每條連線的轉換。kube-proxy 依 CPU 數量設定 `nf_conntrack_max`：每核 32768、最少 131072。表滿時 kernel 無法為新連線建立條目，**新封包被丟棄**，kernel log 出現 `nf_conntrack: table full, dropping packet`。TCP 連線關閉後的 `TIME_WAIT` 條目，以及每個 UDP flow（例如 DNS 查詢），都會佔用條目一段時間。見 [Ch.08 Connection tracking](/k8s-handbook/chapters/08-networking/#connection-tracking)、[Ch.09 DNAT, SNAT and conntrack](/k8s-handbook/chapters/09-service-networking/#dnat-snat-and-conntrack-for-services)。
+
+<details class="k-reveal">
+<summary>提示：初步調查策略</summary>
+
+- 「只有新連線、只在某些 node」：看**node 層**的共享資源，conntrack 是首要嫌疑。
+- 直接比較 `nf_conntrack_count` 與 `nf_conntrack_max`，並看 kernel log。
+- 找出是誰在建立大量短連線：沒有連線重用的 client、大量 DNS 查詢。
+
+</details>
+
+<details class="k-reveal">
+<summary>假設與區分證據</summary>
+
+| 假設                   | 區分證據                                                                                                                 |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| conntrack 表滿         | `nf_conntrack_count` 等於 max；`dmesg` 有 `table full, dropping packet`；`conntrack -S` 的 `drop` / `insert_failed` 增加 |
+| 來源 port 耗盡（SNAT） | 對同一個外部目的地的連線失敗；SNAT 的 port 範圍用盡                                                                      |
+| 目的服務過載           | 所有 node 上的 client 都失敗；目的服務的延遲與錯誤升高                                                                   |
+| DNS 失敗               | 錯誤是解析失敗而不是連線逾時 → 見 [CoreDNS failure](#coredns-failure)                                                    |
+
+</details>
+
+<details class="k-reveal">
+<summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
+
+```text title="模擬 (simulated) — node-gw-2（4 vCPU）"
+$ sysctl net.netfilter.nf_conntrack_max net.netfilter.nf_conntrack_count
+net.netfilter.nf_conntrack_max = 131072
+net.netfilter.nf_conntrack_count = 131072
+
+$ dmesg -T | tail -2
+[Mon Dec  7 15:02:11 2026] nf_conntrack: nf_conntrack: table full, dropping packet
+[Mon Dec  7 15:02:11 2026] nf_conntrack: nf_conntrack: table full, dropping packet
+
+$ conntrack -L 2>/dev/null | awk '{print $1, $4}' | sort | uniq -c | sort -rn | head -3
+  97211 tcp TIME_WAIT
+  21876 udp -
+   9402 tcp ESTABLISHED
+
+# gateway 對上游的 HTTP client 沒有啟用 keep-alive：每個請求一條新的 TCP 連線
+```
+
+</details>
+
+<details class="k-reveal">
+<summary>根因</summary>
+
+API gateway 對上游服務的 HTTP client 沒有啟用連線重用，每秒數千個請求各自建立新的 TCP 連線。每條連線關閉後在 conntrack 中以 `TIME_WAIT` 狀態保留一段時間，加上大量 DNS 的 UDP 條目，把 4 vCPU node 的 131072 條目上限填滿。新連線的第一個封包無法建立 conntrack 條目而被丟棄，client 端看到的是逾時。
+
+</details>
+
+<details class="k-reveal">
+<summary>緩解 · 恢復驗證 · 預防</summary>
+
+**緩解：**
+
+1. 修正 client：啟用 keep-alive / 連線池。這同時降低延遲與 conntrack 壓力。
+2. 短期提高上限：kube-proxy 的 `conntrack.maxPerCore` 或 node sysctl（要考慮記憶體）。
+3. 部署 NodeLocal DNSCache，讓 DNS 查詢跳過 conntrack。
+4. 把 gateway 分散到更多 node，或使用更多 CPU 的 node。
+
+**恢復驗證：**
+
+- `nf_conntrack_count` 穩定低於 max 的 70%；`dmesg` 不再出現 table full。
+- 新連線逾時消失；`conntrack -S` 的 `drop` 不再增加。
+
+**預防：**
+
+- 告警：`node_nf_conntrack_entries / node_nf_conntrack_entries_limit`（node_exporter）超過 80%。
+- 高流量服務的 code review 檢查連線重用。
+
+</details>
+
+<details class="k-reveal">
+<summary>面試追問</summary>
+
+- **為什麼已建立的連線不受影響？** 它們已經有 conntrack 條目；只有需要新條目的封包被丟棄。
+- **eBPF datapath 就沒有這個問題嗎？** Cilium 有自己的 BPF conntrack map，同樣有容量上限，只是換了一個地方滿 → 見 [Cilium datapath failure](#cilium-datapath-failure)。
+- **conntrack 和 Service 的 session affinity 有什麼關係？** 同一條連線的後續封包靠 conntrack 回到同一個 endpoint；session affinity 是跨連線的，由 kube-proxy 規則實作（iptables 的 `recent` 模組）。
+
+</details>
+
+## NetworkPolicy blocking
+
+**症狀：** 安全團隊在 `shop` namespace 套用 default-deny 後，`shop` 裡的所有服務開始失敗。錯誤不是 refused，而是**逾時**，包括 DNS 解析。
+
+**相關架構：** NetworkPolicy 是**白名單**：一個 Pod 只要被任何 policy 選中某個方向（`policyTypes`），該方向就只允許 policy 明確列出的流量。連線要成功，**來源的 egress 和目的的 ingress 都必須允許**。被擋的封包通常被默默丟棄，所以 client 看到逾時。見 [Ch.08 NetworkPolicy](/k8s-handbook/chapters/08-networking/#networkpolicy)。
+
+<details class="k-reveal">
+<summary>提示：初步調查策略</summary>
+
+- 逾時 + 剛套用 policy：先列出選中這些 Pod 的所有 policy，以及它們的 `policyTypes`。
+- 分開 ingress 與 egress：client 的 egress 被擋，還是 server 的 ingress 被擋？
+- 第一個被忽略的 egress 通常是 **DNS**：連 CoreDNS 也需要 egress 允許。
+- 用 CNI 的觀測工具（例如 Hubble）直接看 drop 的原因。
+
+</details>
+
+<details class="k-reveal">
+<summary>假設與區分證據</summary>
+
+| 假設                             | 區分證據                                                              |
+| -------------------------------- | --------------------------------------------------------------------- |
+| Egress 擋住 DNS                  | 用 IP 直接連可以成功，用名稱連失敗；CoreDNS 收不到查詢                |
+| Ingress 沒有允許來源             | 目的 Pod 被 policy 選中；來源的 label 或 namespace 不符合 `from` 規則 |
+| Egress 擋住到其他服務            | 只有特定目的地失敗；policy 的 `to` 規則沒有包含它                     |
+| 不是 policy（例如 Service 問題） | 移除 policy 後仍失敗                                                  |
+
+</details>
+
+<details class="k-reveal">
+<summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
+
+```text title="模擬 (simulated)"
+$ kubectl get networkpolicy -n shop -o custom-columns=NAME:.metadata.name,SELECTOR:.spec.podSelector,TYPES:.spec.policyTypes
+NAME            SELECTOR   TYPES
+default-deny    map[]      [Ingress Egress]
+allow-web-in    map[...]   [Ingress]
+
+$ kubectl exec -n shop web-6f4d-2kq9 -- nslookup payments.pay
+;; connection timed out; no servers could be reached
+
+$ kubectl exec -n shop web-6f4d-2kq9 -- wget -qO- -T 3 http://10.96.41.7
+wget: download timed out
+
+$ hubble observe --namespace shop --verdict DROPPED --last 3
+shop/web-6f4d-2kq9:40123 -> kube-system/coredns-5d7b-x2p:53 Policy denied DROPPED (UDP)
+shop/web-6f4d-2kq9:40123 -> kube-system/coredns-5d7b-x2p:53 Policy denied DROPPED (UDP)
+shop/web-6f4d-2kq9:51022 -> pay/payments-6c9d-4kq2m:8080 Policy denied DROPPED (TCP Flags: SYN)
+```
+
+</details>
+
+<details class="k-reveal">
+<summary>根因</summary>
+
+`default-deny` 同時宣告了 `Ingress` 與 `Egress`，但只補了 ingress 的允許規則。`shop` 的 Pod 失去所有 egress，包括到 `kube-system` 中 CoreDNS 的 53 port，以及到其他 namespace 的服務。封包被丟棄，client 看到逾時。
+
+</details>
+
+<details class="k-reveal">
+<summary>緩解 · 恢復驗證 · 預防</summary>
+
+**緩解：**
+
+1. 加入允許 DNS 的 egress policy：到 `kube-system` namespace（`namespaceSelector` 用 `kubernetes.io/metadata.name: kube-system`）中 `k8s-app: kube-dns` 的 Pod，UDP 與 TCP 53。
+2. 依實際依賴加入其他 egress 規則；目的 namespace 若也有 default-deny，同時加入 ingress 規則。
+3. 若影響重大且規則一時無法補齊，先移除 egress 部分，再逐步加入。
+
+**恢復驗證：**
+
+- `nslookup` 成功；服務間呼叫成功；Hubble 不再有 `Policy denied`。
+- 確認 default-deny 仍然擋住預期之外的流量（測試一條不該通的路徑）。
+
+**預防：**
+
+- Default-deny 範本內建 DNS egress 規則。
+- 套用前用 CNI 的 policy 驗證工具或在 staging 觀察 drop。
+- 依 flow log 產生最小允許規則，而不是猜測。
+
+</details>
+
+<details class="k-reveal">
+<summary>面試追問</summary>
+
+- **為什麼 NetworkPolicy 被擋通常是逾時而不是 refused？** 大多數實作選擇丟棄封包，不回送 RST 或 ICMP，讓攻擊者難以探測。
+- **NetworkPolicy 能依 Service 名稱或 FQDN 寫規則嗎？** 標準 NetworkPolicy 不能，只有 Pod selector、namespace selector 與 IP block；FQDN 規則需要 CNI 的擴充（例如 CiliumNetworkPolicy）。
+- **Policy 影響已建立的連線嗎？** 依實作而定；許多實作只在新連線時檢查，已建立的連線靠 conntrack 繼續。不要依賴這個行為。
+
+</details>
+
+## Ingress 502-504
+
+**症狀：** 每次 `checkout` 服務 rollout 時，Ingress 回傳一波 502，持續約 10 到 20 秒。另外，產生報表的 `/export` 端點固定在 60 秒時回傳 504。
+
+**相關架構：** Ingress controller 本身是一個 Pod，它 watch EndpointSlice，直接把請求送到 Pod IP（多數實作不經過 ClusterIP）。Pod 刪除時，**kubelet 送 SIGTERM** 與 **EndpointSlice 移除 endpoint、各個 consumer 更新** 是平行發生的，沒有先後保證。見 [Ch.09 Graceful termination and endpoint propagation](/k8s-handbook/chapters/09-service-networking/#graceful-termination-and-endpoint-propagation)、[Ingress and Gateway API](/k8s-handbook/chapters/09-service-networking/#ingress-and-gateway-api)。
+
+<details class="k-reveal">
+<summary>提示：初步調查策略</summary>
+
+- 502 與 504 是**不同的問題**：502 = controller 連到上游失敗或收到無效回應（連線被拒、被重設）；504 = 上游在 timeout 內沒有回應。
+- 502 只在 rollout 時發生：看 Pod 終止的時間軸，以及 controller 什麼時候停止送流量給它。
+- 504 固定在某個時間：那是某一層的 timeout 設定。列出路徑上每一層的 timeout（雲端 LB、Ingress controller、應用程式）。
+- Controller 的 access log 通常記錄上游的 IP 與狀態，能直接對應到哪個 Pod。
+
+</details>
+
+<details class="k-reveal">
+<summary>假設與區分證據</summary>
+
+| 假設                                  | 區分證據                                                                                 |
+| ------------------------------------- | ---------------------------------------------------------------------------------------- |
+| Pod 終止時仍收到流量（502）           | 502 的上游 IP 都是正在終止的 Pod；錯誤是 connection refused / reset；時間與 rollout 吻合 |
+| 新 Pod 還沒準備好就收到流量（502）    | 上游 IP 是剛啟動的 Pod；readiness probe 太寬鬆                                           |
+| 上游處理時間超過 proxy timeout（504） | 504 的時間固定等於某一層的 timeout；應用程式 log 顯示請求仍在處理                        |
+| 上游 Pod 過載（502/504 混合）         | 與 rollout 無關；上游的延遲與錯誤率升高                                                  |
+
+</details>
+
+<details class="k-reveal">
+<summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
+
+```text title="模擬 (simulated) — Ingress controller log（nginx 型實作）"
+14:20:03 [error] connect() failed (111: Connection refused) while connecting to upstream, upstream: "http://10.244.7.31:8080/cart"
+14:20:03 "POST /cart HTTP/1.1" 502 upstream=10.244.7.31:8080 upstream_status=502
+14:20:09 "GET /cart HTTP/1.1" 502 upstream=10.244.7.31:8080 upstream_status=502
+14:31:44 "GET /export?month=11 HTTP/1.1" 504 request_time=60.001 upstream=10.244.5.12:8080
+```
+
+```text title="模擬 (simulated) — 終止時間軸（Pod 10.244.7.31）"
+14:20:02.1  Pod deletionTimestamp 設定
+14:20:02.2  kubelet: preStop 無 → 送 SIGTERM
+14:20:02.3  應用程式：收到 SIGTERM，立即關閉 listener 並退出
+14:20:02.4  EndpointSlice 中 endpoint 變為 terminating
+14:20:09.8  Ingress controller 套用新的 upstream 清單
+# 2.3 到 9.8 之間，controller 仍把請求送到已經沒有 listener 的 Pod
+```
+
+</details>
+
+<details class="k-reveal">
+<summary>根因</summary>
+
+1. **502**：應用程式收到 SIGTERM 就立即退出，沒有 preStop，也沒有繼續處理請求。Ingress controller 要數秒後才把這個 Pod 從 upstream 清單移除，這段期間的請求被拒絕。
+2. **504**：`/export` 需要 90 秒以上，而 Ingress controller 的上游讀取 timeout 是 60 秒。這是設定與工作負載不符，不是故障。
+
+</details>
+
+<details class="k-reveal">
+<summary>緩解 · 恢復驗證 · 預防</summary>
+
+**緩解：**
+
+1. 加入 `preStop` 延遲（例如 `sleep` lifecycle handler 5 到 15 秒，由 kubelet 執行，不需要容器內有 `sleep` binary），讓 endpoint 移除先傳播到所有 consumer。
+2. 應用程式收到 SIGTERM 後**停止接受新連線但完成進行中的請求**；`terminationGracePeriodSeconds` 必須大於 preStop 加上排空時間。
+3. 504：把長時間的工作改成非同步（先回 202，再查詢結果）；或只對該路徑提高 timeout，並確認路徑上每一層的 timeout 一致。
+
+**恢復驗證：**
+
+- Rollout 期間 502 為 0（或接近 0）；controller log 不再有 connection refused。
+- `/export` 改為非同步後不再出現 504。
+
+**預防：**
+
+- 平台範本預設 preStop 與 graceful shutdown；rollout 時的錯誤率作為部署 gate。
+- 文件化路徑上每一層的 timeout。
+
+</details>
+
+<details class="k-reveal">
+<summary>面試追問</summary>
+
+- **為什麼 Kubernetes 不先移除 endpoint 再送 SIGTERM？** EndpointSlice 的 consumer（kube-proxy、Ingress controller、service mesh、外部 LB）分散且各自更新，API Server 無法得知它們何時都更新完；所以只能用 preStop 延遲換取時間。
+- **Terminating endpoint 是什麼？** EndpointSlice 的 endpoint 有 `serving` 與 `terminating` condition；終止中的 Pod 不再 ready，但 kube-proxy 在沒有其他 endpoint 時仍可以把流量送給仍在 serving 的終止中 endpoint。
+- **雲端 LB 在這個情境中扮演什麼角色？** 若 LB 直接把流量送到 Pod IP（VPC 原生）或 node，它自己的 health check 與 deregistration delay 也要納入時間軸。
+
+</details>
+
+## Cilium datapath failure
+
+**症狀：** 使用 Cilium（取代 kube-proxy）的 cluster，在批次任務期間，跑在小型 node 上的 Pod 間歇性無法建立新連線（包括到 ClusterIP 的連線），大型 node 正常。`cilium-dbg status` 顯示 agent 健康。
+
+**相關架構：** Cilium 用 eBPF 程式處理 Service 負載平衡、NAT 與 policy，狀態存放在 BPF map 中。所有 BPF map 都有容量上限；conntrack 與 NAT 等大型 map 預設依 node 記憶體比例（`--bpf-map-dynamic-size-ratio`，例如 0.0025 代表系統記憶體的 0.25%）決定大小，並有最小值。Map 滿時，新條目無法插入，新連線被丟棄。見 [Ch.10 Cilium and eBPF](/k8s-handbook/chapters/10-cilium-ebpf/)。
+
+<details class="k-reveal">
+<summary>提示：初步調查策略</summary>
+
+- Agent「健康」只代表控制面正常；datapath 的容量問題要看 **map pressure** 與 **drop 原因**。
+- 只在小型 node 發生：哪些東西的大小和 node 記憶體成比例？
+- 用 Hubble 或 drop metric 依原因分組，看 drop 是 policy 造成的還是資源造成的。
+
+</details>
+
+<details class="k-reveal">
+<summary>假設與區分證據</summary>
+
+| 假設                       | 區分證據                                                                                       |
+| -------------------------- | ---------------------------------------------------------------------------------------------- |
+| Conntrack / NAT BPF map 滿 | `cilium_bpf_map_pressure` 對 CT 或 NAT map 接近或達到 1.0；drop 原因與 map 插入失敗相關        |
+| Policy 拒絕                | Drop 原因是 `Policy denied`；與 node 大小無關                                                  |
+| Agent 不可用               | `cilium-dbg status` 失敗；新 Pod 無法取得 endpoint；既有連線仍可運作（BPF 程式仍在 kernel 中） |
+| Endpoint regeneration 失敗 | `cilium_endpoint_regenerations_total` 的失敗計數增加；只有特定 Pod 受影響                      |
+
+</details>
+
+<details class="k-reveal">
+<summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
+
+```text title="模擬 (simulated) — Prometheus"
+cilium_bpf_map_pressure{map_name="cilium_ct4_global",  node="small-07"}   1.00
+cilium_bpf_map_pressure{map_name="cilium_snat_v4_external", node="small-07"} 0.97
+cilium_bpf_map_pressure{map_name="cilium_ct4_global",  node="large-02"}   0.31
+rate(cilium_drop_count_total{node="small-07"}[5m]) by (reason)
+  "CT: Map insertion failed"   1840/s
+  "Policy denied"                 2/s
+```
+
+```text title="模擬 (simulated) — node 規格"
+small-07   4 GiB RAM   batch workers × 18（每個每秒建立數百條短連線）
+large-02   64 GiB RAM
+```
+
+</details>
+
+<details class="k-reveal">
+<summary>根因</summary>
+
+Conntrack 與 NAT map 的大小依 node 記憶體比例計算，4 GiB 的小型 node 分到的條目數遠少於大型 node。批次 worker 大量建立短連線，填滿了小型 node 的 BPF conntrack map，新連線無法插入條目而被丟棄。Agent 本身健康，所以 `status` 看不出問題。這和 [Conntrack saturation](#conntrack-saturation) 是同一個問題，只是表格從 netfilter 換成了 BPF map。
+
+</details>
+
+<details class="k-reveal">
+<summary>緩解 · 恢復驗證 · 預防</summary>
+
+**緩解：**
+
+1. 讓批次 worker 重用連線，降低 conntrack 條目的建立速度。
+2. 提高 map 容量：調高 `--bpf-map-dynamic-size-ratio`，或明確設定 `--bpf-ct-global-tcp-max` 等參數（NAT map 不能超過 CT map 總和的 2/3）。需要重啟 agent 才會重建 map，要逐 node 進行。
+3. 把高連線數的 workload 排到記憶體較大的 node。
+
+**恢復驗證：**
+
+- CT 與 NAT 的 map pressure 降到 0.8 以下；map 插入失敗的 drop 消失。
+- 批次期間新連線成功率正常。
+
+**預防：**
+
+- 告警：`cilium_bpf_map_pressure` 超過 0.8、`cilium_drop_count_total` 依原因分組的變化。
+- 容量規劃時把 BPF map 大小納入 node 規格的考量。
+
+</details>
+
+<details class="k-reveal">
+<summary>面試追問</summary>
+
+- **Cilium agent 重啟時，既有的連線會中斷嗎？** BPF 程式與 map 留在 kernel 中，datapath 繼續運作；agent 回來後重新接管。但 agent 不在時，新 Pod、新 policy 與新 Service 不會被處理。
+- **eBPF 取代 kube-proxy 的好處與代價？** 好處是 O(1) 的 map 查詢、不必整批重寫 iptables、更好的觀測性；代價是需要較新的 kernel、除錯需要不同的工具，且容量上限換成了 BPF map。
+- **為什麼 policy map 也可能滿？** 每個 endpoint 的 policy map 預設 16k 條目（identity + port + protocol 組合）；非常寬泛的規則與大量 identity 會把它填滿。
+
+</details>

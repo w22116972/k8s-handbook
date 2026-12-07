@@ -1,0 +1,56 @@
+---
+// Extends Starlight's PageTitle with: reading progress bar (all pages) and
+// chapter meta + "mark as completed" toggle (chapter pages only).
+import Default from '@astrojs/starlight/components/PageTitle.astro';
+import { chapterBySlug } from '../../data/chapters';
+
+const chapter = chapterBySlug(Astro.locals.starlightRoute.id);
+---
+
+<div class="k-progress" aria-hidden="true">
+  <div class="k-progress-bar"></div>
+</div>
+<Default />
+{chapter && (
+  <div class="k-chapter-meta not-content" data-chapter={chapter.slug}>
+    <span>Week {chapter.week}</span>
+    <span>約 {chapter.minutes} 分鐘</span>
+    <span>{chapter.difficulty}</span>
+    <span title="Interview relevance (editorial judgement)">
+      Relevance {'●'.repeat(chapter.relevance)}
+      {'○'.repeat(5 - chapter.relevance)}
+    </span>
+    <button type="button" class="k-chapter-done" aria-pressed="false">
+      標記為已完成
+    </button>
+  </div>
+)}
+
+<script>
+  import { load, isChapterDone, setChapterDone, onChange } from '../../scripts/progress';
+
+  const bar = document.querySelector<HTMLElement>('.k-progress-bar');
+  function updateBar() {
+    if (!bar) return;
+    const h = document.documentElement;
+    const max = h.scrollHeight - h.clientHeight;
+    const pct = max > 0 ? Math.min(100, (h.scrollTop / max) * 100) : 0;
+    bar.style.width = `${pct}%`;
+  }
+  document.addEventListener('scroll', updateBar, { passive: true });
+  updateBar();
+
+  const meta = document.querySelector<HTMLElement>('.k-chapter-meta');
+  const btn = meta?.querySelector<HTMLButtonElement>('.k-chapter-done');
+  if (meta && btn) {
+    const slug = meta.dataset.chapter!;
+    const render = () => {
+      const done = isChapterDone(load(), slug);
+      btn.setAttribute('aria-pressed', String(done));
+      btn.textContent = done ? '✓ 已完成（點擊取消）' : '標記為已完成';
+    };
+    btn.addEventListener('click', () => setChapterDone(slug, !isChapterDone(load(), slug)));
+    render();
+    onChange(render);
+  }
+</script>

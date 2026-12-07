@@ -1,0 +1,91 @@
+# CLAUDE.md — k8s-handbook
+
+Persistent instructions for Claude Code sessions in this repository.
+The original generation brief is `init.md` (read it for full scope; this file is the operating summary).
+
+## Project Mission
+
+- Interview-oriented **Kubernetes internals** handbook (八股文 style, but mechanism- and causality-driven, not memorization).
+- Audience: experienced Cloud/DevOps/SRE engineers (EKS, Karpenter, HPA, ArgoCD, Terraform, Prometheus). **Never write beginner tutorials.**
+- Timeframe: 8-week interview preparation; each section must be readable in a 5–15 minute mobile session.
+- Priorities: technical accuracy > quantity; learning effectiveness > frontend complexity; diagrams + explanation > prose volume.
+
+## Pinned Versions (keep consistent)
+
+- Kubernetes **v1.37** (source tag `v1.37.3`, docs from `kubernetes/website` main @ v1.37). Details in `SOURCES.md`.
+- When behavior differs across versions, say so explicitly ("since v1.xx", "beta in v1.xx", "removed in v1.xx").
+- Do not mix docs and source code from incompatible versions.
+
+## Content Rules
+
+- Verify claims against upstream sources in `sources/` (run `scripts/fetch-sources.sh` if missing). Hierarchy: k8s docs → k8s source → KEPs → component docs → Kubernetes The Hard Way → CNCF docs → reputable blogs/incident reports.
+- Explain **mechanism and why**, component interactions, state ownership, and failure modes — not feature lists.
+- Distinguish **API guarantees** from **implementation details**, and **version-specific** behavior from general principles.
+- Mark simplified educational models explicitly (`:::caution[簡化模型]`).
+- Never fabricate company-specific interview questions or evidence. JD relevance may be noted; questions are never labeled as real Apple/NVIDIA/TSMC questions.
+- Never invent implementation details when source evidence is insufficient — write "未驗證 / unverified" and record it in README → Implementation Status.
+- No duplication across chapters: cross-link (`/chapters/05-controllers/#shared-informer`) instead of re-explaining.
+- Exclude: installation walkthroughs, kubectl basics, YAML basics, hello-world, field references.
+- Simulated logs/metrics/events must be labeled **模擬 (simulated)**.
+
+## Language & Style
+
+- Primary language: **Traditional Chinese (zh-TW)**; keep English technical terms as-is (Control Plane, Shared Informer, ResourceVersion, Network Namespace…). Never awkwardly translate established terms.
+- Every interview question: English question + concise English answer (30–90 s spoken) + deeper zh-TW explanation.
+- Short paragraphs, headings, comparison tables, annotated diagrams, step lists.
+
+## Chapter Format (all chapters under `src/content/docs/chapters/`)
+
+1. 學習目標 (Learning Objectives) 2. Mental Model 3. Architecture 4. Internal Mechanism 5. Component Interactions 6. Design Trade-offs 7. Failure Modes 8. Troubleshooting 9. Interview Questions 10. Follow-up Questions 11. Common Misconceptions 12. References
+
+Sections 9/10 may be merged into the `<Question>` component (each question carries its own follow-ups).
+
+## Interview Question Format
+
+Use the `Question` component (`src/components/Question.astro`):
+
+- Stable ID: `<chapter-prefix>-<nnn>` e.g. `api-003`, `etcd-010`, `net-007`. **Never renumber or reuse an ID** (bookmarks in LocalStorage depend on it).
+- Props: `id`, `level` (`foundation` | `intermediate` | `advanced`), `q` (English question).
+- Slots/children in order: `<Fragment slot="answer">` English answer; default slot zh-TW explanation; then `**Visual:**`, `**Follow-ups:**`, `**Common mistakes:**`, `**Sources:**` lists.
+- Register every new question in `src/data/questions/<NN-slug>.ts` (id, level, English question) so the Review page can aggregate it.
+
+## Visual Rules
+
+- Diagrams for: architecture, lifecycle, state transitions, packet flow, component communication, consensus, failure propagation.
+- Mermaid (rendered client-side by `astro-mermaid`; Playwright is unsupported on this macOS) for flow/sequence/state diagrams; hand-written SVG only when Mermaid cannot express it.
+- **Color legend** (defined in `src/styles/custom.css` and Mermaid `classDef`s — reuse, don't invent):
+  - Control Plane = blue `cp`; etcd/state = purple `store`; Node/data plane = green `node`; Network = orange `net`; External/user = gray `ext`; Failure = red `fail`.
+- Arrows: solid `->>` = synchronous request/response; dashed `-->>` = watch/async notification/reconcile. Label protocol (HTTPS/gRPC/Unix socket) and direction.
+- Never draw Scheduler→kubelet or Controller→etcd direct calls. Everything goes through kube-apiserver.
+- Every major diagram must be followed by a textual explanation (accessibility + search). Keep diagrams ≤ ~8 participants for mobile readability; split otherwise.
+
+## Development Rules
+
+- Stack: Astro + Starlight, Markdown/MDX, TypeScript, Mermaid, Pagefind (built into Starlight). Statically generated; deployed to GitHub Pages under base path `/k8s-handbook`.
+- No backend, database, auth, runtime external APIs, analytics, or third-party runtime scripts.
+- Prefer Starlight built-ins (Tabs, Aside, Steps, Badge, Card) over custom components. Interactive components live in `src/components/` as small Astro components with vanilla TS `<script>`; state only in LocalStorage under the `k8sh:` prefix.
+- Internal links must include the base path via relative links or the `/k8s-handbook/` prefix — the link checker (`starlight-links-validator`) runs at build time.
+- Node: use Node ≥ 22 (`.nvmrc`). Locally a working Node lives at `~/.local/node24/bin` (Homebrew node is broken on this machine): `export PATH=~/.local/node24/bin:$PATH`.
+
+## Definition of Done (run before claiming a task complete)
+
+```sh
+npm run format:check   # prettier
+npm run check          # astro check (TypeScript + content schema)
+npm run check:mermaid  # parse every Mermaid block (diagrams render client-side, so the build can't catch syntax errors)
+npm run build          # astro build + links validator + pagefind
+```
+
+All four must pass. Report failures honestly; never claim upstream verification that was not performed.
+
+## Workflow for a New/Revised Chapter
+
+1. Read relevant upstream docs in `sources/website/content/en/docs/…`.
+2. Inspect source in `sources/kubernetes/…` (or etcd/containerd/cilium) when implementation behavior matters; cite package/function paths.
+3. Identify interview-relevant concepts; skip beginner material.
+4. Design diagrams (reuse color legend).
+5. Write content in the chapter format.
+6. Add failure scenarios + troubleshooting (link to `/troubleshooting/` scenarios).
+7. Add `<Question>`s (+ register in `src/data/questions/<NN-slug>.ts`).
+8. Technical accuracy review against the misconception list in `init.md` §19.
+9. Run Definition of Done; update README → Implementation Status.

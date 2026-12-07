@@ -1,0 +1,614 @@
+---
+title: 05 · Controllers and Operators
+description: Control loops, Shared Informers, work queues, idempotency, eventual consistency, owner references, finalizers, status conditions, leader election, built-in controllers and controller-runtime.
+---
+
+import Question from '../../../components/Question.astro';
+import { Tabs, TabItem, Steps } from '@astrojs/starlight/components';
+
+## Learning Objectives
+
+這是全書最重要的章節之一 — 不只因為面試常考，也因為你正在開發 Kubernetes Reliability Operator。讀完本章你應該能：
+
+- 從 Reflector、DeltaFIFO、Indexer、work queue 一路解釋 informer-based controller 的資料流。
+- 說明為什麼 controller 必須 **level-triggered、idempotent、能容忍 stale cache**。
+- 正確使用 owner references、finalizers、status conditions、observedGeneration。
+- 理解 Deployment / ReplicaSet / StatefulSet / Node lifecycle controller 的關鍵設計。
+- 以 controller-runtime 的元件語言描述 operator 架構，並避開常見 bug。
+
+## Mental Model
+
+> **Controller = for each key: 讀取 desired（spec）與 observed（cache + 外部世界）→ 計算差異 → 採取最小動作 → 更新 status。重複，直到沒有差異。**
+
+```text
+for {
+  key := queue.Get()            // "namespace/name"，不是事件內容
+  obj := lister.Get(key)        // 讀本地 cache（可能稍舊）
+  err := reconcile(obj)         // 冪等：多跑一次不應造成傷害
+  if err != nil { queue.AddRateLimited(key) } else { queue.Forget(key) }
+  queue.Done(key)
+}
+```
+
+三個核心性質：
+
+1. **Level-triggered**：只看「現在的狀態」，不依賴事件內容或順序。
+2. **Idempotent**：同一個 key reconcile 十次與一次的結果相同。
+3. **Eventually consistent**：cache 可能落後，寫入可能衝突；靠 requeue 與 optimistic concurrency 收斂。
+
+## Architecture
+
+### Informer and reconciliation architecture
+
+```mermaid
+flowchart LR
+  accTitle: Shared Informer and controller reconciliation architecture
+  accDescr: The Reflector lists and watches the API Server and pushes deltas into a DeltaFIFO. The informer pops deltas, updates the thread-safe Indexer cache and calls event handlers, which enqueue object keys into a rate-limited work queue. Worker goroutines pop keys, read from the cache via a Lister, reconcile and write changes back to the API Server.
+  api[(kube-apiserver)]:::cp
+  subgraph INF[Shared Informer - one per resource type per process]
+    ref[Reflector<br/>ListAndWatch]:::cp --> fifo[DeltaFIFO<br/>Added / Updated / Deleted / Sync]:::cp
+    fifo --> pop[processLoop]:::cp
+    pop --> idx[(Indexer<br/>thread-safe cache + indexes)]:::store
+    pop --> h[Event handlers<br/>OnAdd / OnUpdate / OnDelete]:::cp
+  end
+  api -. LIST + WATCH .-> ref
+  h -->|enqueue key ns/name| q[Rate-limited work queue<br/>dedup + per-key exclusivity]:::cp
+  q --> w1[worker 1]:::node
+  q --> w2[worker N]:::node
+  w1 -->|Lister: read| idx
+  w1 -->|create / update / patch status| api
+  w1 -. error: AddRateLimited .-> q
+  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
+  classDef store fill:#ede9fe,stroke:#7c3aed,color:#0f172a
+  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
+```
+
+**圖解重點：**
+
+- **一條 watch，多個消費者**：同一個 process 內的多個 controller 共用同一個 SharedInformer（因此叫 _shared_），避免重複 LIST/WATCH。
+- **讀取走本地 cache，寫入走 API Server**。Controller 在 steady state 幾乎不對 API Server 發讀取請求。
+- **Event handler 只負責 enqueue key**，不做業務邏輯。真正的工作在 worker 中、以最新的 cache 狀態進行。
+- 錯誤以 **rate-limited requeue** 重試；成功時 `Forget` 重置該 key 的退避計數。
+
+## Internal Mechanism
+
+### List and Watch in client-go
+
+- **Reflector** 啟動時 LIST（取得集合的 resourceVersion），接著從該 RV 開始 WATCH；斷線時從 last-seen RV 續傳，收到 `410 Gone` 時重新 LIST（詳見 [第 2 章 List/Watch](/k8s-handbook/chapters/02-api-server/#list-and-watch-semantics)）。新版本 client-go 可使用 streaming list（WatchList）取代初始 LIST。
+- **DeltaFIFO** 依 key 累積 deltas，保證同一個 key 的變化依序被處理，並在 relist 時產生 `Replaced`/`Sync` deltas，讓 cache 中「已經不存在的物件」被刪除（產生 `DeletedFinalStateUnknown` tombstone）。
+- **Indexer** 是 thread-safe map + 自訂索引（例如 by namespace、by nodeName、by owner UID），讓 controller 以 O(1) 找到相關物件。
+- **Resync**：定期（若有設定）把 cache 中所有物件重新送一次 Update 事件給 handler。**Resync 不會打 API Server**，它只是「再給你一次機會看看所有物件」，用來修正依賴外部狀態而漏掉的 reconcile。
+
+### Shared Informers
+
+| 特性                             | 意義                                                                   |
+| -------------------------------- | ---------------------------------------------------------------------- |
+| One informer per GVK per process | `SharedInformerFactory` 確保同一 process 只開一條 watch                |
+| `HasSynced`                      | 初始 LIST 已灌入 cache；**worker 必須等所有 informer synced 後才開始** |
+| Cache objects are shared         | 從 Lister 拿到的物件是共享指標，**修改前必須 DeepCopy**                |
+| Transform / field selectors      | 可在進 cache 前剝除欄位（如 managedFields）以降低記憶體                |
+
+:::caution[最常見的 informer bug]
+直接修改 Lister 回傳的物件（沒有 `DeepCopy()`）會**污染所有 controller 共用的 cache**，造成極難追查的行為。controller-runtime 的 client 預設回傳 deep copy，但 client-go Lister 不會。
+:::
+
+### Work queues
+
+client-go workqueue 提供的保證：
+
+| 保證                       | 機制                                                                                                 |
+| -------------------------- | ---------------------------------------------------------------------------------------------------- |
+| **Deduplication**          | 同一個 key 在等待處理時被 Add 多次，只會出現一次（`dirty` set）                                      |
+| **Per-key exclusivity**    | 一個 key 正在被處理時不會被另一個 worker 取走；期間的 Add 會在 `Done` 後重新排入（`processing` set） |
+| **Rate-limited retry**     | `AddRateLimited` 依 key 指數退避                                                                     |
+| **Delayed requeue**        | `AddAfter(key, d)` 用於定期檢查外部狀態                                                              |
+| **Fairness**（不保證順序） | FIFO-ish，但不保證事件順序；邏輯不能依賴順序                                                         |
+
+預設 controller rate limiter（client-go）：`max(每 key 指數退避 5ms → 1000s, 全域 token bucket 10 qps / burst 100)`。controller-runtime v0.25 預設使用自己的 **priority queue**（`UsePriorityQueue` 預設為 true），rate limiter 為每 key 指數退避（5ms → 1000s），並讓初始 List 產生的事件以較低優先度處理，避免重啟後大量既有物件擋住真正的新變更。
+
+**為什麼 enqueue key 而不是物件？** 因為 (1) 去重：多次變更合併成一次 reconcile；(2) 處理時從 cache 讀**最新**狀態，不會處理過期的事件快照；(3) 刪除事件也能以同樣方式處理（cache 中找不到 → 執行清理或忽略）。
+
+### Rate-limited queues and backoff
+
+- **Per-item backoff** 防止單一壞物件以 hot loop 打爆 API Server。
+- **Global bucket** 限制整體重試速率。
+- 成功後一定要 `Forget(key)`，否則下一次失敗會從很長的退避開始。
+- 期待的等待（例如等雲端 LB 建好）用 `RequeueAfter`，**不要用 error 表示「還沒好」**，否則會被當成失敗而指數退避並產生誤導的錯誤指標。
+
+### Idempotency and eventual consistency
+
+```mermaid
+sequenceDiagram
+  accTitle: Stale cache causing duplicate creation and how expectations prevent it
+  accDescr: A ReplicaSet controller creates a Pod, then reconciles again before its informer cache has observed the new Pod. Without expectations it would create another Pod. With expectations it records that it expects one creation and skips syncing until the watch event arrives or the expectation expires.
+  participant C as ReplicaSet controller
+  participant Cache as Informer cache
+  participant A as kube-apiserver
+  C->>Cache: list Pods for RS (finds 2, want 3)
+  C->>C: expectations.ExpectCreations(rs, 1)
+  C->>A: POST Pod (success)
+  Note over C: RS updated again → reconcile triggered
+  C->>C: expectations satisfied? NO (still waiting for 1 add)
+  Note over C: skip sync → no duplicate Pod
+  A--)Cache: watch: Pod ADDED
+  Cache->>C: OnAdd → expectations.CreationObserved(rs)
+  Note over C: next sync sees 3 Pods, does nothing
+```
+
+- **問題**：寫入成功後，自己的 informer cache 不一定立刻看到結果（read-your-own-writes 不成立）。若此時再 reconcile，可能以為還缺物件而重複建立。
+- **內建 controller 的解法**：ReplicaSet / Job / DaemonSet controller 使用 **expectations**（`pkg/controller/controller_utils.go`）— 記錄「我預期會看到 N 個建立/刪除」，在 watch 事件抵達（或 5 分鐘 `ExpectationsTimeout` 逾時）之前不再對該物件做 sync。
+- **Operator 的常見解法**：使用**確定性的名稱**（以 owner 名稱推導），讓重複建立得到 `AlreadyExists` 而不是第二個物件；或使用 server-side apply；不要使用 `generateName` 建立「應該只有一個」的子資源。
+
+### Owner references, garbage collection and finalizers
+
+```mermaid
+flowchart TB
+  accTitle: Deployment to ReplicaSet to Pod ownership
+  accDescr: A Deployment owns ReplicaSets through ownerReferences with controller set to true. Each ReplicaSet owns its Pods. The garbage collector deletes dependents when the owner is deleted, according to the propagation policy.
+  d[Deployment web<br/>uid: d-1]:::cp
+  rs1[ReplicaSet web-7c9f<br/>ownerRef → d-1, controller=true]:::cp
+  rs2[ReplicaSet web-5b8d<br/>old revision, replicas 0]:::cp
+  p1[Pod web-7c9f-abc<br/>ownerRef → rs1]:::node
+  p2[Pod web-7c9f-def]:::node
+  d --> rs1
+  d --> rs2
+  rs1 --> p1
+  rs1 --> p2
+  gc[Garbage collector<br/>graph of ownerReferences]:::store -. deletes orphaned dependents .-> p1
+  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
+  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
+  classDef store fill:#ede9fe,stroke:#7c3aed,color:#0f172a
+```
+
+| 機制               | 用途                                                                                                            |
+| ------------------ | --------------------------------------------------------------------------------------------------------------- |
+| `ownerReferences`  | 宣告依附關係（以 **uid** 綁定）。`controller: true` 表示唯一的管理者；`blockOwnerDeletion` 影響 foreground 刪除 |
+| Garbage collector  | kube-controller-manager 內，以所有 resource 的 informer 建立依附圖；owner 消失時刪除 dependents                 |
+| Propagation policy | `Background`（預設：先刪 owner，GC 再刪 dependents）、`Foreground`（先刪 dependents）、`Orphan`（保留）         |
+| Finalizers         | 刪除前的 hook：controller 完成外部清理後移除自己的 finalizer                                                    |
+
+**規則**：ownerReference 不能跨 namespace（namespaced dependent 只能有同 namespace 或 cluster-scoped owner）。外部資源（雲端、DNS、其他 cluster）無法用 ownerReference 管理 → 用 **finalizer**。
+
+**Finalizer 實作模式**：
+
+1. Reconcile 時若物件未被刪除且沒有 finalizer → 加上 finalizer（先寫入，再建立外部資源）。
+2. 若 `deletionTimestamp` 已設定 → 清理外部資源（必須冪等）→ 成功後移除 finalizer。
+3. 清理失敗 → requeue；**不要**移除 finalizer。
+
+### Status conditions and observedGeneration
+
+```yaml
+status:
+  observedGeneration: 7
+  conditions:
+    - type: Ready
+      status: 'False'
+      reason: DependencyNotReady # CamelCase, machine-readable
+      message: 'waiting for Service web to have endpoints' # human-readable
+      observedGeneration: 7
+      lastTransitionTime: '2026-12-07T10:00:00Z'
+```
+
+- Conditions 描述**目前觀察到的狀態**（Ready、Progressing、Degraded），而不是事件歷史。
+- `lastTransitionTime` 只在 status 真正改變時更新，否則會造成無意義的寫入與 watch 事件。
+- 一律透過 **status subresource** 更新（`/status`），讓 spec 與 status 的權限與 generation 分離。
+- GitOps / `kubectl wait` 依賴這些慣例判斷健康狀態。
+
+### Reconciliation loop
+
+```mermaid
+stateDiagram-v2
+  accTitle: Controller reconciliation state
+  accDescr: A key is queued, a worker reconciles it. If the object is gone, cleanup happens. If it is being deleted, finalizer logic runs. Otherwise the controller compares desired and observed state, acts, and updates status. Errors are requeued with backoff; expected waits are requeued after a delay.
+  [*] --> Queued: watch event / resync / RequeueAfter
+  Queued --> Reconciling: worker Get(key)
+  Reconciling --> NotFound: object not in cache
+  NotFound --> Done: nothing to do (ownerRefs handle children)
+  Reconciling --> Finalizing: deletionTimestamp set
+  Finalizing --> Done: cleanup ok → remove finalizer
+  Finalizing --> Backoff: cleanup failed
+  Reconciling --> Acting: diff(desired, observed) ≠ ∅
+  Reconciling --> UpdatingStatus: no diff
+  Acting --> UpdatingStatus: create / update / delete children
+  Acting --> Backoff: API error / conflict
+  UpdatingStatus --> Done: conditions + observedGeneration
+  UpdatingStatus --> Waiting: waiting on external state
+  Waiting --> Queued: RequeueAfter(d)
+  Backoff --> Queued: AddRateLimited (5ms → 1000s)
+  Done --> [*]: Forget(key), Done(key)
+```
+
+```mermaid
+sequenceDiagram
+  accTitle: Controller reconciliation sequence
+  accDescr: An event handler enqueues a key, a worker reads the object from the informer cache, reads related objects, writes changes to the API Server, updates status, and the resulting watch events re-enqueue the key, which reconciles to no-op.
+  participant H as Event handler
+  participant Q as Work queue
+  participant W as Worker (Reconcile)
+  participant C as Informer cache
+  participant A as kube-apiserver
+  H->>Q: Add("prod/web")
+  Q->>W: Get() → "prod/web"
+  W->>C: Get WebApp prod/web
+  W->>C: List owned Deployments (index by owner)
+  W->>A: PATCH Deployment (server-side apply)
+  W->>A: PATCH WebApp/status (conditions, observedGeneration)
+  W->>Q: Forget + Done
+  A--)C: watch: Deployment MODIFIED, WebApp MODIFIED
+  C->>H: OnUpdate (owned object → enqueue owner)
+  H->>Q: Add("prod/web")
+  Q->>W: reconcile again → no diff → no writes
+```
+
+注意最後一步：**自己的寫入會觸發自己的 reconcile**。實作必須在「沒有差異」時不寫入（包括不更新 `lastTransitionTime`），否則會形成 hot loop。controller-runtime 的 `GenerationChangedPredicate` 可過濾只有 status 改變的事件。
+
+### Leader election
+
+- 多個 replica 競爭同一個 **Lease** 物件（`coordination.k8s.io/v1`），leader 定期 renew。
+- 預設（kube-controller-manager、controller-runtime 相同）：`leaseDuration 15s`、`renewDeadline 10s`、`retryPeriod 2s`。
+- Leader 無法在 renewDeadline 內續約 → **主動退出 process**（避免兩個 leader 同時作用）；其他候選者在 lease 過期後接手。
+- 這是基於時間的租約，**不是嚴格的 fencing**：在極端的時鐘或 GC 停頓下仍可能短暫出現兩個 actor。因此寫入仍需依賴 optimistic concurrency 與冪等設計。
+- Failover 時新 leader 需要先 sync informer（大 cluster 可能數十秒）；controller-runtime 的 warmup 選項可讓非 leader 先預熱 cache。
+
+### Built-in controllers
+
+<Tabs>
+<TabItem label="Deployment">
+
+- Deployment 管理 **ReplicaSet**；每個 Pod template 對應一個 ReplicaSet（以 `pod-template-hash` 區分）。
+- **RollingUpdate**：依 `maxSurge` / `maxUnavailable`（預設各 25%）在新舊 ReplicaSet 之間逐步調整 replicas。新 Pod 必須 **Available**（Ready 且持續 `minReadySeconds`）才會繼續縮舊的。
+- `progressDeadlineSeconds`（預設 600）逾時 → condition `Progressing=False, reason=ProgressDeadlineExceeded`。**Deployment 不會自動 rollback**。
+- `revisionHistoryLimit` 保留舊 ReplicaSet 以支援 rollback（rollback = 把舊 RS 的 template 複製回 Deployment）。
+
+</TabItem>
+<TabItem label="ReplicaSet">
+
+- 讓「符合 selector 且由自己擁有的 Pod 數」等於 `spec.replicas`。
+- 使用 **expectations** 避免 stale cache 重複建立；建立 Pod 使用 **slow start**（批次 1, 2, 4, 8…），一旦失敗就停止，避免 quota 或 webhook 錯誤時產生大量失敗請求。
+- 縮容時優先刪除：未排程 → Pending → not ready → 較新的 → 重啟次數多的 Pod（可透過 `controller.kubernetes.io/pod-deletion-cost` 影響）。
+- 會「收養」selector 相符但無 controller owner 的孤兒 Pod。
+
+</TabItem>
+<TabItem label="Node lifecycle">
+
+- 監看 Node Lease 與 `NodeReady` condition。超過 `node-monitor-grace-period`（v1.37 預設 **50s**）沒有心跳 → condition 設為 `Unknown`，並加上 `node.kubernetes.io/unreachable` taint（`NoSchedule` + `NoExecute`）。
+- **Taint-based eviction**：Pod 預設被 admission 加上 `not-ready`/`unreachable` 的 `NoExecute` toleration 300 秒；逾時後 taint-eviction controller 刪除 Pod。
+- **Zone-aware rate limiting**：大量 node 同時失聯時（例如 zone 網路故障）降低或停止驅逐速率，避免把問題放大成全 cluster 的重排。
+- 詳見 [第 13 章 Node failure detection](/k8s-handbook/chapters/13-reliability-lifecycle/#node-failure-detection-and-eviction)。
+
+</TabItem>
+<TabItem label="StatefulSet">
+
+- **穩定身份**：`<name>-0..N-1`、固定的 hostname 與 headless Service DNS、`volumeClaimTemplates` 產生的 PVC 隨序號綁定。
+- `podManagementPolicy: OrderedReady`（預設，依序建立/刪除並等待 Ready）或 `Parallel`。
+- RollingUpdate 由最大序號往回更新，`partition` 可做 canary；`maxUnavailable`（較新功能）可加速。
+- **At-most-one 語意**：同一序號在任何時刻最多只有一個 Pod 在跑。Node 失聯時，Pod 仍可能在該 node 上執行，因此 controller **不會**在舊 Pod 確認終止前建立替代者 → 需要 node 恢復、管理者強制刪除，或使用 `node.kubernetes.io/out-of-service` taint（non-graceful node shutdown）。
+
+</TabItem>
+</Tabs>
+
+### Custom controllers and the Operator pattern
+
+**Operator = CRD（領域 API）+ controller（領域知識的 reconcile 邏輯）。** 它把「人工 runbook」編碼成 control loop：例如資料庫 operator 處理 failover、備份、升級順序。
+
+設計原則：
+
+- **API 設計優先**：spec 表達意圖、status 表達觀察；不要在 spec 放「命令」（例如 `restartNow: true`）— 改用 generation 或時間戳記型欄位（如 `restartedAt`）。
+- **單一寫入者**：每個欄位只有一個 owner（SSA field manager）。
+- **擁有你建立的東西**：子資源設 ownerReference；外部資源用 finalizer。
+- **可觀測**：conditions、Events、metrics（reconcile 次數、錯誤、延遲、queue depth）。
+- **安全預設**：dry-run 模式、速率限制、blast-radius 限制（尤其是會刪除或重啟東西的 operator）。
+
+### Controller-runtime architecture
+
+```mermaid
+flowchart TB
+  accTitle: controller-runtime architecture
+  accDescr: The Manager owns a shared cache backed by informers, a client that reads from the cache and writes to the API Server, leader election, metrics and health endpoints, and webhook server. Controllers are built with For, Owns and Watches, filtered by predicates, mapped to reconcile Requests of namespace and name, queued and processed by the Reconciler.
+  subgraph M[Manager]
+    cache[(Cache<br/>shared informers)]:::store
+    client[Client<br/>reads: cache · writes: API]:::cp
+    le[Leader election<br/>Lease]:::cp
+    srv[Metrics / healthz / webhooks]:::ext
+    subgraph CTRL[Controller]
+      src[Sources: For / Owns / Watches]:::cp --> pred[Predicates<br/>e.g. GenerationChanged]:::cp
+      pred --> hdl[EventHandler<br/>map → Request ns/name]:::cp
+      hdl --> pq[Priority work queue]:::cp
+      pq --> rec[Reconciler.Reconcile ctx, req<br/>MaxConcurrentReconciles]:::node
+    end
+  end
+  api[(kube-apiserver)]:::cp -. watch .-> cache
+  cache --> src
+  rec --> client
+  client -->|writes| api
+  client -->|reads| cache
+  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
+  classDef store fill:#ede9fe,stroke:#7c3aed,color:#0f172a
+  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
+  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
+```
+
+| 元件                         | client-go 對應           | 注意事項                                                                                        |
+| ---------------------------- | ------------------------ | ----------------------------------------------------------------------------------------------- |
+| `Manager`                    | 自行組裝的 main          | 管理生命週期、共用 cache、leader election                                                       |
+| `cache.Cache`                | SharedInformerFactory    | **第一次 Get/List 某種類型會自動建立 informer** — 不小心 List 全 cluster Secrets 會讓記憶體暴增 |
+| `client.Client`              | Lister + typed clientset | 讀取預設走 cache（eventually consistent）；需要強一致時用 `APIReader`                           |
+| `builder` `For/Owns/Watches` | event handlers           | `Owns` 依 controller ownerReference 把子資源事件映射回 owner                                    |
+| `predicate`                  | handler 內的過濾邏輯     | 過濾事件，不影響 cache 內容                                                                     |
+| `reconcile.Request`          | queue key                | **只有 namespace/name**，沒有事件類型 — 強制你寫 level-triggered 邏輯                           |
+| `reconcile.Result`           | `AddAfter` / `Forget`    | 回傳 error → rate-limited requeue；`RequeueAfter` → 延遲重排；`TerminalError` → 不重試          |
+
+## Component Interactions
+
+- **kube-controller-manager** 是數十個 controller 的集合（Deployment、ReplicaSet、StatefulSet、DaemonSet、Job、CronJob、EndpointSlice、Node lifecycle、GC、Namespace、ServiceAccount token…），共用一組 informer 與一個 leader election。
+- **cloud-controller-manager** 承擔與雲端互動的 controller（Node 初始化、Service LoadBalancer、Route）。
+- Controller 之間**沒有直接呼叫**；它們以物件串接：Deployment controller 的輸出（ReplicaSet）是 ReplicaSet controller 的輸入。
+- 所有 controller 的寫入都受 API Server 的 admission、APF 與 RBAC 約束；kube-controller-manager 預設使用每個 controller 各自的 ServiceAccount（`--use-service-account-credentials`）以縮小權限。
+
+## Design Trade-offs
+
+| 選擇                        | 好處                              | 代價                                                      |
+| --------------------------- | --------------------------------- | --------------------------------------------------------- |
+| 本地 cache 讀取             | 讀取幾乎零成本、API Server 壓力低 | Stale reads；需要 expectations / 確定性命名               |
+| Key-based queue             | 去重、永遠處理最新狀態            | 失去事件細節（舊值）；刪除時需要 tombstone 或 finalizer   |
+| Lease-based leader election | 簡單、無需外部協調服務            | 非嚴格 fencing；failover 有數十秒空窗                     |
+| 每個 controller 只管一層    | 簡單、可組合                      | 多層串接造成延遲累積（Deployment → RS → Pod → Scheduler） |
+| Informer 記憶體換取效能     | 可擴展到大量物件                  | 記憶體與 watch 物件數量成正比                             |
+
+## Failure Modes
+
+| 情境                                | 症狀                                                                |
+| ----------------------------------- | ------------------------------------------------------------------- |
+| kube-controller-manager 全掛        | Deployment 不 rollout、RS 不補 Pod、node 不被標記、GC 停止          |
+| Informer 未 synced 就開始 reconcile | 以為物件不存在而重複建立或錯誤刪除                                  |
+| Hot loop（每次 reconcile 都寫入）   | API Server 寫入量與 controller CPU 飆高、etcd revision 快速成長     |
+| Finalizer 無人處理                  | 物件 / namespace 卡在 Terminating                                   |
+| Work queue 飽和                     | `workqueue_depth` 持續上升、`workqueue_queue_duration_seconds` 變長 |
+| Leader election 抖動                | Controller 反覆重啟、reconcile 停頓                                 |
+| Webhook / APF 限流                  | Controller 寫入失敗並退避，收斂變慢                                 |
+
+## Troubleshooting
+
+<Steps>
+
+1. **物件有被處理嗎？** `generation` vs `status.observedGeneration`、conditions、Events。
+2. **Controller 活著且是 leader 嗎？** `kubectl get lease -n kube-system`（`kube-controller-manager`）或 operator 的 lease；holderIdentity 與 renewTime。
+3. **Queue 健康嗎？** `workqueue_depth`、`workqueue_adds_total`、`workqueue_retries_total`、`workqueue_work_duration_seconds`、`controller_runtime_reconcile_errors_total`。
+4. **寫入被拒絕？** Controller log 中的 409、403、429、webhook 錯誤。
+5. **Hot loop？** audit log 中同一 user agent 高頻寫入同一物件；`resourceVersion` 快速增加。
+6. **卡在 Terminating？** 列出 `metadata.finalizers`，找到負責的 controller 與其錯誤。
+
+</Steps>
+
+## Interview Questions
+
+<Question id="ctrl-001">
+<Fragment slot="answer">
+
+A reconciliation loop repeatedly compares the desired state in an object's spec with the observed state of the world and takes the minimal actions to close the gap, then reports progress in status. Level-triggered means it decides based on the current state, not on the content or order of events. That matters because in a distributed system events can be missed, coalesced or reordered, controllers restart, and watches drop. An edge-triggered controller that reacts to "Pod deleted" would break if it missed that event; a level-triggered one simply counts the Pods that exist now and creates what's missing. Events are just hints to look at a key again.
+
+</Fragment>
+
+**Visual:** [Reconciliation state diagram](#reconciliation-loop)
+
+**Follow-ups:** Informer 的 handler 是 edge 還是 level？（handler 是 edge 通知，但設計上只用來 enqueue key，處理邏輯是 level）· 什麼情況下必須保存「事件」資訊？（例如需要知道舊值時 → 寫入 status 或 annotation）
+
+**Common mistakes:** 在 handler 內直接做業務邏輯，或依賴 Update 事件的 old/new 差異做決策。
+
+**Sources:** [Controllers](https://kubernetes.io/docs/concepts/architecture/controller/) · [sample-controller](https://github.com/kubernetes/sample-controller)
+
+</Question>
+
+<Question id="ctrl-002">
+<Fragment slot="answer">
+
+It does one LIST to get the full state and a resourceVersion, then keeps a long-lived WATCH from that version, so the API Server pushes changes instead of the client polling. The Reflector feeds changes into a DeltaFIFO, and the informer applies them to an in-memory indexed cache and notifies handlers. All controllers in the process share the same informer per resource type, so there's one watch per type, and reads go to the local cache through Listers rather than to the API Server. If the watch breaks it resumes from the last resourceVersion, and only on 410 Gone does it re-list. Resync re-delivers cached objects to handlers without calling the API.
+
+</Fragment>
+
+**Visual:** [Informer architecture](#informer-and-reconciliation-architecture)
+
+**Follow-ups:** `HasSynced` 為什麼重要？· 為什麼從 Lister 拿到的物件不能直接修改？· Informer 的記憶體如何優化？（transform、metadata-only informer、label/field selector）
+
+**Common mistakes:** 說 resync 會重新 LIST。
+
+**Sources:** `client-go/tools/cache/shared_informer.go`、`reflector.go`、`delta_fifo.go`
+
+</Question>
+
+<Question id="ctrl-003">
+<Fragment slot="answer">
+
+The workqueue deduplicates — a key added many times while waiting appears once — and guarantees a key is never processed by two workers at the same time; if it's added while being processed, it's re-queued after Done. It supports rate-limited retries with per-item exponential backoff and delayed adds. Controllers enqueue a namespace/name key rather than the object so multiple changes collapse into one reconcile, and the worker always reads the latest state from the cache instead of acting on a stale event snapshot. That also forces level-triggered logic, and deletions are handled the same way: if the key isn't in the cache, the object is gone.
+
+</Fragment>
+
+**Visual:** [Work queue guarantees table](#work-queues)
+
+**Follow-ups:** 如何讓不同 key 平行處理？（多個 worker / `MaxConcurrentReconciles`）· 為什麼成功後要 Forget？
+
+**Common mistakes:** 認為 queue 保證事件順序。
+
+**Sources:** `client-go/util/workqueue/queue.go`、`default_rate_limiters.go`
+
+</Question>
+
+<Question id="ctrl-004">
+<Fragment slot="answer">
+
+After a controller creates an object, its own informer may not have received the watch event yet. If the controller reconciles again in that window, it reads the cache, doesn't see the new object, and creates another one. The ReplicaSet, Job and DaemonSet controllers prevent this with expectations: before creating or deleting, they record how many adds or deletes they expect, and they skip syncing that owner until the informer observes those events or the expectation times out after five minutes. In custom operators, a simpler approach is deterministic names derived from the owner, so a duplicate create fails with AlreadyExists, or server-side apply, which is idempotent; avoid generateName for singleton children.
+
+</Fragment>
+
+**Visual:** [Expectations sequence](#idempotency-and-eventual-consistency)
+
+**Follow-ups:** controller-runtime 的 client 預設從 cache 讀，這對「建立後立即讀取」有什麼影響？· 何時應使用 `APIReader`？
+
+**Common mistakes:** 假設寫入後 cache 立即反映。
+
+**Sources:** `pkg/controller/controller_utils.go`（`ControllerExpectations`）、`pkg/controller/replicaset/replica_set.go`
+
+</Question>
+
+<Question id="ctrl-005">
+<Fragment slot="answer">
+
+Owner references link a dependent to its owner by UID; one owner can be marked as the controller. The garbage collector in the controller manager builds a graph from these references and, when an owner is deleted, removes dependents according to the propagation policy — background by default, foreground where the owner waits for dependents, or orphan. Finalizers are a separate mechanism for cleanup the GC can't do, like external cloud resources: a DELETE only sets the deletionTimestamp, the responsible controller performs cleanup and removes its finalizer, and the object disappears when no finalizers remain. Foreground deletion itself is implemented with a finalizer. Owner references can't cross namespaces, so cross-namespace or external resources need finalizers.
+
+</Fragment>
+
+**Visual:** [Ownership diagram](#owner-references-garbage-collection-and-finalizers)
+
+**Follow-ups:** 為什麼 ownerReference 要用 uid 而不是名稱？· 刪除 CRD 時其 custom resources 的 finalizer 會怎樣？
+
+**Common mistakes:** 用 finalizer 刪除 Kubernetes 子資源（ownerReference 就夠了）。
+
+**Sources:** [Owners and Dependents](https://kubernetes.io/docs/concepts/overview/working-with-objects/owners-dependents/) · [Finalizers](https://kubernetes.io/docs/concepts/overview/working-with-objects/finalizers/)
+
+</Question>
+
+<Question id="ctrl-006">
+<Fragment slot="answer">
+
+Conditions are a list of typed status signals — like Ready, Progressing, Available — each with status True, False or Unknown, a machine-readable reason, a human message and a lastTransitionTime that changes only when the status flips. observedGeneration records which spec generation the controller last processed, at the top level or per condition. A client knows the controller has caught up when observedGeneration equals metadata.generation, and only then can it trust the conditions. This is how `kubectl rollout status`, `kubectl wait` and GitOps tools like ArgoCD decide health, so a custom operator should follow the same conventions and update status through the status subresource.
+
+</Fragment>
+
+**Visual:** [Status example](#status-conditions-and-observedgeneration)
+
+**Follow-ups:** 為什麼不要在 condition 中放時間戳記會變的訊息？（每次 reconcile 都會寫入 → hot loop）
+
+**Common mistakes:** 只寫 `status.phase` 字串；每次 reconcile 都更新 lastTransitionTime。
+
+**Sources:** [API conventions – typical status properties](https://github.com/kubernetes/community/blob/master/contributors/devel/sig-architecture/api-conventions.md#typical-status-properties) · `metav1.Condition`
+
+</Question>
+
+<Question id="ctrl-007">
+<Fragment slot="answer">
+
+Replicas compete to acquire a Lease object in the API Server. The holder renews it periodically; by default the lease duration is 15 seconds, the renew deadline 10 seconds and the retry period 2 seconds. If the leader can't renew before the deadline, it stops and exits so it won't keep acting. Others wait for the lease to expire, then one acquires it through an optimistic-concurrency update. The new leader must start informers and wait for caches to sync before reconciling, so failover takes roughly the lease duration plus sync time. Because it's time-based, it's not perfect fencing; controllers still rely on resourceVersion checks and idempotency to tolerate brief overlap.
+
+</Fragment>
+
+**Visual:** [Leader election](#leader-election)
+
+**Follow-ups:** 為什麼 leader 失去 lease 要直接退出 process？· Lease 寫入頻率對大 cluster 有影響嗎？
+
+**Common mistakes:** 認為 leader election 保證絕對不會有兩個 leader。
+
+**Sources:** [Leases](https://kubernetes.io/docs/concepts/architecture/leases/) · `client-go/tools/leaderelection/`
+
+</Question>
+
+<Question id="ctrl-008">
+<Fragment slot="answer">
+
+When the Pod template changes, the Deployment controller computes a hash of the template and creates a new ReplicaSet for it, or reuses one if it already exists, which is how rollback works. It then scales the new ReplicaSet up and the old one down in steps bounded by maxSurge — how many extra Pods above desired — and maxUnavailable — how many below desired can be unavailable. It only continues scaling down old Pods when new Pods become available, meaning Ready for minReadySeconds. If progress stalls beyond progressDeadlineSeconds, it sets Progressing to False with ProgressDeadlineExceeded, but it doesn't roll back automatically. Old ReplicaSets are kept at zero replicas up to revisionHistoryLimit.
+
+</Fragment>
+
+**Visual:** [Ownership diagram](#owner-references-garbage-collection-and-finalizers)、[Built-in controllers → Deployment](#built-in-controllers)
+
+**Follow-ups:** readiness probe 錯誤會如何影響 rollout？· 為什麼 `maxUnavailable: 0, maxSurge: 1` 在資源緊張的 cluster 可能卡住？
+
+**Common mistakes:** 認為 Deployment 直接管理 Pod。
+
+**Sources:** [Deployments](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/) · `pkg/controller/deployment/rolling.go`
+
+</Question>
+
+<Question id="ctrl-009">
+<Fragment slot="answer">
+
+A StatefulSet guarantees at most one Pod per ordinal identity at a time, because applications like databases rely on stable identity and storage. When a node becomes unreachable, the control plane can't tell whether the Pod is dead or still running and writing to its volume. Creating a replacement with the same name and PVC could cause two writers and data corruption. So after taint-based eviction, the Pod object stays Terminating until the kubelet confirms termination, which it can't do while unreachable. Recovery requires the node to come back, an operator to force-delete the Pod after confirming the node is really down, or applying the out-of-service taint for non-graceful node shutdown so the Pod is deleted and volumes are detached.
+
+</Fragment>
+
+**Visual:** [Built-in controllers → StatefulSet](#built-in-controllers)
+
+**Follow-ups:** Deployment 為什麼可以直接建立新 Pod？（新 Pod 有不同名稱，且通常是無狀態 / RWO volume 也會受相同限制）· `kubectl delete pod --force --grace-period=0` 的風險？
+
+**Common mistakes:** 以為 StatefulSet 的 Pod 會在 5 分鐘後自動在別處重建。
+
+**Sources:** [StatefulSet](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/) · [Force delete StatefulSet Pods](https://kubernetes.io/docs/tasks/run-application/force-delete-stateful-set-pod/) · [Non-graceful node shutdown](https://kubernetes.io/docs/concepts/cluster-administration/node-shutdown/#non-graceful-node-shutdown)
+
+</Question>
+
+<Question id="ctrl-010">
+<Fragment slot="answer">
+
+The Manager owns shared dependencies: a cache built on shared informers, a client whose reads come from the cache and writes go to the API Server, leader election, metrics and health endpoints, and an optional webhook server. Controllers are declared with a builder: For the primary type, Owns for children mapped back through owner references, and Watches for anything else with a custom mapping. Predicates filter events, handlers turn them into reconcile Requests that contain only namespace and name, and those go into a rate-limited queue — a priority queue by default in recent versions. Reconcile is called by up to MaxConcurrentReconciles workers; returning an error requeues with backoff, RequeueAfter schedules a later check, and a terminal error stops retries.
+
+</Fragment>
+
+**Visual:** [controller-runtime diagram](#controller-runtime-architecture)
+
+**Follow-ups:** 為什麼 Request 不含事件類型？· 第一次 `client.List(&corev1.SecretList{})` 會發生什麼？（建立 cluster-wide Secret informer）· 怎麼限制 cache 只 watch 特定 namespace 或 label？
+
+**Common mistakes:** 認為 `client.Get` 一定打 API Server。
+
+**Sources:** [controller-runtime](https://github.com/kubernetes-sigs/controller-runtime) `pkg/manager`, `pkg/builder`, `pkg/internal/controller/controller.go` · [Kubebuilder book](https://book.kubebuilder.io/)
+
+</Question>
+
+<Question id="ctrl-011">
+<Fragment slot="answer">
+
+The common ones are: hot loops from writing status on every reconcile even when nothing changed, or updating timestamps; treating "not ready yet" as an error instead of RequeueAfter, which inflates backoff and error metrics; mutating cached objects without a deep copy; creating duplicate children because of stale cache, especially with generateName; forgetting to add the finalizer before creating external resources, so deletions leak them; cleanup logic that isn't idempotent; unbounded watches that cache every Secret or Pod in the cluster; missing observedGeneration so tools can't tell when it converged; and overly broad RBAC. I avoid them with deterministic names, server-side apply, status updates only on change, predicates, scoped caches, and envtest-based tests for the reconcile logic.
+
+</Fragment>
+
+**Visual:** [Reconciliation sequence](#reconciliation-loop)
+
+**Follow-ups:** 如何測試 operator 的冪等性？（同一輸入 reconcile 兩次，第二次無寫入）· 如何觀測 hot loop？
+
+**Common mistakes:** 只講「寫測試」而沒有具體機制。
+
+**Sources:** [Kubebuilder good practices](https://book.kubebuilder.io/reference/good-practices) · [Operator best practices (operator-framework)](https://sdk.operatorframework.io/docs/best-practices/)
+
+</Question>
+
+<Question id="ctrl-012">
+<Fragment slot="answer">
+
+I'd make remediation declarative and conservative. A CRD declares the policy — which workloads, which signals such as restarts, failing readiness or SLO burn, and which actions are allowed. The controller observes through informers and metrics, decides, and records every decision in status conditions and Events. Safety comes first: rate limits and a global budget for disruptive actions, respecting PodDisruptionBudgets by using the Eviction API instead of deleting, never acting on more than a fraction of replicas, backing off when the control plane is unhealthy so it doesn't amplify an outage, a dry-run mode, and a kill switch. Actions are idempotent, keyed by deterministic names, and leader election ensures a single active instance.
+
+</Fragment>
+
+這題沒有標準答案，但面試官在看你是否意識到 **自動修復系統本身就是風險來源**：
+
+- **Blast radius**：限制同時處理的物件數與比例。
+- **Feedback loop 保護**：控制面不健康時（API 延遲高、大量 node NotReady）暫停，避免在 zone 故障時大規模重啟。
+- **使用正確的 API**：Eviction（尊重 PDB）而非 DELETE；cordon/drain 而非直接刪 node。
+- **可審計**：每個動作都有 reason、Event、metrics。
+
+**Visual:** [Controller-runtime diagram](#controller-runtime-architecture)、[Failure Simulator](/k8s-handbook/labs/failure-simulator/)
+
+**Follow-ups:** 如何避免與 HPA、Deployment controller 互相打架？· 如何驗證它在 zone 故障時不會放大問題？
+
+**Common mistakes:** 設計成「看到不健康就刪 Pod」而沒有速率與範圍限制。
+
+**Sources:** [Node lifecycle controller zone-aware eviction](https://kubernetes.io/docs/concepts/architecture/nodes/#rate-limits-on-eviction) · [API-initiated eviction](https://kubernetes.io/docs/concepts/scheduling-eviction/api-eviction/)
+
+</Question>
+
+## Common Misconceptions
+
+| 錯誤說法                                 | 正確理解                                       |
+| ---------------------------------------- | ---------------------------------------------- |
+| Controller 直接修改 etcd                 | 透過 API Server                                |
+| Watch 事件 exactly-once，順序保證        | 可能遺失/合併；controller 必須 level-triggered |
+| Resync 會重新打 API Server               | 只從本地 cache 重新觸發 handler                |
+| `client.Get` 永遠讀到最新資料            | 預設讀 cache，可能 stale                       |
+| Leader election 保證絕不會有兩個 leader  | 基於租約；仍需冪等與 optimistic concurrency    |
+| StatefulSet Pod 會在 node 掛掉後自動重建 | 必須確認舊 Pod 已終止（at-most-one）           |
+| Finalizer 可以隨便移除                   | 會跳過外部清理，造成資源洩漏                   |
+
+## References
+
+- Docs: [Controllers](https://kubernetes.io/docs/concepts/architecture/controller/) · [Operator pattern](https://kubernetes.io/docs/concepts/extend-kubernetes/operator/) · [Garbage Collection](https://kubernetes.io/docs/concepts/architecture/garbage-collection/) · [Leases](https://kubernetes.io/docs/concepts/architecture/leases/)
+- client-go v0.37.3: `tools/cache/`（reflector, delta_fifo, shared_informer）、`util/workqueue/`、`tools/leaderelection/`
+- Kubernetes v1.37.3: `pkg/controller/controller_utils.go`、`pkg/controller/deployment/`、`pkg/controller/replicaset/`、`pkg/controller/statefulset/`、`pkg/controller/nodelifecycle/`
+- controller-runtime v0.25.3: `pkg/manager/internal.go`（leader election defaults）、`pkg/controller/controller.go`（priority queue default）、`pkg/internal/controller/controller.go`
+- [sample-controller](https://github.com/kubernetes/sample-controller) · [Kubebuilder book](https://book.kubebuilder.io/)

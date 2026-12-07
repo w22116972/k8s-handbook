@@ -1,0 +1,416 @@
+---
+title: 03 · etcd and Distributed Systems
+description: Raft, quorum, leader election, linearizable vs serializable reads, MVCC, compaction vs defragmentation, WAL, snapshots, fsync latency, partitions, backup and restore.
+---
+
+import Question from '../../../components/Question.astro';
+import { Tabs, TabItem, Steps } from '@astrojs/starlight/components';
+
+## Learning Objectives
+
+etcd 是 Kubernetes 唯一的 source of truth。面試會從分散式系統基本功（quorum、Raft、一致性等級）一路問到運維實務（fsync、compaction、defrag、備份還原）。本章的目標是讓你能把**每一個 etcd 機制連結到一個 Kubernetes 可觀察的行為**。
+
+| etcd 機制         | Kubernetes 中看得到的行為                            |
+| ----------------- | ---------------------------------------------------- |
+| Quorum            | 失去多數成員 → 所有寫入失敗，`kubectl apply` timeout |
+| Linearizable read | Consistent LIST 的延遲與成本                         |
+| MVCC revision     | `metadata.resourceVersion`                           |
+| Compaction        | Watch 續傳時出現 `410 Gone`                          |
+| Watch             | API Server watch cache 的資料來源                    |
+| fsync latency     | API 寫入延遲、leader 頻繁切換                        |
+| Space quota       | `NOSPACE` alarm → cluster 變成唯讀                   |
+
+## Mental Model
+
+> **etcd = 一個以 Raft 複製的 append-only log，加上一個以 revision 為版本的 key-value MVCC store（bbolt）。**
+
+1. 所有寫入先由 **leader** 附加到 Raft log。
+2. 複製到**多數**成員並寫入各自的 **WAL（fsync 到磁碟）** 後，該 entry 才算 **committed**。
+3. Committed entry 依序 apply 到 MVCC store，產生新的全域 **revision**。
+4. Watcher 依 revision 順序收到變更。
+
+只要多數成員存活且能互相通訊，系統就能前進；否則**寧可停止服務也不產生分歧**（CP，選擇一致性）。
+
+## Architecture
+
+```mermaid
+flowchart TB
+  accTitle: etcd member internals
+  accDescr: A client request reaches the leader. The Raft module appends to the log, persists it to the WAL with fsync, replicates to followers. Once a majority acknowledges, the entry is committed, applied to the MVCC store backed by bbolt, and watchers are notified.
+  api[kube-apiserver]:::cp -->|gRPC Txn / Range / Watch| L
+  subgraph L[etcd leader]
+    raft[Raft module]:::store --> wal[(WAL<br/>fsync per batch)]:::store
+    raft --> apply[Apply loop]:::store
+    apply --> mvcc[MVCC: treeIndex in memory<br/>key → revisions]:::store
+    mvcc --> bolt[(bbolt backend<br/>revision → value)]:::store
+    apply --> watch[Watch hub]:::store
+  end
+  raft -->|AppendEntries / heartbeat<br/>peer TLS :2380| F1[follower 1]:::store
+  raft -->|AppendEntries / heartbeat| F2[follower 2]:::store
+  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
+  classDef store fill:#ede9fe,stroke:#7c3aed,color:#0f172a
+```
+
+- Client port `2379`（API Server 連線），peer port `2380`（成員間 Raft）。
+- **WAL**：每個成員的持久化 log；寫入路徑上的 fsync 決定延遲下限。
+- **Snapshot**：定期把 Raft log 截斷（v3.6 起預設每 10,000 個 entries 觸發，`--snapshot-count`），新成員或落後太多的 follower 用 snapshot 追上。
+- **bbolt**：B+tree 單檔資料庫（`member/snap/db`），以 revision 為 key 儲存所有版本。
+
+## Internal Mechanism
+
+### Raft consensus and quorum
+
+| 成員數 | Quorum | 可容忍故障 | 備註                                   |
+| ------ | ------ | ---------- | -------------------------------------- |
+| 1      | 1      | 0          | 無 HA                                  |
+| 2      | 2      | 0          | **比 1 更差**：任一台掛掉即失去 quorum |
+| 3      | 2      | 1          | 最常見                                 |
+| 4      | 3      | 1          | 容錯同 3，但 quorum 更大、寫入更慢     |
+| 5      | 3      | 2          | 大型或跨 zone 的 production            |
+| 7      | 4      | 3          | 很少需要；寫入延遲與複製成本增加       |
+
+Quorum = ⌊N/2⌋ + 1。偶數成員**不增加容錯**，只增加需要確認的成員數。成員越多，每次寫入要等的 ack 越多，因此 etcd 建議 3 或 5。
+
+:::tip[互動版]
+在 [etcd Quorum Simulator](/k8s-handbook/labs/etcd-quorum/) 中關閉成員、製造 partition，觀察寫入與讀取可用性。
+:::
+
+### Leader election
+
+```mermaid
+sequenceDiagram
+  accTitle: etcd leader election
+  accDescr: Followers wait for heartbeats from the leader. When the election timeout expires without a heartbeat, a follower becomes a candidate, increments its term and requests votes. A candidate with a majority of votes and an up-to-date log becomes leader and starts sending heartbeats.
+  participant A as member A (old leader)
+  participant B as member B
+  participant C as member C
+  A->>B: heartbeat (term 5)
+  A->>C: heartbeat (term 5)
+  Note over A: A crashes / is partitioned
+  Note over B: no heartbeat for election timeout<br/>(default 1000 ms, randomized)
+  B->>B: become candidate, term 6, vote self
+  B->>C: RequestVote(term 6, lastLogIndex, lastLogTerm)
+  Note over C: grants vote only if B's log is<br/>at least as up-to-date as C's
+  C-->>B: vote granted
+  Note over B: 2/3 votes = majority → leader for term 6
+  B->>C: heartbeat / AppendEntries (term 6)
+  Note over A: if A returns, sees higher term → steps down to follower
+```
+
+- **Term**：單調遞增的邏輯時鐘；每個 term 最多一個 leader。看到更高 term 的成員立即降級為 follower。
+- **Election safety**：只有 log 足夠新的 candidate 能得到多數票，因此新 leader 一定擁有所有已 committed 的 entries。
+- **PreVote**（etcd 預設啟用）：candidate 先試探是否可能贏，避免一個被隔離後重新加入的成員以更高 term 打斷正常的 leader。
+- **CheckQuorum**：leader 若無法聯繫多數成員會主動下台，避免被孤立的舊 leader 繼續服務 linearizable read。
+- 預設 `--heartbeat-interval=100ms`、`--election-timeout=1000ms`；跨區部署時需依 RTT 調整。
+
+### Log replication and commit
+
+1. Leader 收到寫入 → 附加 entry 到自己的 log，**並行地**寫 WAL 與送 AppendEntries 給 follower。
+2. Follower 寫入自己的 WAL（fsync）後回 ack。
+3. Leader 收到多數（含自己）ack → 推進 **commit index**。
+4. 各成員依序 apply committed entries 到 MVCC store，回應 client。
+
+因此**寫入延遲 ≈ max(本機 fsync, 第 ⌊N/2⌋ 快的 follower 的 RTT + fsync)**。最慢的少數成員不影響延遲，但多數中最慢的那一個會。
+
+### Linearizable vs serializable reads
+
+| 讀取類型             | 機制                                                                                                                 | 一致性                       | 成本                   |
+| -------------------- | -------------------------------------------------------------------------------------------------------------------- | ---------------------------- | ---------------------- |
+| Linearizable（預設） | **ReadIndex**：leader 確認自己仍是 leader（與多數交換 heartbeat），取得 commit index，等本機 apply 到該 index 後讀取 | 讀到所有已完成寫入的最新結果 | 一次 quorum round trip |
+| Serializable         | 直接讀本機 MVCC store                                                                                                | 可能讀到舊資料               | 無網路，最便宜         |
+
+- 失去 quorum 時：**linearizable read 失敗**，serializable read 仍可從存活成員讀到（可能 stale）資料 — `etcdctl --consistency=s` 可在災難時取得資訊。
+- API Server 的 consistent read 需要 linearizable 語意（見 [watch cache 一致讀](/k8s-handbook/chapters/02-api-server/#resourceversion-semantics-for-reads)）。
+
+### MVCC and revisions
+
+etcd 不覆寫資料，而是每次寫入產生新的 **revision**（cluster 全域、單調遞增的 int64）。
+
+| 欄位              | 意義                                       | Kubernetes 對應                             |
+| ----------------- | ------------------------------------------ | ------------------------------------------- |
+| `revision`        | 整個 store 的版本號；每個 committed txn +1 | List response 的 `metadata.resourceVersion` |
+| `mod_revision`    | 該 key 最後一次修改時的 revision           | 物件的 `metadata.resourceVersion`           |
+| `create_revision` | 該 key 建立時的 revision                   | 用於「key 不存在才建立」的 transaction      |
+| `version`         | 該 key 自建立以來被修改的次數              | —                                           |
+
+**Transactions**：etcd 提供 `If (compare) Then (ops) Else (ops)` 的 mini-transaction。API Server 的 create 用 `create_revision == 0`，update 用 `mod_revision == <client 的 resourceVersion>`，這就是 [optimistic concurrency](/k8s-handbook/chapters/02-api-server/#optimistic-concurrency) 的底層。
+
+### Compaction vs defragmentation
+
+```mermaid
+flowchart LR
+  accTitle: Compaction versus defragmentation
+  accDescr: Compaction removes old revisions logically, which frees pages inside the bbolt file but does not shrink the file. Defragmentation rewrites the bbolt file to return free pages to the filesystem and blocks the member while running.
+  a[Many revisions<br/>of each key]:::store -->|Compaction<br/>logical, cluster-wide via Raft| b[Old revisions removed<br/>free pages inside db file]:::store
+  b -->|Defragmentation<br/>physical, per member, blocking| c[db file rewritten<br/>disk space returned]:::store
+  classDef store fill:#ede9fe,stroke:#7c3aed,color:#0f172a
+```
+
+| 操作                | 層級                         | 做什麼                                    | 影響                                                                  |
+| ------------------- | ---------------------------- | ----------------------------------------- | --------------------------------------------------------------------- |
+| **Compaction**      | 邏輯；經 Raft 套用到所有成員 | 刪除某 revision 之前的歷史版本            | 舊 revision 無法再讀或 watch → client 收到 compacted / API `410 Gone` |
+| **Defragmentation** | 物理；**每個成員各自執行**   | 重寫 bbolt 檔案，把空閒 page 還給檔案系統 | 執行期間該成員**阻塞讀寫**；應逐一執行、避開 leader 或先轉移 leader   |
+
+- kube-apiserver 預設每 5 分鐘觸發一次 compaction（`--etcd-compaction-interval`）。
+- Compaction 後 **DB 檔案大小不會變小**；`etcd_mvcc_db_total_size_in_bytes` 與 `etcd_mvcc_db_total_size_in_use_in_bytes` 的差距就是可以 defrag 回收的空間。
+- **Space quota**：預設 `--quota-backend-bytes` 2 GiB（建議上限 8 GiB）。超過時 etcd 觸發 `NOSPACE` alarm，**拒絕所有會增加空間的寫入**（cluster 實質唯讀），直到 compaction + defrag + `etcdctl alarm disarm`。
+
+### WAL, snapshots and recovery
+
+- **WAL**：重啟時 replay WAL 重建 Raft 狀態；WAL 損毀需要從 snapshot 或其他成員恢復。
+- **Raft snapshot**：成員內部用於截斷 log 與追趕落後成員（不同於備份用的 `etcdctl snapshot save`）。
+- **Backup snapshot**：`etcdctl snapshot save` 從一個成員串流出某個 revision 的一致 DB 檔案；還原使用 `etcdutl snapshot restore`，會產生**新的 cluster 身份**（新 cluster ID、成員 ID），所有成員都必須從同一個 snapshot 還原。
+
+## Component Interactions
+
+```mermaid
+sequenceDiagram
+  accTitle: kube-apiserver writes to etcd and the watch event propagates
+  accDescr: The API Server sends a transaction to the leader, the leader replicates to followers, commits after majority acknowledgement, responds, and the API Server's etcd watch receives the change which updates the watch cache.
+  participant A as kube-apiserver
+  participant L as etcd leader
+  participant F as followers
+  A->>L: Txn(If mod_rev==7, Then Put key)
+  L->>F: AppendEntries
+  F-->>L: ack (after WAL fsync)
+  Note over L: majority → commit, apply → revision 8
+  L-->>A: Txn succeeded (header.revision=8)
+  L--)A: watch event PUT key rev 8
+  Note over A: watch cache updated → client watchers notified
+```
+
+- API Server 透過 gRPC 連到 **所有** etcd endpoint（client-side load balancing）；寫入會被 follower 轉給 leader。
+- API Server 的 watch 從 etcd 取得變更並使用 **progress notify** 推進 watch cache 的 revision（consistent read from cache 依賴此功能）。
+- Lease（etcd 的 TTL lease，不是 Kubernetes Lease 物件）在 Kubernetes 中用於 Event 的 TTL（`--event-ttl` 預設 1h）。
+
+## Design Trade-offs
+
+| 選擇                                    | 好處                                 | 代價                                       |
+| --------------------------------------- | ------------------------------------ | ------------------------------------------ |
+| Raft 強一致（CP）                       | 無 split brain，正確性容易推理       | 少數派分區不可寫；跨區延遲直接加在每次寫入 |
+| 單一 leader 處理寫入                    | 簡單的全序                           | 寫入吞吐受單機磁碟與網路上限               |
+| MVCC 保留歷史                           | Watch 可從任意 revision 續傳；無鎖讀 | 需要 compaction 與 defrag；DB 會膨脹       |
+| 整個資料集需容納於記憶體（index）與單檔 | 低延遲                               | 容量受限（建議 ≤ 8 GiB），不適合存大物件   |
+
+**啟示**：Kubernetes 物件大小上限（約 1.5 MiB request size，etcd `--max-request-bytes`）、Event 有 TTL、大型 ConfigMap/CRD 會拖慢整個 cluster，都源自 etcd 的設計限制。
+
+## Failure Modes
+
+| 情境                           | etcd 行為                                          | Kubernetes 症狀                                                                     |
+| ------------------------------ | -------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| 3 成員中 1 個掛                | 仍有 quorum；若是 leader 則短暫選舉                | 短暫寫入延遲；正常運作                                                              |
+| 3 成員中 2 個掛（quorum loss） | 無法選出 leader；所有寫入與 linearizable read 失敗 | 所有寫入失敗、consistent LIST 失敗；既有容器繼續運行                                |
+| 磁碟 fsync 慢                  | Heartbeat 延遲 → 頻繁 leader election              | API 寫入 p99 飆升、`etcdserver: request timed out`、leader changes 增加             |
+| 網路 partition（2 + 1）        | 多數側正常；少數側無法寫入、無法 linearizable 讀   | 連到少數側 etcd 的 API Server 請求失敗（client 會切換 endpoint）                    |
+| NOSPACE alarm                  | 只允許刪除與讀取                                   | 建立/更新失敗：`etcdserver: mvcc: database space exceeded`                          |
+| 成員資料損毀 / 不一致          | 需要移除成員並重新加入（或從 snapshot 還原）       | 不同 API Server 讀到不同結果（極罕見但嚴重；見 v3.5 data inconsistency postmortem） |
+
+## Troubleshooting
+
+<Steps>
+
+1. **成員與 leader 狀態**：`etcdctl endpoint status --cluster -w table`（leader、raft term、DB size、revision）、`etcdctl endpoint health --cluster`。
+2. **磁碟**：`etcd_disk_wal_fsync_duration_seconds`（p99 建議 &lt; 10ms）、`etcd_disk_backend_commit_duration_seconds`（p99 建議 &lt; 25ms）。
+3. **Leader 穩定度**：`etcd_server_leader_changes_seen_total` 持續增加代表 heartbeat 失敗（磁碟或網路）。
+4. **網路**：`etcd_network_peer_round_trip_time_seconds`。
+5. **容量**：`etcd_mvcc_db_total_size_in_bytes` vs `..._in_use_in_bytes`、`etcdctl alarm list`。
+6. **從 Kubernetes 端看**：`apiserver_storage_objects`（哪種 resource 最多）、API Server 的 `etcd_request_duration_seconds`。
+
+</Steps>
+
+情境題：[etcd quorum loss](/k8s-handbook/troubleshooting/control-plane/#etcd-quorum-loss)、[etcd disk latency](/k8s-handbook/troubleshooting/control-plane/#etcd-disk-latency)。
+
+## Interview Questions
+
+<Question id="etcd-001">
+<Fragment slot="answer">
+
+Raft commits a write only when a majority of members have persisted it, and elects a leader only with a majority of votes. Any two majorities overlap in at least one member, so a committed write is always known to any future leader, and two leaders can never be elected in the same term. That overlap is what prevents split brain. With N members the quorum is N/2 rounded down plus one, so 3 members tolerate one failure and 5 tolerate two. An even count doesn't add fault tolerance — 4 members still tolerate only one failure — but it increases the number of acknowledgements each write waits for, so odd sizes are preferred.
+
+</Fragment>
+
+**Visual:** [Quorum table](#raft-consensus-and-quorum)、[etcd Quorum Simulator](/k8s-handbook/labs/etcd-quorum/)
+
+**Follow-ups:** 2 個成員的 cluster 為什麼比 1 個還差？· 跨 3 個 AZ 部署 5 成員時如何分配？（2/2/1：任一 AZ 掛掉仍有 3 票）
+
+**Common mistakes:** 認為「單一成員失敗就會讓 cluster 不可用」；或認為越多成員越好。
+
+**Sources:** [etcd FAQ – why an odd number of members](https://etcd.io/docs/v3.6/faq/) · [Raft paper](https://raft.github.io/raft.pdf)
+
+</Question>
+
+<Question id="etcd-002">
+<Fragment slot="answer">
+
+The leader sends periodic heartbeats. Each follower has a randomized election timeout; if it hears nothing from a leader within that time, it becomes a candidate, increments the term, votes for itself and asks the others for votes. A member grants at most one vote per term, and only to a candidate whose log is at least as up to date as its own. A candidate with a majority becomes leader and starts heartbeating; any member that sees a higher term steps down. Elections are triggered by leader crashes, network partitions, or anything that delays heartbeats, such as slow disk fsync or CPU starvation. etcd also uses PreVote so an isolated member rejoining doesn't disrupt a healthy leader.
+
+</Fragment>
+
+在 Kubernetes 中，頻繁的 leader election 本身就是症狀：每次選舉期間寫入暫停，API 延遲出現尖峰。常見根因是**磁碟**（leader 的 fsync 卡住導致 heartbeat 延遲）與**網路**。
+
+**Visual:** [Leader election sequence](#leader-election)
+
+**Follow-ups:** 為什麼 election timeout 要隨機化？· CheckQuorum 解決什麼問題？
+
+**Common mistakes:** 認為任何成員都能當 leader（忽略 log up-to-date 限制）。
+
+**Sources:** [Raft paper §5.2, §5.4](https://raft.github.io/raft.pdf) · [etcd tuning](https://etcd.io/docs/v3.6/tuning/)
+
+</Question>
+
+<Question id="etcd-003">
+<Fragment slot="answer">
+
+Without a majority, etcd can't elect a leader or commit anything, so every write through the API Server fails or times out, and consistent reads that need a linearizable read fail too. Some reads may still be served from API Server watch caches, which no longer update. Controllers, the scheduler and kubelets can't make progress or report status, so there is no scaling, self-healing or rollout. But running containers continue on nodes, and existing Service datapath rules keep forwarding traffic. Recovery is either bringing failed members back so quorum returns, or, if the majority is permanently lost, restoring a new cluster from a snapshot — which rolls the cluster back to that point in time.
+
+</Fragment>
+
+延伸：從 snapshot 還原後，cluster 狀態回到備份時間點；之後建立的物件消失、controller 會依舊狀態重新 reconcile（例如重建已被刪除的 Pod）。因此還原是**最後手段**，且要評估外部系統（雲端資源、DNS）與 cluster 狀態不一致的風險。
+
+**Visual:** [Failure modes table](#failure-modes)、[Control Plane Failure Simulator](/k8s-handbook/labs/failure-simulator/)
+
+**Follow-ups:** 只剩一個成員時能否強制它成為新 cluster？（`--force-new-cluster`，有資料遺失風險）· 還原後 kubelet 與 controller 會怎樣？
+
+**Common mistakes:** 說「所有 Pod 立即停止」。
+
+**Sources:** [etcd disaster recovery](https://etcd.io/docs/v3.6/op-guide/recovery/) · [Operating etcd for Kubernetes](https://kubernetes.io/docs/tasks/administer-cluster/configure-upgrade-etcd/)
+
+</Question>
+
+<Question id="etcd-004">
+<Fragment slot="answer">
+
+A linearizable read returns the result of all writes that completed before the read started. etcd implements it with ReadIndex: the leader confirms it is still leader by exchanging heartbeats with a majority, records the commit index, waits until it has applied up to that index, then serves the read. It costs a quorum round trip and fails without quorum. A serializable read is served from the local member's store without consulting others, so it's cheap and works without quorum, but it may return stale data, for example from a lagging or partitioned follower. etcd defaults to linearizable; Kubernetes relies on it for consistent reads.
+
+</Fragment>
+
+**Visual:** [Read types table](#linearizable-vs-serializable-reads)
+
+**Follow-ups:** 為什麼 leader 不能直接讀本機就算 linearizable？（可能已經被分區而不自知，新 leader 已接受新寫入）· API Server 的 consistent read from cache 怎麼保持 linearizable 語意？
+
+**Common mistakes:** 把兩者當成可互換；認為 follower 讀取一定 stale（ReadIndex 也可經 follower 轉發）。
+
+**Sources:** [etcd API guarantees](https://etcd.io/docs/v3.6/learning/api_guarantees/) · [Raft thesis §6.4](https://github.com/ongardie/dissertation)
+
+</Question>
+
+<Question id="etcd-005">
+<Fragment slot="answer">
+
+etcd never overwrites values in place. Each committed transaction increments a cluster-wide revision, and each key keeps its create revision, mod revision and version, with old values retained until compaction. An in-memory index maps keys to revisions and bbolt stores revision-to-value. Kubernetes uses the key's mod revision as the object's resourceVersion and the store revision as a list's resourceVersion. That's what enables optimistic concurrency — compare the mod revision in a transaction — and watches that resume from a specific revision. Compaction removes old revisions, after which resuming from them fails with 410 Gone.
+
+</Fragment>
+
+**Visual:** [MVCC table](#mvcc-and-revisions)
+
+**Follow-ups:** 為什麼 API 契約要求 resourceVersion opaque？（允許未來換儲存後端）· 為什麼頻繁更新同一個大物件會讓 DB 膨脹？
+
+**Common mistakes:** 認為每個 key 有獨立的版本號序列作為 resourceVersion（實際是全域 revision）。
+
+**Sources:** [etcd data model](https://etcd.io/docs/v3.6/learning/data_model/) · `server/storage/mvcc/`
+
+</Question>
+
+<Question id="etcd-006">
+<Fragment slot="answer">
+
+Compaction is logical: it discards all revisions older than a given revision across the cluster, replicated through Raft. It frees pages inside the bbolt file, and clients can no longer read or watch from those old revisions. Defragmentation is physical and per member: it rewrites the database file to return free pages to the filesystem, shrinking the file. Defrag blocks reads and writes on that member while it runs, so you do it one member at a time and preferably not on the leader first. The API Server triggers compaction every five minutes by default; defrag is an operator task, and you need both to recover from a space-quota alarm.
+
+</Fragment>
+
+**Visual:** [Compaction vs defrag](#compaction-vs-defragmentation)
+
+**Follow-ups:** 為什麼 compaction 後 DB size metric 沒有下降？· Defrag 對 API 延遲的影響如何最小化？
+
+**Common mistakes:** 把兩者混為一談；在所有成員同時執行 defrag。
+
+**Sources:** [etcd maintenance](https://etcd.io/docs/v3.6/op-guide/maintenance/)
+
+</Question>
+
+<Question id="etcd-007">
+<Fragment slot="answer">
+
+A write is only committed after it is fsynced to the WAL on a majority of members, so fsync latency is directly on the write path. Worse, if the leader's disk stalls, its heartbeats are delayed, followers time out and start elections, and writes pause during each election. On shared or burstable cloud disks, noisy neighbors or exhausted IOPS credits cause exactly this. I detect it with `etcd_disk_wal_fsync_duration_seconds` and `etcd_disk_backend_commit_duration_seconds` — p99 should stay roughly under 10 and 25 milliseconds — together with rising leader changes and "slow fdatasync" or "apply request took too long" warnings in etcd logs. The fix is dedicated low-latency SSDs, separating etcd from other I/O, and checking IOPS limits.
+
+</Fragment>
+
+**Visual:** [Log replication](#log-replication-and-commit)、[情境：etcd disk latency](/k8s-handbook/troubleshooting/control-plane/#etcd-disk-latency)
+
+**Follow-ups:** 怎麼在上線前驗證磁碟夠快？（`fio` 模擬 fdatasync 小寫入）· etcd 和 container image 共用磁碟有什麼風險？
+
+**Common mistakes:** 只看磁碟吞吐（MB/s），忽略延遲與 fsync。
+
+**Sources:** [etcd hardware recommendations](https://etcd.io/docs/v3.6/op-guide/hardware/) · [etcd metrics](https://etcd.io/docs/v3.6/metrics/)
+
+</Question>
+
+<Question id="etcd-008">
+<Fragment slot="answer">
+
+Both leadership and commits require a majority, and a partition can leave a majority on at most one side. The majority side elects or keeps a leader and continues serving writes and linearizable reads. The minority side can't elect a leader, so it can't commit; an old leader stranded there steps down through CheckQuorum, and even before that it can't commit writes or confirm ReadIndex because it can't reach a majority. When the partition heals, minority members see the higher term, step down and catch up from the leader's log. The cost is availability: the minority side is unavailable for writes and linearizable reads.
+
+</Fragment>
+
+**Visual:** [etcd Quorum Simulator — partition mode](/k8s-handbook/labs/etcd-quorum/)
+
+**Follow-ups:** 對稱分區（3 成員互相不通）會怎樣？· API Server 連到少數側時，client 看到什麼？
+
+**Common mistakes:** 認為兩側都能各自接受寫入然後合併（那是 AP 系統）。
+
+**Sources:** [Raft paper](https://raft.github.io/raft.pdf) · [etcd failure modes](https://etcd.io/docs/v3.6/op-guide/failures/)
+
+</Question>
+
+<Question id="etcd-009">
+<Fragment slot="answer">
+
+I take regular `etcdctl snapshot save` backups from a healthy member, verify them, store them off-cluster with encryption because they contain Secrets, and also keep the PKI and encryption-at-rest keys, since a snapshot is useless without them. To restore, I stop all API Servers, restore the same snapshot on every member with `etcdutl snapshot restore`, which creates a new cluster identity, start etcd, then start the API Servers. Risks: the cluster rolls back in time, so controllers reconcile toward old state — objects created later disappear, and external resources like load balancers or volumes can be orphaned. Restore is the last resort; for single-member failures you replace the member instead.
+
+</Fragment>
+
+**Visual:** [WAL, snapshots and recovery](#wal-snapshots-and-recovery)、[Disaster recovery](/k8s-handbook/chapters/13-reliability-lifecycle/#disaster-recovery)
+
+**Follow-ups:** 為什麼不能只還原一個成員？· GitOps 是否能取代 etcd 備份？（可重建宣告式資源，但無法恢復 status、動態產生的物件、PV 綁定等）
+
+**Common mistakes:** 只備份 etcd 不備份 CA 與 encryption key；還原時沒有先停 API Server。
+
+**Sources:** [Backing up an etcd cluster](https://kubernetes.io/docs/tasks/administer-cluster/configure-upgrade-etcd/#backing-up-an-etcd-cluster) · [etcd recovery](https://etcd.io/docs/v3.6/op-guide/recovery/)
+
+</Question>
+
+<Question id="etcd-010">
+<Fragment slot="answer">
+
+When the backend exceeds the quota, etcd raises a NOSPACE alarm and rejects writes that add data, so the API returns "database space exceeded". First I find what is growing — usually object churn or large objects, such as Events, huge ConfigMaps or CRDs, or a controller updating something in a loop. Then I compact to the current revision, defragment each member one at a time, confirm the in-use size dropped, and disarm the alarm. To prevent recurrence, I fix the source of growth, monitor database size against the quota, alert on the gap between total and in-use size, schedule defrags, and raise the quota only within the recommended limit.
+
+</Fragment>
+
+**Visual:** [Compaction vs defrag](#compaction-vs-defragmentation)
+
+**Follow-ups:** 為什麼 compaction 後一定還要 defrag 才能解除？· 如何從 Kubernetes 端找出「誰」造成膨脹？（`apiserver_storage_objects`、audit log 中高頻 update）
+
+**Common mistakes:** 直接調高 quota 了事。
+
+**Sources:** [etcd maintenance – space quota](https://etcd.io/docs/v3.6/op-guide/maintenance/#space-quota)
+
+</Question>
+
+## Common Misconceptions
+
+| 錯誤說法                                   | 正確理解                                             |
+| ------------------------------------------ | ---------------------------------------------------- |
+| 一個 etcd 成員掛掉 cluster 就不可用        | 3 成員可容忍 1 個故障                                |
+| Compaction 和 defrag 是同一件事            | 前者邏輯刪除歷史版本，後者物理回收檔案空間           |
+| Serializable 與 linearizable read 可以互換 | Serializable 可能 stale，linearizable 需要 quorum    |
+| 加更多成員可以提升寫入效能                 | 寫入更慢；只增加容錯（奇數時）                       |
+| etcd snapshot 備份就足夠                   | 還需要 PKI、encryption key，並理解 rollback 的副作用 |
+| Leader election 很少發生所以不用監控       | 頻繁選舉是磁碟/網路問題的重要早期訊號                |
+
+## References
+
+- etcd docs (v3.6 site; v3.7 behavior verified where noted): [Learning – data model, API guarantees](https://etcd.io/docs/v3.6/learning/) · [Op guide – maintenance, recovery, hardware, failures](https://etcd.io/docs/v3.6/op-guide/)
+- Kubernetes: [Operating etcd clusters for Kubernetes](https://kubernetes.io/docs/tasks/administer-cluster/configure-upgrade-etcd/)
+- Source (etcd v3.7.4): `server/etcdserver/server.go` (`DefaultSnapshotCount = 10000`), `server/storage/mvcc/`, `server/storage/wal/`; postmortem `Documentation/postmortems/v3.5-data-inconsistency.md`
+- Kubernetes v1.37.3 pins etcd **3.7.0** in `build/dependencies.yaml`
+- Raft: [In Search of an Understandable Consensus Algorithm](https://raft.github.io/raft.pdf)

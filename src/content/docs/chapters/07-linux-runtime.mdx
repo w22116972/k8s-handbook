@@ -1,0 +1,574 @@
+---
+title: 07 · Linux and Container Runtime
+description: Processes, namespaces, cgroup v2, CPU throttling, memory accounting and the OOM killer, capabilities, seccomp, user namespaces, OCI and CRI, containerd, the shim, runc, OverlayFS and image layers.
+---
+
+import Question from '../../../components/Question.astro';
+import { Steps } from '@astrojs/starlight/components';
+
+## Learning Objectives
+
+這章把 Pod spec 一路往下拆到 Linux kernel。面試會考：
+
+- 「Container 是什麼」的 kernel 層答案：process + namespaces + cgroups + rootfs + security filters。
+- CPU requests / limits 如何落到 cgroup v2，為什麼平均 CPU 很低仍會被 throttle。
+- Memory limit、eviction、kernel OOM killer 三者的差異與因果；`OOMKilled` 的真正判斷路徑。
+- kubelet → CRI → containerd → shim → runc 的分工，以及 containerd 重啟為什麼不會殺掉容器。
+- OverlayFS、image layers 與 copy-up 的效能影響；capabilities、seccomp、user namespaces 的安全邊界。
+
+## Mental Model
+
+> **Container 不是 kernel 物件。** Kernel 只看得到 process。「Container」是一組 process，被放進一組 namespaces（看見什麼）、一個 cgroup（能用多少）、一個 rootfs（檔案系統長什麼樣），再套上 capabilities / seccomp / LSM（能做什麼）。
+
+| 問題               | Linux 機制                                                     | Kubernetes 欄位                                                  |
+| ------------------ | -------------------------------------------------------------- | ---------------------------------------------------------------- |
+| 能**看見**什麼？   | Namespaces（mnt、pid、net、uts、ipc、user、cgroup）            | Pod sandbox、`shareProcessNamespace`、`hostUsers`、`hostNetwork` |
+| 能**用**多少？     | cgroup v2（`cpu.weight`、`cpu.max`、`memory.max`、`pids.max`） | `resources.requests` / `limits`、QoS class                       |
+| 檔案系統長什麼樣？ | OverlayFS + mount namespace + `pivot_root`                     | `image`、`volumeMounts`                                          |
+| 能**做**什麼？     | Capabilities、seccomp、AppArmor / SELinux、`no_new_privs`      | `securityContext`                                                |
+
+因為所有容器共用同一個 kernel，隔離強度取決於這些機制的組合，而不是像 VM 一樣有硬體邊界。這也是 RuntimeClass（Kata Containers、gVisor）存在的原因。
+
+## Architecture
+
+```mermaid
+flowchart TB
+  accTitle: Container runtime stack on a Kubernetes node
+  accDescr: The kubelet calls the containerd CRI plugin over gRPC on a Unix socket. containerd uses its content store and snapshotter for images and starts one runc v2 shim per Pod over ttRPC. The shim runs runc, which configures kernel namespaces, cgroups, the OverlayFS root filesystem and security filters, then exits. The shim stays as the parent of the container processes.
+  kubelet[kubelet]:::node -->|CRI gRPC<br/>unix:///run/containerd/containerd.sock| cri[containerd<br/>CRI plugin]:::node
+  cri --> img[Image service<br/>content store]:::store
+  cri --> snap[Snapshotter<br/>overlayfs]:::store
+  cri --> meta[(Metadata<br/>bbolt)]:::store
+  cri -->|ttRPC| shim[containerd-shim-runc-v2<br/>one per Pod]:::node
+  shim -->|fork/exec, then exits| runc[runc]:::node
+  runc --> kernel[Linux kernel<br/>namespaces · cgroup v2<br/>OverlayFS · seccomp · caps]:::ext
+  shim -. parent / sub-reaper .-> procs[container processes]:::node
+  kernel --- procs
+  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
+  classDef store fill:#ede9fe,stroke:#7c3aed,color:#0f172a
+  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
+```
+
+由上而下的分工：
+
+| 層級                        | 介面 / 規格      | 職責                                                                                           |
+| --------------------------- | ---------------- | ---------------------------------------------------------------------------------------------- |
+| kubelet                     | CRI（gRPC）      | 決定**要什麼**：Pod sandbox、容器、image、資源與安全設定                                       |
+| containerd CRI plugin       | CRI server       | 把 CRI 請求轉成 containerd 物件：image、snapshot、container、task                              |
+| Content store / snapshotter | OCI image spec   | 存放 content-addressable blobs，並把 layers 展開成可掛載的 snapshot                            |
+| Shim（runtime v2）          | ttRPC            | 每個 Pod 一個長駐 process：持有 stdio、回報 exit、當 sub-reaper                                |
+| runc                        | OCI runtime spec | 讀 `config.json`，設定 namespaces / cgroups / rootfs / seccomp，exec 使用者 process 後**結束** |
+| Kernel                      | syscalls         | 真正執行隔離與資源限制                                                                         |
+
+Shim 的分組是 containerd runtime v2 的設計：`io.containerd.runc.v2` 依 CRI plugin 設定的 `io.kubernetes.cri.sandbox-id` label 把同一個 Pod 的容器放進同一個 shim（`core/runtime/v2/README.md`）。
+
+## Internal Mechanism
+
+### Namespaces and the Pod sandbox
+
+| Namespace | 隔離內容                            | 在 Pod 中的共享方式                                                       |
+| --------- | ----------------------------------- | ------------------------------------------------------------------------- |
+| `net`     | 網卡、IP、路由、iptables、port      | **Pod 內共享**，由 sandbox（pause）持有；`hostNetwork: true` 則用 host 的 |
+| `ipc`     | System V IPC、POSIX message queue   | Pod 內共享（sandbox 持有）                                                |
+| `uts`     | hostname                            | Pod 內共享（sandbox 持有）                                                |
+| `pid`     | process ID 空間                     | 預設每個容器各自一個；`shareProcessNamespace: true` 時 Pod 內共享         |
+| `mnt`     | mount table / rootfs                | 每個容器各自一個                                                          |
+| `user`    | UID/GID 對應、capabilities 的範圍   | 預設使用 host 的；`hostUsers: false` 時 Pod 擁有自己的 user namespace     |
+| `cgroup`  | `/sys/fs/cgroup` 的可見根目錄       | 每個容器各自一個（cgroup v2 下的常見 runtime 預設）                       |
+| `time`    | `CLOCK_MONOTONIC` / `BOOTTIME` 偏移 | Kubernetes 不使用                                                         |
+
+Pause container 的唯一工作是「活著」，讓 net / ipc / uts namespaces 有一個穩定的持有者。App container 重啟時加入同一組 namespaces，所以 **Pod IP 不會因容器重啟而改變**。細節見 [CRI and the Pod sandbox](/k8s-handbook/chapters/06-kubelet/#cri-and-the-pod-sandbox)。
+
+### cgroup v2 hierarchy
+
+cgroup v2 是單一統一階層（unified hierarchy）：每個 cgroup 同時掛所有 controller，資源限制沿樹狀結構往下繼承，子節點不能超過父節點。
+
+```mermaid
+flowchart TD
+  accTitle: Kubernetes cgroup v2 hierarchy with the systemd driver
+  accDescr: The kubepods slice holds Guaranteed Pod slices directly, plus the burstable and besteffort slices. Each Pod slice contains one scope per container, including the pause container.
+  root["/sys/fs/cgroup"]:::ext --> sys["system.slice<br/>kubelet, containerd"]:::ext
+  root --> kp["kubepods.slice<br/>= Node Allocatable"]:::node
+  kp --> g["kubepods-pod#lt;uid#gt;.slice<br/>Guaranteed"]:::node
+  kp --> bu["kubepods-burstable.slice"]:::node
+  kp --> be["kubepods-besteffort.slice"]:::node
+  bu --> bp["kubepods-burstable-pod#lt;uid#gt;.slice"]:::node
+  bp --> c1["cri-containerd-#lt;id#gt;.scope<br/>app"]:::node
+  bp --> c2["cri-containerd-#lt;id#gt;.scope<br/>pause"]:::node
+  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
+  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
+```
+
+- 三層：**QoS 層**（kubepods / burstable / besteffort）→ **Pod 層** → **容器層**。kubelet 管理前兩層，容器層由 runtime（runc）依 CRI 傳來的 `LinuxContainerResources` 建立。
+- Pod 層的 `cpu.max` / `memory.max` 只有在**所有**容器都設定 limit 時才會是加總值，否則是 `max`。
+- 只要 cgroup driver 不一致（kubelet 用 `cgroupfs`、runtime 用 `systemd`），就會出現兩棵互相不知道的樹。從 v1.34 起 `KubeletCgroupDriverFromCRI` 已 GA，kubelet 會向 runtime 詢問 driver，降低這類錯誤。
+
+:::note[cgroup v1 deprecated（v1.35）]
+cgroup v1 自 v1.35 起 deprecated。kubelet 設定 `failCgroupV1` 的預設值是 `true`（`pkg/kubelet/apis/config/v1beta1/defaults.go`），所以 kubelet **預設拒絕在 cgroup v1 node 上啟動**，需要明確設為 `false` 才能繼續使用。用 `stat -fc %T /sys/fs/cgroup/` 檢查：`cgroup2fs` 代表 v2。
+:::
+
+### CPU: requests, limits and throttling
+
+| Kubernetes        | kubelet 換算（`pkg/kubelet/cm/helpers_linux.go`）        | cgroup v2 檔案                | Kernel 行為                                                        |
+| ----------------- | -------------------------------------------------------- | ----------------------------- | ------------------------------------------------------------------ |
+| `requests.cpu`    | `shares = milliCPU × 1024 / 1000`（最小 2）→ 轉成 weight | `cpu.weight`（1–10000）       | **相對權重**：只在 CPU 競爭時決定分配比例；有閒置 CPU 時可超用     |
+| `limits.cpu`      | `quota = milliCPU × period / 1000`，period = 100000 µs   | `cpu.max`：`<quota> <period>` | **絕對上限**：每個 period 內用完 quota 就被 throttle 到下個 period |
+| 未設 `limits.cpu` | —                                                        | `cpu.max = max`               | 不限制                                                             |
+
+kubelet 對自己管理的 cgroup（Pod 層、QoS 層）用線性公式把 shares 轉成 weight：`weight = 1 + ((shares − 2) × 9999) / 262142`（`getCPUWeight`，`pkg/kubelet/cm/cgroup_manager_linux.go`）。例如 1 CPU → 1024 shares → weight 39。容器層的轉換由 OCI runtime 執行；不同 runc 版本是否使用相同公式，本章**未驗證**。
+
+**為什麼平均 CPU 很低也會被 throttle？** Quota 以 100ms 為單位計算，而且是**所有 thread 共用**的：
+
+```
+limits.cpu = 1  → cpu.max = "100000 100000"（每 100ms 可用 100ms CPU time）
+應用有 4 個 thread 同時忙碌（例如 GC、request burst）
+→ 25ms wall time 就用完 100ms quota
+→ 剩下 75ms 全部被 throttle：p99 latency 暴增
+→ 但以 1 分鐘平均來看，CPU 使用率可能只有 20%
+```
+
+觀察方法：容器 cgroup 的 `cpu.stat`（`nr_periods`、`nr_throttled`、`throttled_usec`），或 cAdvisor 的 `container_cpu_cfs_throttled_periods_total / container_cpu_cfs_periods_total`。
+
+:::note[Kernel 版本差異]
+Linux 6.6 以 EEVDF 取代 CFS 作為一般 task 的排程演算法，但 `cpu.max` 的 bandwidth control 機制仍沿用（指標名稱裡仍有 `cfs`）。Throttling 的成因不變。
+:::
+
+`CustomCPUCFSQuotaPeriod` 在 v1.36 GA，允許調整 `cpuCFSQuotaPeriod`；需要獨佔 CPU 的工作負載則用 CPU Manager `static` policy（Guaranteed + 整數 CPU → `cpuset` 獨佔核心），見 [Ch.15 Specialized Infrastructure](/k8s-handbook/chapters/15-specialized-infra/)。
+
+### Memory accounting and the OOM killer
+
+Memory 和 CPU 根本不同：CPU 不夠時可以「等」（throttle），memory 不夠時 kernel 只能**回收**（reclaim page cache、swap）或**殺掉**（OOM kill）。
+
+| Kubernetes                        | cgroup v2                                   | 說明                                                                                                                                                         |
+| --------------------------------- | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `limits.memory`                   | `memory.max`                                | 硬上限。超過且回收不了 → **cgroup OOM**，在該 cgroup 內選 victim                                                                                             |
+| `requests.memory`                 | 預設**不寫入 kernel**                       | 用於排程、`oom_score_adj` 計算、eviction 排序                                                                                                                |
+| MemoryQoS（v1.37 beta，預設開啟） | `memory.min` / `memory.low` / `memory.high` | 只有設定 `memoryReservationPolicy: TieredReservation` 才寫 `memory.min`/`memory.low`；只有設定 `memoryThrottlingFactor` 才寫 `memory.high`。兩者預設都未啟用 |
+| —                                 | `memory.oom.group`                          | cgroup v2 下 kubelet 預設設為 `1`：OOM 時**整個容器**的 process 一起被殺                                                                                     |
+
+最後一列的來源：`singleProcessOOMKill` 在 cgroup v2 的預設值是 `false`（`pkg/kubelet/kubelet.go`），而 `!singleProcessOOMKill` 時 kubelet 設定 `memory.oom.group=1`（`pkg/kubelet/kuberuntime/kuberuntime_container_linux.go`）。在 cgroup v1 上只能是 `true`，也就是只殺單一 process。這避免了「worker process 被殺、主 process 還活著、容器處於半壞狀態」的情況。
+
+**`memory.current` 包含什麼？** 不只 heap：
+
+- Anonymous memory（heap、stack）。
+- **Page cache**（讀寫檔案時的快取），包括 `emptyDir` 寫入的檔案。
+- `tmpfs` / `emptyDir.medium: Memory` / `/dev/shm`：算在**碰到它的 cgroup** 上，而且不能被回收到磁碟。
+- Kernel memory：socket buffer、dentry / inode cache 等（cgroup v2 統一計算）。
+
+kubelet 與 cAdvisor 使用的 **working set = `memory.current` − `inactive_file`**。Active page cache 會算進 working set，所以大量讀寫檔案的工作負載，working set 可能遠高於 heap。
+
+**兩條完全不同的路徑：**
+
+```mermaid
+flowchart LR
+  accTitle: Container memory limit OOM versus node pressure eviction
+  accDescr: When a container exceeds memory.max and reclaim fails, the kernel cgroup OOM killer kills the container immediately and the kubelet restarts it with reason OOMKilled. When the node runs low on memory, the kubelet eviction manager, which samples periodically, evicts whole Pods. If node memory runs out before the kubelet reacts, the global kernel OOM killer picks a victim by oom_score.
+  a[Container usage<br/>reaches memory.max]:::node --> r1{Reclaim<br/>succeeds?}:::node
+  r1 -->|yes| ok[Continue<br/>slower]:::node
+  r1 -->|no| coom[cgroup OOM kill<br/>kernel, immediate]:::fail
+  coom --> rs[kubelet sees exit 137<br/>reason OOMKilled<br/>restart per restartPolicy]:::node
+  n[Node memory.available<br/>below threshold]:::node --> ev[kubelet eviction manager<br/>periodic sampling]:::node
+  ev --> evp[Evict whole Pod<br/>phase Failed, reason Evicted]:::fail
+  n --> fast{Pressure faster<br/>than sampling?}:::node
+  fast -->|yes| goom[Global OOM kill<br/>highest oom_score]:::fail
+  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
+  classDef fail fill:#fee2e2,stroke:#dc2626,color:#0f172a
+```
+
+|            | Container OOM kill                  | kubelet eviction                            | Global (node) OOM kill                 |
+| ---------- | ----------------------------------- | ------------------------------------------- | -------------------------------------- |
+| 誰觸發     | Kernel（cgroup `memory.max`）       | kubelet（`memory.available` 低於閾值）      | Kernel（整台 node 沒有記憶體）         |
+| 觸發速度   | 立即                                | 依取樣週期，可能來不及                      | 立即                                   |
+| 單位       | 容器內的 process（v2 預設整個容器） | 整個 Pod                                    | 任何 process，依 `oom_score`           |
+| 之後       | 同一個 Pod 內重啟容器               | Pod 變成 `Failed`；由 controller 在別處重建 | 若殺到容器 process，同樣顯示 OOMKilled |
+| 尊重 PDB？ | 否                                  | 否                                          | 否                                     |
+
+**`oom_score_adj`**（kubelet 為每個容器設定；`pkg/kubelet/qos/policy.go`）：
+
+| 對象                               | `oom_score_adj`                                                      |
+| ---------------------------------- | -------------------------------------------------------------------- |
+| kubelet、kube-proxy                | −999                                                                 |
+| Guaranteed 容器、node-critical Pod | −997                                                                 |
+| Burstable 容器                     | `min(max(2, 1000 − 1000 × memoryRequest / nodeMemoryCapacity), 999)` |
+| BestEffort 容器                    | 1000                                                                 |
+
+所以 global OOM 時，BestEffort 先死；request 越接近 node 容量的 Burstable 越晚死。
+
+### Capabilities, seccomp and user namespaces
+
+| 機制               | 作用                                                     | Kubernetes 設定與預設                                                                                     |
+| ------------------ | -------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| Capabilities       | 把 root 權限拆成數十個（`NET_ADMIN`、`SYS_ADMIN`…）      | Runtime 給一組預設 capability；最佳實踐 `drop: ["ALL"]` 再加回需要的                                      |
+| `no_new_privs`     | 禁止 setuid binary 等提升權限                            | `allowPrivilegeEscalation: false`                                                                         |
+| seccomp            | 以 BPF filter 限制可用 syscall                           | `seccompProfile.type: RuntimeDefault`；kubelet `seccompDefault` 預設 `false`，所以未指定時是 `Unconfined` |
+| AppArmor / SELinux | LSM：限制檔案、網路等存取                                | `securityContext.appArmorProfile` / `seLinuxOptions`                                                      |
+| User namespaces    | 容器內 UID 0 對應到 host 上的非特權 UID                  | `hostUsers: false`，v1.36 GA；需 kernel 支援 idmap mounts（實務上 Linux 6.3+）                            |
+| `privileged: true` | 所有 capabilities、所有 devices、關閉 seccomp / LSM 限制 | 等同 host root，應只給 CNI / CSI node plugin 等系統元件                                                   |
+
+User namespaces 的價值：容器 breakout 後，攻擊者在 host 上只是一個沒有權限的 UID；容器內的 capabilities 只在自己的 user namespace 內有效。Pod Security Standards 的 `restricted` 等級要求 seccomp `RuntimeDefault`（或 `Localhost`）、`runAsNonRoot`、drop ALL capabilities。
+
+### OCI, CRI and containerd internals
+
+| 規格 / 介面           | 定義者     | 內容                                                                               |
+| --------------------- | ---------- | ---------------------------------------------------------------------------------- |
+| OCI Image Spec        | OCI        | Image index → manifest → config + layers（tar，content-addressed by digest）       |
+| OCI Distribution Spec | OCI        | Registry HTTP API（pull / push manifest 與 blob）                                  |
+| OCI Runtime Spec      | OCI        | Bundle = `config.json` + rootfs；生命週期 create / start / kill / delete           |
+| CRI                   | Kubernetes | kubelet ↔ runtime 的 gRPC：`RuntimeService`（sandbox、container）與 `ImageService` |
+| containerd runtime v2 | containerd | containerd ↔ shim 的 ttRPC API                                                     |
+
+containerd 的內部物件：**content**（不可變 blobs）→ **image**（指向 manifest 的名稱）→ **snapshot**（展開後的 layer，由 snapshotter 管理）→ **container**（metadata：spec + snapshot key）→ **task**（實際在跑的 process，由 shim 管理）。Container 與 task 分離，這就是「containerd 重啟後容器還在跑」的基礎：task 的 process 屬於 shim，而不是 containerd。
+
+### Container creation lifecycle
+
+```mermaid
+sequenceDiagram
+  accTitle: Container creation from CRI call to running process
+  accDescr: The kubelet pulls the image through CRI. containerd fetches blobs into the content store and unpacks layers into snapshots. On CreateContainer, containerd prepares a writable snapshot and generates an OCI spec. On StartContainer, containerd asks the Pod's shim to create and start a task; the shim runs runc create and runc start; runc execs the user process and exits, leaving the shim as parent.
+  participant K as kubelet
+  participant C as containerd CRI plugin
+  participant S as Content store + snapshotter
+  participant Sh as Shim (per Pod)
+  participant R as runc
+  participant L as Kernel
+  K->>C: PullImage (CRI gRPC)
+  C->>S: Fetch manifest, config, layers by digest
+  S->>S: Unpack layers into read-only snapshots
+  C-->>K: image ref
+  Note over K,C: RunPodSandbox already created the pause container,<br/>network namespace and shim (see Ch.06)
+  K->>C: CreateContainer(sandboxID, config)
+  C->>S: Prepare writable snapshot (upperdir)
+  C->>C: Generate OCI config.json from CRI config
+  C-->>K: containerID
+  K->>C: StartContainer(containerID)
+  C->>Sh: Create task (ttRPC)
+  Sh->>R: runc create bundle
+  R->>L: clone namespaces, join Pod net/ipc/uts,<br/>cgroup, mount overlay, pivot_root, caps, seccomp
+  Note over R,L: runc init blocks on exec fifo
+  C->>Sh: Start task
+  Sh->>R: runc start
+  R->>L: execve(entrypoint)
+  Note over R: runc exits, shim reaps and stays as parent
+  Sh-->>C: TaskStart event
+  C-->>K: OK (status observed later via PLEG)
+```
+
+<Steps>
+
+1. **Pull**：containerd 解析 image reference，依 digest 下載 manifest、config 與 layers 到 content store（已存在的 blob 直接重用），再由 snapshotter 解壓縮成 read-only snapshots。
+2. **CreateContainer**：在 image 最上層 snapshot 之上建立一個 writable snapshot，並把 CRI config（command、env、mounts、resources、securityContext）轉成 OCI `config.json`。此時還沒有任何 process。
+3. **StartContainer**：containerd 透過 ttRPC 要 shim 建立 task。Shim 執行 `runc create`：建立 namespaces（並 `setns` 加入 sandbox 的 net / ipc / uts）、寫入 cgroup、掛載 overlay rootfs 與 volumes、`pivot_root`、套用 capabilities 與 seccomp。`runc init` 停在 exec fifo 等待。
+4. `runc start` 解除阻塞，`runc init` 呼叫 `execve` 變成使用者的 entrypoint。runc 本身結束，**shim 成為容器 process 的 parent**（sub-reaper），持有 stdio 並把 log 寫到 `/var/log/pods/...`。
+5. Process 結束時，shim 收集 exit status 並發出 `TaskExit` event；kubelet 透過 PLEG 觀察到後依 `restartPolicy` 決定是否重啟。
+
+</Steps>
+
+### OverlayFS and image layers
+
+```
+merged/   ← 容器看到的 rootfs（mount namespace 內的 /）
+  ├─ upperdir   容器的 writable layer（每個容器一個）
+  ├─ workdir    OverlayFS 內部使用
+  └─ lowerdir   image layers（read-only，多個容器共用），由上到下堆疊
+```
+
+| 操作                | OverlayFS 行為                                | 影響                                                               |
+| ------------------- | --------------------------------------------- | ------------------------------------------------------------------ |
+| 讀檔                | 從最上層找到的那一層讀                        | 共用 page cache：同一 image 的多個容器共享 lower 層                |
+| 第一次寫入既有檔案  | **Copy-up**：整個檔案複製到 upperdir 後再修改 | 大檔（例如 DB 檔、模型檔）第一次寫入很慢；佔用 writable layer 空間 |
+| 刪除                | 在 upperdir 建立 whiteout                     | Image 大小不會變小：下層資料仍存在                                 |
+| 寫入 writable layer | 算在容器的 `ephemeral-storage`                | 寫滿 → node `DiskPressure` / Pod 被 evict                          |
+
+設計結論：
+
+- **大量寫入一律用 volume**（`emptyDir`、PVC），不要寫在 container rootfs。
+- Image 越大，pull 越慢、node 磁碟壓力越大、image GC 越頻繁。對 GPU / AI image（常見數 GB 到數十 GB），可考慮 lazy-pulling 的 remote snapshotter（containerd `docs/snapshotters/remote-snapshotter.md`）或預先在 node image 中預載。
+- Layer 是以 digest 去重的：共用 base image 的不同 image 只需下載一次共同 layers。
+
+### PID 1, signals and zombies
+
+容器的 entrypoint 在自己的 PID namespace 中是 **PID 1**，因此有兩個特殊規則：
+
+1. **Signal**：kernel 不會對 namespace 的 init process 套用預設 signal 行為。若 PID 1 沒有註冊 `SIGTERM` handler，來自 runtime（祖先 namespace）的 `SIGTERM` 會被**忽略**；只有 `SIGKILL` / `SIGSTOP` 一定有效。
+2. **Zombie reaping**：孤兒 process 會被 reparent 給 PID 1；如果 PID 1 不 `wait()`，zombie 會累積並耗盡 `pids.max`。
+
+常見問題：用 shell form（`sh -c "java -jar app.jar"`）啟動，shell 是 PID 1，它不會把 `SIGTERM` 轉送給子 process → 優雅關閉失敗 → 等到 `terminationGracePeriodSeconds`（預設 30s）後被 `SIGKILL`（exit 137）。解法：exec form、在 script 中使用 `exec`、或使用 tini 之類的 init。
+
+| Exit code | 意義                                             |
+| --------- | ------------------------------------------------ |
+| 137       | 128 + 9 `SIGKILL`：OOM kill 或 grace period 逾時 |
+| 143       | 128 + 15 `SIGTERM`：正常處理 SIGTERM 後結束      |
+| 139       | 128 + 11 `SIGSEGV`                               |
+
+## Component Interactions
+
+| 互動                               | 協定                      | 故障時                                                          |
+| ---------------------------------- | ------------------------- | --------------------------------------------------------------- |
+| kubelet → containerd               | CRI gRPC over Unix socket | 新 Pod 無法建立；PLEG unhealthy → Node NotReady；既有容器繼續跑 |
+| containerd → shim                  | ttRPC over Unix socket    | 個別 Pod 的 task 操作失敗；shim 掛掉時該 Pod 的容器狀態遺失     |
+| shim → runc                        | fork/exec                 | `OCI runtime create failed`（mount、seccomp、cgroup 錯誤）      |
+| containerd → registry              | HTTPS（OCI Distribution） | `ErrImagePull` / `ImagePullBackOff`；rate limit、auth、DNS      |
+| containerd → CNI（sandbox 建立時） | exec plugin binary        | `FailedCreatePodSandBox`                                        |
+| kubelet → cgroupfs                 | 檔案系統讀寫              | QoS / Pod cgroup 建立失敗；driver 不一致導致資源統計錯誤        |
+| kubelet ← cAdvisor / CRI stats     | in-process / CRI          | 錯誤的 working set → eviction 判斷錯誤、HPA 指標錯誤            |
+
+## Design Trade-offs
+
+| 選擇                                 | 好處                                 | 代價                                                             |
+| ------------------------------------ | ------------------------------------ | ---------------------------------------------------------------- |
+| 共用 kernel 的容器                   | 啟動快、密度高、資源開銷低           | 隔離較弱；kernel 漏洞影響所有容器 → RuntimeClass（Kata、gVisor） |
+| 設定 CPU limit                       | 可預測、防止 noisy neighbor          | Throttling 造成 tail latency；許多團隊只設 request               |
+| 不設 CPU limit                       | 可利用閒置 CPU                       | 效能依 node 負載而變；capacity planning 較難                     |
+| Memory limit = request（Guaranteed） | 最低 OOM 優先順序、可預測            | 無法利用閒置記憶體                                               |
+| `memory.oom.group=1`                 | 避免半壞容器                         | 單一 worker 超用就殺掉整個容器                                   |
+| Shim 長駐、runc 結束                 | containerd 可升級 / 重啟而不影響容器 | 每個 Pod 多一個 process 的記憶體開銷                             |
+| OverlayFS 分層                       | Layer 去重、啟動快                   | Copy-up 成本；writable layer 不適合重 I/O                        |
+
+## Failure Modes
+
+| 情境                                     | 症狀                                                                                   |
+| ---------------------------------------- | -------------------------------------------------------------------------------------- |
+| 容器超過 `memory.max`                    | `lastState.terminated.reason: OOMKilled`、exit 137、restart count 增加                 |
+| CPU limit 太低 / 多 thread burst         | 無錯誤訊息；p99 latency 上升、probe timeout、`nr_throttled` 上升                       |
+| Probe 因 throttling 逾時                 | Liveness 失敗 → 重啟 → 啟動時更吃 CPU → CrashLoopBackOff（自我強化）                   |
+| Writable layer / log 寫滿磁碟            | `DiskPressure`、Pod `Evicted`（`ephemeral-storage`）                                   |
+| PID 耗盡（fork bomb、zombie）            | `fork: Resource temporarily unavailable`、`PIDPressure`                                |
+| PID 1 不處理 SIGTERM                     | 每次 rollout 都等滿 grace period 才被 SIGKILL；連線被硬切                              |
+| seccomp / capability 不足                | `Operation not permitted`（EPERM）、容器啟動即退出                                     |
+| User namespace + 不支援 idmap 的檔案系統 | `failed to set MOUNT_ATTR_IDMAP`，容器無法建立                                         |
+| containerd 停止                          | 既有容器繼續跑；新 Pod 卡在 `ContainerCreating`；超過 3 分鐘 PLEG unhealthy → NotReady |
+| cgroup driver 不一致                     | kubelet 啟動失敗或資源統計錯誤                                                         |
+
+## Troubleshooting
+
+**OOMKilled 判斷路徑：**
+
+<Steps>
+
+1. `kubectl get pod -o yaml`：確認是 `lastState.terminated.reason: OOMKilled`（容器 OOM），還是 Pod `status.reason: Evicted`（kubelet eviction）。兩者原因與處理完全不同。
+2. 確認 limit：`kubectl get pod -o jsonpath='{.spec.containers[*].resources}'`。
+3. 在 node 上看 cgroup：`cat /sys/fs/cgroup/kubepods.slice/.../memory.events`（`oom`、`oom_kill` 計數）與 `memory.stat`（`anon`、`file`、`shmem`）。`shmem` 高 → tmpfs / `/dev/shm`。
+4. `dmesg -T | grep -i -E 'oom|killed process'`：區分 `memory cgroup out of memory`（容器 OOM）與 global OOM。
+5. 檢查 heap 設定是否考慮 off-heap（JVM metaspace、direct buffer、thread stacks）。
+
+</Steps>
+
+**CPU throttling 判斷：** `cat /sys/fs/cgroup/.../cpu.stat`，計算 `nr_throttled / nr_periods`；比對 thread 數與 `limits.cpu`。KubeletPSI 在 v1.36 GA，`cpu.pressure` / `memory.pressure`（PSI）可以直接量化「因資源不足而等待」的時間。
+
+**Runtime 層：** `crictl ps -a`、`crictl inspect <id>`（看 OCI spec 與 cgroup path）、`crictl pods`、`journalctl -u containerd`、`systemd-cgls`。
+
+情境題：[OOMKilled](/k8s-handbook/troubleshooting/linux-runtime/#oomkilled)、[CPU throttling](/k8s-handbook/troubleshooting/linux-runtime/#cpu-throttling)、[containerd unavailable](/k8s-handbook/troubleshooting/linux-runtime/#containerd-unavailable)。
+
+## Interview Questions
+
+<Question id="linux-001">
+<Fragment slot="answer">
+
+The kernel has no container object. A container is an ordinary process tree with four things applied: namespaces, which limit what it can see — its own mount table, PID space, network stack, hostname; a cgroup, which limits what it can use — CPU, memory, PIDs, I/O; a root filesystem, usually an OverlayFS mount of image layers with pivot_root; and security filters — reduced capabilities, a seccomp syscall filter, and AppArmor or SELinux. In a Pod, the network, IPC and UTS namespaces are held by the pause container and shared by all containers. Since every container shares the host kernel, isolation is weaker than a VM, which is why sandboxed runtimes like gVisor or Kata exist.
+
+</Fragment>
+
+可以用一句話開場：「Container = process + namespaces + cgroups + rootfs + security filters」，再補一句「Kernel 只看得到 process」。追問通常會往 Pod 共享哪些 namespaces、以及隔離邊界在哪裡延伸。
+
+**Visual:** [Mental Model](#mental-model)、[Namespaces table](#namespaces-and-the-pod-sandbox)
+
+**Follow-ups:** 為什麼需要 pause container？· `hostNetwork: true` 的 Pod 跟一般 Pod 差在哪？· 容器 breakout 通常利用什麼？（kernel 漏洞、過多 capabilities、host mounts、privileged）
+
+**Common mistakes:** 說「容器是輕量 VM」；忘了 cgroups 與 namespaces 分別負責「用多少」與「看見什麼」。
+
+**Sources:** [Linux namespaces(7)](https://man7.org/linux/man-pages/man7/namespaces.7.html) · [cgroups(7)](https://man7.org/linux/man-pages/man7/cgroups.7.html) · OCI Runtime Spec
+
+</Question>
+
+<Question id="linux-002">
+<Fragment slot="answer">
+
+CPU requests become cpu.weight, a relative share that only matters under contention; a container can use idle CPU beyond its request. CPU limits become cpu.max, a quota per period — by default 100 milliseconds. A limit of one CPU means 100 ms of CPU time per 100 ms window, shared across all threads. A multi-threaded app can burn that quota in a fraction of the period, for example four busy threads in 25 ms, and then it is throttled for the rest of the window. Averaged over a minute, utilization looks low, but tail latency spikes. I check `nr_throttled` and `throttled_usec` in cpu.stat, or the cAdvisor throttled-periods metrics, and either raise or remove the limit, reduce thread pools, or use the static CPU manager for exclusive cores.
+
+</Fragment>
+
+關鍵是「quota 以 period 計算、所有 thread 共用」。平均值會隱藏 burst，因此 throttling 必須看 `nr_throttled / nr_periods`，而不是 CPU utilization。
+
+**Visual:** [CPU table and throttling example](#cpu-requests-limits-and-throttling)
+
+**Follow-ups:** 只設 request 不設 limit 有什麼風險？· JVM / Go runtime 如何偵測可用 CPU？（讀取 cgroup `cpu.max`；`GOMAXPROCS` 在較新的 Go 版本會參考 cgroup quota）· CPU Manager static policy 如何避免 throttling？
+
+**Common mistakes:** 說 request 是「保留」的 CPU 且不可被別人使用；說 limit 是以秒或分鐘為單位平均。
+
+**Sources:** [Resource Management for Pods and Containers](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/) · `pkg/kubelet/cm/helpers_linux.go`（`MilliCPUToQuota`、`QuotaPeriod`）· [Linux CFS bandwidth control](https://docs.kernel.org/scheduler/sched-bwc.html)
+
+</Question>
+
+<Question id="linux-003">
+<Fragment slot="answer">
+
+The memory limit becomes memory.max on the container's cgroup. When usage hits it, the kernel first tries to reclaim, mainly page cache. If it cannot free enough, the cgroup OOM killer runs inside that cgroup only and kills a process; on cgroup v2 the kubelet sets memory.oom.group by default, so the whole container is killed. The runtime reports exit code 137 and the kubelet records OOMKilled and restarts it according to restartPolicy — the Pod stays on the node. That is different from kubelet eviction, which removes the whole Pod when the node is under memory pressure, and from a global OOM kill, where the kernel picks the process with the highest oom_score; the kubelet biases that with oom_score_adj by QoS class: Guaranteed minus 997, BestEffort 1000.
+
+</Fragment>
+
+把三條路徑分清楚是這題的核心：container OOM（kernel、立即、重啟容器）、eviction（kubelet、取樣、整個 Pod Failed）、global OOM（kernel、依 `oom_score`）。
+
+**Visual:** [OOM vs eviction flow](#memory-accounting-and-the-oom-killer)
+
+**Follow-ups:** 為什麼 eviction 有時來不及？（取樣週期 vs 瞬間尖峰）· `memory.oom.group` 的好處與代價？· Requests 會寫進 kernel 嗎？（預設不會；MemoryQoS 需另外設定）
+
+**Common mistakes:** 把 OOMKilled 與 Evicted 混為一談；以為 OOM kill 尊重 PDB；以為 request 是 kernel 層的保障。
+
+**Sources:** [Node-pressure Eviction](https://kubernetes.io/docs/concepts/scheduling-eviction/node-pressure-eviction/) · `pkg/kubelet/qos/policy.go` · `pkg/kubelet/kuberuntime/kuberuntime_container_linux.go`
+
+</Question>
+
+<Question id="linux-004">
+<Fragment slot="answer">
+
+The kubelet decides what should run and calls the runtime through CRI over a Unix socket: RunPodSandbox, PullImage, CreateContainer, StartContainer. containerd's CRI plugin turns those into containerd objects — it stores image blobs in the content store, unpacks layers with the snapshotter, and generates an OCI config.json. To start a task, containerd talks over ttRPC to a shim, containerd-shim-runc-v2, typically one per Pod. The shim calls runc, which sets up namespaces, cgroups, the root filesystem, capabilities and seccomp, execs the user process, and then exits. The shim stays as the parent: it holds stdio, reaps the process and reports the exit status. Because processes belong to the shim, restarting containerd does not kill running containers.
+
+</Fragment>
+
+面試官想聽到的是「每一層只做一件事」與「長駐 vs 短命」：kubelet 與 containerd 長駐、shim 每個 Pod 長駐、runc 短命。
+
+**Visual:** [Runtime stack](#architecture)、[Container creation lifecycle](#container-creation-lifecycle)
+
+**Follow-ups:** 為什麼要有 shim？（解耦 daemon 生命週期、sub-reaper、保留 stdio）· 換成 Kata / gVisor 時哪一層改變？（shim 與 runtime engine，經由 RuntimeClass 選擇 handler）· dockershim 移除後改變了什麼？
+
+**Common mistakes:** 說 kubelet 直接呼叫 runc；說 containerd 是容器的 parent process。
+
+**Sources:** [CRI](https://kubernetes.io/docs/concepts/architecture/cri/) · containerd `core/runtime/v2/README.md` · containerd `docs/cri/architecture.md`
+
+</Question>
+
+<Question id="linux-005">
+<Fragment slot="answer">
+
+An image is a stack of read-only tar layers addressed by digest. The snapshotter unpacks each layer once, and OverlayFS mounts them as lower directories, with a per-container writable upper directory merged on top. Reads come from the topmost layer that has the file, and lower layers and their page cache are shared across containers. The first write to an existing file triggers copy-up of the whole file into the upper layer, so writing large files in the rootfs is slow and consumes ephemeral storage. Deletes create whiteouts, so they never shrink the image. In practice: keep images small and share base layers, put heavy writes on volumes, and for very large images consider pre-pulling or lazy-pulling snapshotters.
+
+</Fragment>
+
+延伸點：writable layer 算在 `ephemeral-storage`，會觸發 `DiskPressure` 與 eviction；image 大小直接影響 scale-out 時間（例如 Karpenter 新 node 的 Pod ready 時間）。
+
+**Visual:** [OverlayFS layout](#overlayfs-and-image-layers)
+
+**Follow-ups:** 為什麼 `RUN rm` 不會讓 image 變小？· imagefs 與 nodefs 分開有什麼好處？· Pull 一個 20GB 的模型 image 有哪些優化方式？
+
+**Common mistakes:** 以為每個容器都有一份完整 image 複本；把資料庫檔放在 container rootfs。
+
+**Sources:** OCI Image Spec · [Linux OverlayFS docs](https://docs.kernel.org/filesystems/overlayfs.html) · containerd `docs/snapshotters/README.md`
+
+</Question>
+
+<Question id="linux-006">
+<Fragment slot="answer">
+
+They shrink what a compromised process can do. Capabilities split root into discrete privileges, so dropping all and adding back only what is needed — say NET_BIND_SERVICE — removes powerful ones like SYS_ADMIN. Seccomp filters syscalls; the RuntimeDefault profile blocks rarely needed, risky syscalls, but note the kubelet does not apply it by default unless seccompDefault is enabled or the Pod sets it. allowPrivilegeEscalation false sets no_new_privs. User namespaces, GA in 1.36 via hostUsers false, map root inside the container to an unprivileged UID on the host, so even a breakout lands as a nobody user and in-container capabilities are meaningless on the host. Privileged containers bypass all of this and should be limited to system agents.
+
+</Fragment>
+
+這題可以用「縱深防禦」來組織：降低權限（capabilities）、縮小 syscall 攻擊面（seccomp）、限制資源存取（LSM）、改變身分對應（user namespaces）。
+
+**Visual:** [Security table](#capabilities-seccomp-and-user-namespaces)
+
+**Follow-ups:** Pod Security `restricted` 要求哪些設定？· 為什麼 user namespaces 需要 idmap mounts？· CNI / CSI node plugin 為什麼常需要 privileged？
+
+**Common mistakes:** 以為 `runAsNonRoot` 就等於安全；以為 seccomp RuntimeDefault 是預設套用。
+
+**Sources:** [User Namespaces](https://kubernetes.io/docs/concepts/workloads/pods/user-namespaces/) · [Seccomp](https://kubernetes.io/docs/tutorials/security/seccomp/) · [Pod Security Standards](https://kubernetes.io/docs/concepts/security/pod-security-standards/)
+
+</Question>
+
+<Question id="linux-007">
+<Fragment slot="answer">
+
+OCI defines vendor-neutral standards: the image spec — manifests, config and layers — the distribution spec for registries, and the runtime spec, which describes a bundle of config.json plus a root filesystem and the create, start, kill and delete lifecycle; runc is the reference implementation. CRI is Kubernetes' gRPC API between the kubelet and a container runtime, with a runtime service for sandboxes and containers and an image service. containerd is a daemon that implements CRI through its CRI plugin and also manages images, snapshots and tasks; it uses OCI images and launches OCI runtimes through shims. So the kubelet speaks CRI, containerd translates to OCI, and runc talks to the kernel.
+
+</Fragment>
+
+**Visual:** [OCI / CRI table](#oci-cri-and-containerd-internals)
+
+**Follow-ups:** CRI-O 與 containerd 的差異？· Docker build 出的 image 為什麼能在 containerd 上跑？（都是 OCI image）· RuntimeClass 如何對應到 containerd 設定？
+
+**Common mistakes:** 把 CRI 與 OCI 視為同一層；說 Kubernetes 移除 dockershim 後就不能使用 Docker build 的 image。
+
+**Sources:** [CRI](https://kubernetes.io/docs/concepts/architecture/cri/) · [Container Runtimes](https://kubernetes.io/docs/setup/production-environment/container-runtimes/) · OCI Runtime / Image Spec
+
+</Question>
+
+<Question id="linux-008">
+<Fragment slot="answer">
+
+An OOMKilled container is usually limited by its own cgroup, not by the node, so free node memory is irrelevant. The container hit its memory.max. Common reasons: the limit is lower than the real footprint, for example a JVM heap sized near the limit with no headroom for metaspace, thread stacks and direct buffers; tmpfs or emptyDir with medium Memory, or /dev/shm, which is charged to the cgroup and cannot be reclaimed; page cache and kernel memory such as socket buffers, which count toward the cgroup; or a short spike that monitoring at 30-second resolution never shows. Also, on cgroup v2 one oversized worker kills the whole container because of memory.oom.group. I confirm with memory.events, memory.stat and dmesg, which shows "memory cgroup out of memory".
+
+</Fragment>
+
+這題考的是「cgroup 是獨立的記憶體世界」。Node 有空閒記憶體不代表容器的 cgroup 有空間。
+
+**Visual:** [Memory accounting](#memory-accounting-and-the-oom-killer)
+
+**Follow-ups:** 怎麼分辨 container OOM 與 global OOM？· 怎麼為 JVM 設定 heap 與 limit 的比例？· Prometheus 抓不到尖峰時怎麼證明？（`memory.events` 的 `oom_kill` 計數、`container_oom_events_total`）
+
+**Common mistakes:** 只看 node 記憶體；以為 page cache 不算在 cgroup 裡。
+
+**Sources:** [cgroup v2 memory controller](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory) · [Node-pressure Eviction](https://kubernetes.io/docs/concepts/scheduling-eviction/node-pressure-eviction/)
+
+</Question>
+
+<Question id="linux-009">
+<Fragment slot="answer">
+
+cgroup v1 had a separate hierarchy per controller, which made consistent resource accounting hard and left some memory types untracked. cgroup v2 uses a single unified hierarchy, so a process is in exactly one cgroup with all controllers, and it adds better memory accounting including kernel and socket memory, memory.high and memory.min for soft throttling and protection, pressure stall information, safer delegation, and memory.oom.group. Kubernetes features like MemoryQoS, PSI metrics, swap support and user namespaces depend on it. Kubernetes deprecated cgroup v1 in 1.35, and the kubelet's failCgroupV1 now defaults to true, so the kubelet refuses to start on a v1 node unless you explicitly opt out.
+
+</Fragment>
+
+升級檢查重點：node OS 是否預設 cgroup v2（`stat -fc %T /sys/fs/cgroup/` = `cgroup2fs`）、Java / Go / Node.js runtime 是否能正確讀取 v2 的限制（舊版 JVM 只認得 v1）、監控 agent 是否支援 v2 路徑。
+
+**Visual:** [cgroup v2 hierarchy](#cgroup-v2-hierarchy)
+
+**Follow-ups:** 舊版 JVM 在 cgroup v2 上會發生什麼？（看不到限制，用 host 記憶體算 heap）· MemoryQoS 在 v1.37 預設會改變什麼？（beta 開啟，但未設定時不寫 `memory.min` / `memory.high`）
+
+**Common mistakes:** 說 cgroup v1 已在 v1.37 移除（只是 deprecated + 預設拒絕啟動）。
+
+**Sources:** [About cgroup v2](https://kubernetes.io/docs/concepts/architecture/cgroups/) · `pkg/kubelet/apis/config/v1beta1/defaults.go`（`FailCgroupV1`）· KEP-2570 Memory QoS
+
+</Question>
+
+<Question id="linux-010">
+<Fragment slot="answer">
+
+The entrypoint is PID 1 in its PID namespace, and the kernel treats namespace init specially: signals without an installed handler are not delivered with their default action, so if the app does not handle SIGTERM, the kubelet's graceful stop is ignored. After terminationGracePeriodSeconds, 30 by default, it gets SIGKILL and exits 137, dropping in-flight requests. A shell-form entrypoint makes sh PID 1, and sh does not forward signals to the child. PID 1 also inherits orphaned processes and must reap them, or zombies pile up until pids.max is reached. The fixes are exec-form entrypoints or exec in scripts, proper SIGTERM handling, a tiny init like tini, and a preStop hook to cover endpoint propagation delay.
+
+</Fragment>
+
+這題常與 [Ch.13 Reliability](/k8s-handbook/chapters/13-reliability-lifecycle/) 的 graceful termination 一起考：SIGTERM 與 endpoint 移除是平行發生的，所以還需要 `preStop` 延遲。
+
+**Visual:** [PID 1 section](#pid-1-signals-and-zombies)
+
+**Follow-ups:** 為什麼 rollout 時每個 Pod 都剛好花 30 秒才結束？· `shareProcessNamespace: true` 時 PID 1 是誰？（pause container，會負責 reaping）
+
+**Common mistakes:** 以為 Kubernetes 會直接 SIGKILL；以為 shell 會自動轉送 signal。
+
+**Sources:** [Pod termination](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-termination) · [pid_namespaces(7)](https://man7.org/linux/man-pages/man7/pid_namespaces.7.html)
+
+</Question>
+
+## Common Misconceptions
+
+| 錯誤說法                                     | 正確理解                                                        |
+| -------------------------------------------- | --------------------------------------------------------------- |
+| Container 是輕量 VM                          | 是共用 kernel 的 process，透過 namespaces / cgroups 隔離        |
+| CPU request 是保留給該容器、別人不能用的 CPU | 是競爭時的相對權重；閒置 CPU 可被任何人使用                     |
+| CPU 使用率低就不會被 throttle                | Quota 以 100ms period 計算，burst 會在短時間內用完              |
+| Memory request 會在 kernel 中保障記憶體      | 預設不會；只影響排程、`oom_score_adj` 與 eviction 排序          |
+| OOMKilled 與 Evicted 是同一件事              | 前者是 kernel 殺容器並原地重啟；後者是 kubelet 移除整個 Pod     |
+| Node 有空閒記憶體就不會 OOMKilled            | 容器受自己 cgroup 的 `memory.max` 限制                          |
+| kubelet 直接呼叫 runc                        | kubelet → CRI → containerd → shim → runc                        |
+| containerd 重啟會殺掉所有容器                | Shim 是容器的 parent，容器繼續運行                              |
+| `RUN rm` 可以讓 image 變小                   | 只是在上層加 whiteout，下層資料仍存在                           |
+| cgroup v1 在 v1.37 已被移除                  | v1.35 起 deprecated，`failCgroupV1` 預設 `true`，但仍可明確關閉 |
+
+## References
+
+- Docs: [About cgroup v2](https://kubernetes.io/docs/concepts/architecture/cgroups/) · [Resource Management for Pods and Containers](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/) · [Node-pressure Eviction](https://kubernetes.io/docs/concepts/scheduling-eviction/node-pressure-eviction/) · [User Namespaces](https://kubernetes.io/docs/concepts/workloads/pods/user-namespaces/) · [CRI](https://kubernetes.io/docs/concepts/architecture/cri/) · [Container Runtimes](https://kubernetes.io/docs/setup/production-environment/container-runtimes/)
+- Source (v1.37.3): `pkg/kubelet/cm/helpers_linux.go`（CPU shares / quota）、`pkg/kubelet/cm/cgroup_manager_linux.go`（`getCPUWeight`）、`pkg/kubelet/kuberuntime/kuberuntime_container_linux.go`（MemoryQoS、`memory.oom.group`）、`pkg/kubelet/kubelet.go`（`singleProcessOOMKill` 預設）、`pkg/kubelet/qos/policy.go`（`oom_score_adj`）、`pkg/kubelet/apis/config/v1beta1/defaults.go`（`FailCgroupV1`）、`pkg/features/kube_features.go`
+- containerd v2.4.3: `core/runtime/v2/README.md`（shim、grouping、sub-reaper）、`docs/cri/architecture.md`、`docs/snapshotters/`、`docs/user-namespaces/README.md`
+- Kernel: [cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html) · [CFS bandwidth control](https://docs.kernel.org/scheduler/sched-bwc.html) · [OverlayFS](https://docs.kernel.org/filesystems/overlayfs.html) · man pages `namespaces(7)`、`pid_namespaces(7)`、`capabilities(7)`
+- KEPs: KEP-2570 Memory QoS · KEP-127 User namespaces · KEP-4033 Discover cgroup driver from CRI
+- Specs: OCI Runtime Spec · OCI Image Spec · OCI Distribution Spec

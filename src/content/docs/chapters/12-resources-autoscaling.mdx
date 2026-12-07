@@ -1,0 +1,596 @@
+---
+title: 12 · Resources and Autoscaling
+description: Requests and limits as a scheduling contract, QoS classes, node allocatable, ResourceQuota and LimitRange, the HPA control algorithm, Utilization versus AverageValue, stabilization and tolerance, VPA and in-place resize, Cluster Autoscaler, Karpenter and consolidation, PodDisruptionBudget, capacity planning, fragmentation, and how scheduling and autoscaling interact.
+---
+
+import Question from '../../../components/Question.astro';
+import { Steps } from '@astrojs/starlight/components';
+
+## Learning Objectives
+
+這章把 requests / limits 從「cgroup 參數」（[Ch.07](/k8s-handbook/chapters/07-linux-runtime/#cpu-requests-limits-and-throttling)）提升到「**整個叢集的容量契約**」：scheduler、HPA、VPA、Cluster Autoscaler、Karpenter 全都以 requests 為基礎做決策。面試會考：
+
+- Requests 與 limits 各被誰使用：scheduler 只看 requests、kernel 執行 limits、HPA 的 Utilization 以 requests 為分母。
+- QoS classes 的判定規則與它在 eviction、OOM 中的作用；node allocatable 怎麼算。
+- ResourceQuota 與 LimitRange 在 admission 階段的行為。
+- HPA 控制演算法：公式、tolerance、missing metrics 與 not-ready Pods 的保守處理、stabilization window、多個 metrics 取最大值。
+- VPA 與 in-place resize（v1.35 GA）的關係；為什麼 HPA 與 VPA 不應同時以 CPU 控制同一個 workload。
+- Cluster Autoscaler 與 Karpenter 的模型差異、consolidation、PDB 如何阻擋縮容。
+- 容量規劃、資源碎片化，以及 **scheduling 與 autoscaling 如何互相影響**。
+
+## Mental Model
+
+> **Requests 是預約，limits 是天花板，實際使用量是現實。** Scheduler 與所有 autoscaler 都只看「預約」；kernel 只執行「天花板」；只有 metrics 看得到「現實」。大多數容量事故，都是這三者之間的落差。
+
+| 數值       | 誰使用                                        | 用途                                                                                                                    |
+| ---------- | --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `requests` | kube-scheduler、Cluster Autoscaler、Karpenter | 能不能排上 node、需不需要新 node（**完全不看實際使用量**）                                                              |
+| `requests` | kubelet / kernel                              | CPU `cpu.weight`（競爭時的比例）、QoS class、eviction 排序                                                              |
+| `requests` | HPA（`Utilization` target）                   | 使用率的**分母**：`usage / request`                                                                                     |
+| `limits`   | kernel（cgroup）                              | CPU throttle、memory OOM kill（[Ch.07](/k8s-handbook/chapters/07-linux-runtime/#memory-accounting-and-the-oom-killer)） |
+| 實際使用量 | metrics-server → HPA / VPA                    | HPA 擴縮、VPA 推薦值                                                                                                    |
+
+三種落差：
+
+- **Requests 過高**（over-request）：node 「排滿」但實際很閒 → 浪費、autoscaler 不必要地加 node。
+- **Requests 過低**（under-request）：node 實際過載 → 延遲、memory pressure eviction、OOM。
+- **Limits 過低**：CPU throttle（[CPU throttling](/k8s-handbook/troubleshooting/linux-runtime/#cpu-throttling)）、OOMKilled（[OOMKilled](/k8s-handbook/troubleshooting/linux-runtime/#oomkilled)）。
+
+## Architecture
+
+```mermaid
+flowchart LR
+  accTitle: Autoscaling control loops and the signals they read
+  accDescr: The kubelet on each node exposes resource usage through cAdvisor and the resource metrics endpoint. metrics-server scrapes the kubelets and serves the metrics.k8s.io API through kube-apiserver. The HPA controller in kube-controller-manager reads metrics and changes the replica count through the scale subresource. The VPA recommender reads metrics and writes recommendations, and the VPA updater evicts or resizes Pods. The scheduler places Pods using requests. When Pods are unschedulable, Cluster Autoscaler or Karpenter, which watch pending Pods through kube-apiserver, call the cloud provider API to add nodes, and remove underused nodes by draining them through the Eviction API, which respects PodDisruptionBudgets.
+  kubelet["kubelet<br/>cAdvisor / resource metrics"]:::node
+  ms["metrics-server"]:::cp -->|"scrape HTTPS"| kubelet
+  api["kube-apiserver<br/>metrics.k8s.io, scale,<br/>eviction subresources"]:::cp
+  ms -. "aggregated API" .-> api
+  hpa["HPA controller<br/>(KCM, every 15s)"]:::cp -->|"read metrics,<br/>update scale"| api
+  vpa["VPA recommender /<br/>updater (add-on)"]:::cp -->|"recommend,<br/>evict or resize"| api
+  sched["kube-scheduler<br/>(requests only)"]:::cp -. "watch Pending" .-> api
+  ca["Cluster Autoscaler /<br/>Karpenter (add-on)"]:::cp -. "watch unschedulable Pods,<br/>nodes" .-> api
+  ca -->|"create / delete<br/>instances"| cloud["Cloud provider API"]:::ext
+  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
+  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
+  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
+```
+
+| 控制迴圈           | 位置                     | 輸入                                        | 輸出                                      | 時間尺度               |
+| ------------------ | ------------------------ | ------------------------------------------- | ----------------------------------------- | ---------------------- |
+| HPA                | kube-controller-manager  | metrics API（resource / custom / external） | `scale` subresource 的 replicas           | 每 15 秒（預設）       |
+| VPA                | Add-on（CRD + 3 個元件） | 歷史使用量                                  | Pod requests（新 Pod 或 in-place resize） | 分鐘到小時             |
+| Scheduler          | kube-scheduler           | Pending Pods、node allocatable、requests    | Pod → node 綁定                           | 毫秒到秒               |
+| Cluster Autoscaler | Add-on                   | Unschedulable Pods、node 使用率（requests） | node group 的目標大小                     | 秒到分鐘（含開機時間） |
+| Karpenter          | Add-on                   | Unschedulable Pods、NodePool 限制           | 直接建立 / 刪除 instances（NodeClaim）    | 秒到分鐘               |
+
+HPA 是 Kubernetes 核心的一部分；**VPA、Cluster Autoscaler、Karpenter 都是另外安裝的元件**（VPA 以 CRD `autoscaling.k8s.io/v1` 提供，`concepts/workloads/autoscaling/vertical-pod-autoscale.md`）。它們之間沒有直接溝通，全部透過 API 物件與 Pod 狀態間接互動，這正是 [交互問題](#scheduling-and-autoscaling-interactions) 的來源。
+
+## Internal Mechanism
+
+### Requests and limits as a contract
+
+- **Scheduler 只看 requests**：[NodeResourcesFit](/k8s-handbook/chapters/04-scheduler/#resource-requests-and-noderesourcesfit) 比較 allocatable − 已排程 Pods 的 requests 總和。實際 CPU 10% 的 node 也可能因 requests 滿了而拒絕新 Pod。
+- **Effective requests**：Pod 的有效 request = max(所有 app containers 的總和 + sidecars, 最大的 init container) + Pod `overhead`。
+- **Pod-level resources**（`PodLevelResources`，v1.34 beta 預設啟用）：可以在 Pod 層級設定 requests / limits，讓多個 containers 共用一個預算；`InPlacePodLevelResourcesVerticalScaling` 在 v1.36 進入 beta。
+- **Limits 由 kernel 執行**：CPU limit → CFS bandwidth throttle；memory limit → 超過時 OOM kill。兩者的 cgroup 機制見 [Ch.07](/k8s-handbook/chapters/07-linux-runtime/#cpu-requests-limits-and-throttling)。
+- **只設 limit 時**：Kubernetes 把 request 設成與 limit 相同（admission 時補值）。
+
+:::note[CPU limits 的爭論]
+很多團隊對延遲敏感的服務**不設 CPU limit**，只設合理的 CPU request：request 已經保證競爭時的比例，limit 只會在 CPU 有空時也造成 throttle。Memory 則相反，**建議設 memory limit = request**，因為 memory 無法被「壓縮」，超用只會在 node 層級造成 eviction 或不可預期的 OOM。這是實務取捨，不是 API 規則。
+:::
+
+### QoS classes
+
+QoS class 在 Pod 建立時依 requests / limits 推導，寫在 `status.qosClass`，**之後不會改變**（in-place resize 也必須遵守原本 QoS class 的規則）：
+
+| QoS class    | 條件                                                                     | OOM `oom_score_adj`          | Eviction 順序             |
+| ------------ | ------------------------------------------------------------------------ | ---------------------------- | ------------------------- |
+| `Guaranteed` | **每個** container 都設定 CPU 與 memory 的 request = limit               | −997                         | 最後                      |
+| `Burstable`  | 不符合 Guaranteed，但至少一個 container 有 CPU 或 memory request / limit | 依 request 比例計算（2–999） | 中間；超過 request 的優先 |
+| `BestEffort` | 沒有任何 container 設定 requests 或 limits                               | 1000                         | 最先                      |
+
+依 upstream 文件，資源壓力下 kubelet 先驅逐 `BestEffort`，再來 `Burstable`，最後 `Guaranteed`；而且因壓力造成的驅逐，**只有使用量超過 request 的 Pods** 會成為候選（`concepts/workloads/pods/pod-qos.md`）。詳細排序（是否超過 request → priority → 相對使用量）見 [Ch.06 Eviction manager](/k8s-handbook/chapters/06-kubelet/#eviction-manager-and-resource-pressure)。
+
+QoS 還影響：CPU Manager `static` policy 只給 **Guaranteed + 整數 CPU** 的 containers 獨佔核心（[Ch.15](/k8s-handbook/chapters/15-specialized-infra/#numa-and-topology-awareness)）。
+
+### Node allocatable
+
+```text
+Allocatable = Capacity − kubeReserved − systemReserved − hard eviction thresholds
+```
+
+kubelet 以這個公式計算 allocatable 並寫入 `node.status.allocatable`（`tasks/administer-cluster/reserve-compute-resources.md`）。
+
+| 項目               | 用途                                                  | 未設定時                                  |
+| ------------------ | ----------------------------------------------------- | ----------------------------------------- |
+| `kubeReserved`     | kubelet、container runtime 等 Kubernetes 系統 daemons | 0（託管服務通常依 instance 大小自動設定） |
+| `systemReserved`   | OS daemons（sshd、systemd、journald…）                | 0                                         |
+| Eviction threshold | 讓 kubelet 有空間在 kernel OOM 之前先驅逐 Pods        | `memory.available<100Mi` 等預設值         |
+
+- Allocatable 是 scheduler 的**容量上限**；`kubepods` cgroup 預設依 allocatable 限制所有 Pods 的總量（`enforceNodeAllocatable: [pods]`）。
+- 要真正保護 kubelet / OS，還需把 `kube-reserved` / `system-reserved` 加到 `enforceNodeAllocatable` 並指定對應 cgroup；否則 reserved 只是「不排 Pod」，不是「強制保留」。
+- **DaemonSets 吃掉 allocatable**：每個 node 的 CNI、log agent、監控 agent 的 requests 先被扣掉。小 instance 上 DaemonSet 的占比可能高達 10–20%，這是 [Insufficient resources](/k8s-handbook/troubleshooting/scheduling-capacity/#insufficient-resources) 的常見成因。
+
+### ResourceQuota and LimitRange
+
+兩者都在 **admission** 階段作用，不影響已執行的 Pods：
+
+| 物件            | 層級      | 作用                                                                                                                                                                             |
+| --------------- | --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ResourceQuota` | Namespace | 限制 namespace 內**總量**（requests / limits 總和、物件數量、PVC 容量、依 StorageClass…）；可用 scopes（`BestEffort`、`NotBestEffort`、`Terminating`、`PriorityClass`…）縮小範圍 |
+| `LimitRange`    | Namespace | 限制**單一** Pod / container 的 min / max、`maxLimitRequestRatio`；並**補上預設的 request / limit**                                                                              |
+
+關鍵行為（`concepts/policy/resource-quotas.md`、`concepts/policy/limit-range.md`）：
+
+- Namespace 有 `cpu` / `memory` 的 quota 時，**Pod 必須指定對應的 requests 或 limits**，否則可能被拒絕。常見組合：LimitRange 補預設值，ResourceQuota 才能計算。
+- 超過 quota 時請求被拒絕（HTTP 403 Forbidden），錯誤訊息說明超過哪個限制。對 Deployment 而言，**被拒絕的是 ReplicaSet controller 建立 Pod 的請求**，所以你看到的是 Deployment replicas 不足、ReplicaSet events 有 `FailedCreate`，而不是 `kubectl apply` 失敗。
+- LimitRange 驗證**只在 admission 時**執行，不會回頭檢查執行中的 Pods；它也**不檢查**自己補上的預設值是否一致（例如預設 limit 小於使用者指定的 request，Pod 會被拒絕）。
+
+### HPA control algorithm
+
+HPA controller 每個 sync period（`--horizontal-pod-autoscaler-sync-period`，預設 **15 秒**）對每個 HPA 執行：
+
+```text
+desiredReplicas = ceil( currentReplicas × currentMetricValue / desiredMetricValue )
+```
+
+```mermaid
+flowchart TB
+  accTitle: One HPA reconciliation for one metric
+  accDescr: The HPA controller fetches metrics for the target's Pods. Pods being deleted and failed Pods are ignored. Pods with missing metrics, and for CPU, Pods not yet ready, are set aside. A base ratio is computed from the remaining Pods. If any Pods were set aside, the average is recomputed conservatively, assuming missing Pods use 100 percent of target when scaling down and 0 percent when scaling up, and not-ready Pods use 0 percent. If the new ratio reverses direction or is within tolerance, no scaling happens. Otherwise the desired replicas are computed. With several metrics, the largest result wins. Behavior policies and the stabilization window then limit the change before the scale subresource is updated.
+  fetch["Fetch metrics for target Pods"]:::cp --> filter["Ignore deleting and failed Pods<br/>set aside: missing metrics,<br/>CPU not-yet-ready"]:::cp
+  filter --> ratio["ratio = current / desired<br/>(remaining Pods)"]:::cp
+  ratio --> conservative["Recompute conservatively:<br/>missing = 100% on scale down, 0% on scale up<br/>not-ready = 0%"]:::cp
+  conservative --> tol{"Within tolerance<br/>or direction reversed?"}
+  tol -- yes --> none["No change"]:::ext
+  tol -- no --> desired["desired = ceil(current × ratio)"]:::cp
+  desired --> max["Multiple metrics:<br/>take the largest"]:::cp
+  max --> behavior["Apply behavior policies<br/>+ stabilization window"]:::cp
+  behavior --> scale["Update scale subresource"]:::cp
+  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
+  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
+```
+
+逐步重點（`concepts/workloads/autoscaling/horizontal-pod-autoscale.md`）：
+
+- **Tolerance**：ratio 在 1.0 ± tolerance 內就不動作，預設 **0.1**（10%），可用 `--horizontal-pod-autoscaler-tolerance` 設定全叢集預設值。**v1.37 起 `HPAConfigurableTolerance` GA**：每個 HPA 可在 `behavior.scaleUp.tolerance` / `behavior.scaleDown.tolerance` 分別設定，例如對大型 workload 把 scale-up tolerance 調到 5%。
+- **被排除的 Pods**：有 deletion timestamp 的 Pods 與 failed Pods 不計；缺少 metrics 的 Pods 先放一邊；以 CPU 擴縮時，**尚未 ready**（或最近一次 metric 取樣早於 ready）的 Pods 也先放一邊。
+- **保守重算**：有缺 metrics 的 Pods 時，縮容方向假設它們使用目標值的 100%、擴容方向假設 0%；有 not-ready Pods 且原本要擴容時，假設它們使用 0%。重算後若方向反轉或落在 tolerance 內，就不擴縮。效果是**抑制擴縮幅度**，避免剛啟動的 Pods 把使用率「拉高」造成連鎖擴容。
+- **CPU 初始化**：`--horizontal-pod-autoscaler-cpu-initialization-period`（預設 5 分鐘）與 `--horizontal-pod-autoscaler-initial-readiness-delay`（預設 30 秒）決定哪些 CPU 樣本會被忽略。啟動很耗 CPU 的應用（JVM）應讓 readiness 準確反映啟動完成。
+- **多個 metrics**：每個 metric 各算一個 desiredReplicas，取**最大值**。若有 metric 取不到且其他 metrics 建議縮容，**本次不縮容**；但仍可依其他 metrics 擴容。
+- **Status 顯示原始值**：HPA status 回報的是未經保守調整的原始平均值，所以你可能看到「使用率 85%，目標 60%」但 HPA 沒有擴容（被 not-ready Pods 抑制）。
+
+### Utilization versus AverageValue
+
+| Target 類型    | 適用 metric                        | 計算                                                   | 注意                                                                                              |
+| -------------- | ---------------------------------- | ------------------------------------------------------ | ------------------------------------------------------------------------------------------------- |
+| `Utilization`  | Resource（CPU / memory）           | 每個 Pod 的 `usage / request` 取平均，與目標百分比比較 | **分母是 request**：沒有 request 的 container 讓 utilization 無法計算；request 改變會改變擴縮行為 |
+| `AverageValue` | Resource、Pods（custom）、External | 總量 / Pod 數，與目標絕對值比較                        | 與 requests 無關；適合 QPS、queue depth per Pod                                                   |
+| `Value`        | Object、External                   | 單一數值直接比較                                       | 例如整個 queue 的長度、某個 Ingress 的 RPS                                                        |
+
+`Utilization` 的陷阱：
+
+- **Sidecar 沒有 CPU request**：Pod utilization 是所有 containers 的總和，若被注入的 sidecar 沒有 request，HPA 無法計算（`FailedGetResourceMetric`，[HPA unexpected behavior](/k8s-handbook/troubleshooting/scheduling-capacity/#hpa-unexpected-behavior)）。`ContainerResource` metric 類型可以只看指定 container。
+- **調高 request 會讓 HPA 縮容**：同樣的實際使用量，request 從 500m 調到 1000m，utilization 減半。VPA 調整 requests 時就會出現這種耦合。
+- **Memory 不適合當 HPA 主要指標**：多數 runtime（JVM、Go）不會在負載下降時把 memory 還給 OS，擴容後 utilization 不降，HPA 無法縮容。
+
+### HPA behavior and stabilization
+
+未設定 `behavior` 時的預設值：
+
+| 方向       | Stabilization window                                                | Policies                                                           |
+| ---------- | ------------------------------------------------------------------- | ------------------------------------------------------------------ |
+| Scale up   | **0 秒**（立即）                                                    | 每 15 秒最多 +100% **或** +4 Pods，取較大者（`selectPolicy: Max`） |
+| Scale down | **300 秒**（`--horizontal-pod-autoscaler-downscale-stabilization`） | 每 15 秒最多 −100%（即可直接降到 `minReplicas`）                   |
+
+**Stabilization window 的語意**：縮容時，HPA 取過去 window 內所有建議值的**最大值**作為目標。所以負載短暫下降不會立即縮容，必須持續低 5 分鐘。擴容時（若設定了 window）取最小值。這是避免 **flapping** 的主要機制。
+
+**Scale to zero**（`HPAScaleToZero`，**v1.37 beta 預設啟用**）：`minReplicas: 0` 只支援 Object 或 External metrics，因為 0 個 Pod 時沒有 per-Pod resource metrics 可以觀察；HPA 停在 0 時會設定 `ScaledToZero` condition。
+
+### VPA and in-place resize
+
+VPA 由三個元件組成（`concepts/workloads/autoscaling/vertical-pod-autoscale.md`）：
+
+- **Recommender**：分析目前與歷史的 CPU / memory 使用量，產生推薦值（lower bound、target、upper bound），寫入 VPA 物件的 `status.recommendation`。
+- **Updater**：比較執行中 Pods 的 requests 與推薦值，差距超過門檻時**驅逐** Pods（重建時套用新值）或**就地調整**（叢集支援 in-place resize 時）。Updater 會尊重 PDB。
+- **Admission controller**（webhook）：在 Pod 建立時把 requests 改成推薦值。
+
+**In-place Pod resize**（`InPlacePodVerticalScaling`，**v1.35 GA**）：透過 Pod 的 `resize` subresource 修改 container 的 requests / limits，不重建 Pod（`tasks/configure-pod-container/resize-container-resources.md`）。
+
+- `resizePolicy` 決定每種資源是否需要重啟 container：`NotRequired`（預設）或 `RestartContainer`（例如 JVM 的 heap 在啟動時決定，改 memory 需要重啟才有意義）。
+- Kubelet 無法立即滿足時設 `PodResizePending` condition：`Infeasible`（這台 node 永遠放不下）或 `Deferred`（暫時放不下，會重試；啟用 `InPlacePodVerticalScalingSchedulerPreemption` 時 scheduler 可以為它搶占）。已接受時為 `PodResizeInProgress`。
+- 限制：不能改變 QoS class；降低 memory limit 只是盡力避免 OOM；Windows、使用 static CPU / Memory Manager 的 Pods、使用 swap 的 Pods 有額外限制。
+- 有進行中或待處理的 resize 時，scheduler 以「期望值、已分配值、實際值」的**最大值**計算該 Pod 的 requests。
+
+:::caution[HPA 與 VPA 不要同時控制同一個 CPU 指標]
+HPA 以 `usage / request` 擴縮；VPA 依 usage 調整 request。兩者同時以 CPU 控制同一個 workload 時，VPA 提高 request → utilization 下降 → HPA 縮容 → 每個 Pod usage 上升 → VPA 再提高 request……形成互相干擾的迴圈。常見做法：HPA 用 custom / external metrics（QPS、queue depth），VPA 管 requests；或 VPA 只用 `Initial` / 推薦模式提供 rightsizing 建議。
+:::
+
+### Cluster Autoscaler
+
+Cluster Autoscaler（CA）以 **node group**（例如 AWS Auto Scaling Group、GCP MIG）為單位調整 node 數量。以下行為來自 CA 專案文件，本 repo 未鏡像其原始碼（**未驗證**）：
+
+- **Scale up**：發現 `PodScheduled=False, reason=Unschedulable` 的 Pods 後，以 scheduler 的邏輯**模擬**「如果某個 node group 多一台 node，這些 Pods 能不能排上」，選出能讓 Pods 排上的 node group（由 expander 策略決定：`least-waste`、`priority`、`random` 等），再提高該 group 的目標大小。無法透過任何 node group 解決時，Pod 上會出現 `NotTriggerScaleUp` event。
+- **Scale down**：node 的 requests 使用率低於門檻（預設 50%）持續一段時間（預設 10 分鐘），且上面的 Pods 都能移到其他 node 時，CA 透過 Eviction API drain 並刪除該 node。
+- **阻擋縮容的因素**：PDB 不允許驅逐、Pod 使用 local storage、沒有 controller 管理的 Pod、帶 `cluster-autoscaler.kubernetes.io/safe-to-evict: "false"` annotation 的 Pod，以及（預設）`kube-system` 中沒有 PDB 的 Pods。
+- **限制**：同一 node group 的所有 node 必須是相同（或相容）規格，CA 才能正確模擬；要支援多種 instance type 就要建立多個 node group。
+
+### Karpenter
+
+Karpenter 不使用固定的 node group，而是針對 pending Pods **直接選擇 instance 並建立 node**。以下來自 Karpenter 專案文件，本 repo 未鏡像（**未驗證**）：
+
+- **API**：`NodePool`（限制：允許的 instance 類型、zones、capacity type、taints、總資源上限、disruption 設定）、雲端專屬的 node class（AWS 為 `EC2NodeClass`：AMI、subnets、security groups）、`NodeClaim`（每台要建立的 node）。
+- **Provisioning**：把一批 pending Pods 的 requests、node selectors、affinity、topology spread、tolerations 合併計算，從允許的 instance types 中挑出符合且成本較低的組合，直接呼叫雲端 API 建立。
+- **Disruption / consolidation**：`consolidationPolicy: WhenEmpty` 只回收空的 node；`WhenEmptyOrUnderutilized` 也會在 Pods 可以搬到其他 node（或換成更便宜的 node）時主動替換。另有因 drift（設定改變）與 expiration 造成的替換。NodePool 的 disruption budgets 限制同時被中斷的 node 數；Pod 上的 `karpenter.sh/do-not-disrupt: "true"` annotation 阻止其 node 被自願性中斷。
+- **與 CA 的差異**：CA 問「哪個 node group 加一台能解決？」；Karpenter 問「什麼樣的 node 能最便宜地裝下這批 Pods？」。
+
+### PodDisruptionBudget
+
+PDB 限制**自願性中斷**（voluntary disruptions）同時能讓多少 Pods 不可用：
+
+- 只對 **Eviction API** 生效：`kubectl drain`、CA / Karpenter 縮容、VPA updater 都透過它。**kubelet 的 node-pressure eviction 不看 PDB**，直接刪除 Pod 或 `kubectl delete pod` 也不看。
+- `minAvailable` 或 `maxUnavailable`（整數或百分比）；Eviction API 違反 PDB 時回傳 **429 Too Many Requests**，呼叫端（drain）會重試。
+- **Unhealthy Pod eviction policy**：`IfHealthyBudget`（預設）只在 PDB 目前有餘裕時才允許驅逐 running 但不 healthy 的 Pods；`AlwaysAllow` 總是允許驅逐不 healthy 的 Pods。Upstream 建議設 `AlwaysAllow`，避免 CrashLoop 的 Pods 卡住 drain（`concepts/workloads/pods/disruptions.md`，[PDB blocking drain](/k8s-handbook/troubleshooting/lifecycle-infra/#pdb-blocking-drain)）。
+- 常見錯誤：`minAvailable` 等於 replicas（永遠無法驅逐任何 Pod）、單一 replica 的 Deployment 搭配 `minAvailable: 1`。
+
+### Capacity planning and fragmentation
+
+**容量規劃的三個數字**：
+
+| 指標                         | 計算                       | 意義                                                |
+| ---------------------------- | -------------------------- | --------------------------------------------------- |
+| Request 使用率（allocation） | Σ requests / Σ allocatable | 排程角度的「滿」；CA / Karpenter 依此決策           |
+| 實際使用率                   | Σ usage / Σ allocatable    | 真正的負載                                          |
+| Request 效率                 | Σ usage / Σ requests       | requests 設得準不準；長期低於 50% 代表 over-request |
+
+**資源碎片化**：叢集總剩餘資源足夠，但**沒有任何單一 node** 放得下某個 Pod。
+
+```text
+# 模擬 (simulated) — 3 台 node，每台 allocatable 4 CPU
+node-a: 已預約 2.5 CPU → 剩 1.5
+node-b: 已預約 2.6 CPU → 剩 1.4
+node-c: 已預約 2.4 CPU → 剩 1.6
+總剩餘 4.5 CPU，但 request 2 CPU 的 Pod 無法排上任何 node
+```
+
+成因與對策：
+
+- **CPU 與 memory 比例不匹配**：memory-heavy Pods 塞滿 memory、CPU 剩很多（反之亦然）。選擇比例接近 workload 的 instance types，或分開 node pools。
+- **大 Pod 與小 Pod 混排**：`LeastAllocated`（預設，分散）讓每台 node 都剩一點點。對 batch / 成本導向的叢集可考慮 `MostAllocated`，或讓 Karpenter consolidation 重新打包。
+- **DaemonSet 稅**：小 instance 上 DaemonSet 占比高，可用空間被切碎；較大的 instance 通常利用率更好，但故障影響範圍（blast radius）也更大。
+- **Required anti-affinity / topology spread**：硬性限制縮小可用 node 的集合（[Affinity conflicts](/k8s-handbook/troubleshooting/scheduling-capacity/#affinity-conflicts)）。
+
+### Scheduling and autoscaling interactions
+
+Scheduler、HPA、VPA 與 node autoscaler 各自只看自己的輸入，**彼此不協調**。大多數「autoscaling 不如預期」的問題，都發生在它們的交界處：
+
+```mermaid
+sequenceDiagram
+  accTitle: Timeline of a traffic spike handled by HPA and a node autoscaler
+  accDescr: Traffic rises and Pod CPU usage climbs. Within about 15 seconds plus the metrics scrape delay, the HPA increases replicas. The ReplicaSet controller creates Pods. The scheduler places some on existing nodes but marks the rest Unschedulable. The node autoscaler sees the unschedulable Pods and requests new instances from the cloud provider. After the instance boots, the kubelet registers, the CNI and DaemonSets become ready, and the node becomes Ready, often minutes later. The scheduler then places the pending Pods, images are pulled, and the Pods become Ready and start taking traffic. Only then does the HPA's metric fall.
+  autonumber
+  participant H as HPA controller
+  participant R as ReplicaSet controller
+  participant S as kube-scheduler
+  participant C as CA / Karpenter
+  participant N as New node (kubelet)
+  Note over H: metric above target
+  H->>R: scale replicas 10 → 20 (via API)
+  R->>S: 10 new Pods Pending (via API)
+  S->>S: 4 fit, 6 Unschedulable
+  S--)C: PodScheduled=False (watch)
+  C->>N: create instance (cloud API)
+  Note over N: boot, kubelet registers,<br/>CNI and DaemonSets ready
+  N--)S: Node Ready (watch)
+  S->>S: bind remaining 6 Pods
+  Note over N: image pull, startup, readiness
+```
+
+讀這張圖：HPA 的反應在秒級，但**新 node 的就緒時間是分鐘級**（開機、kubelet 註冊、CNI 就緒、image pull、應用啟動）。在這段期間，HPA 看到的 metric 依然很高。
+
+常見交互問題：
+
+| 交互                                      | 發生什麼                                                                  | 對策                                                                                                                                                                                           |
+| ----------------------------------------- | ------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **HPA 擴容 → 等 node**                    | 新 Pods Pending 數分鐘；尖峰期間服務過載                                  | Overprovisioning：低優先權的「佔位」Pods（negative PriorityClass）預留空間，真正的 Pods 搶占它們，node autoscaler 隨後補 node                                                                  |
+| **Requests 不準 → autoscaler 判斷錯誤**   | Requests 過高：加了不必要的 node；過低：node 滿載卻不擴容                 | VPA 推薦值 rightsizing；監控 request 效率                                                                                                                                                      |
+| **Scheduler 限制 → node autoscaler 無解** | Required affinity、zone 限制、PV 拓撲、taints 讓任何新 node 都無法容納    | 看 `NotTriggerScaleUp` / Karpenter events 的原因；放寬硬性限制                                                                                                                                 |
+| **Topology spread + 新 node**             | Spread 依 zone 計算；新 node 只在某些 zone 出現時可能仍違反 `maxSkew`     | 確保 node autoscaler 能在所有 zones 建 node；理解 `nodeTaintsPolicy` / `nodeAffinityPolicy`（[Topology constraints](/k8s-handbook/troubleshooting/scheduling-capacity/#topology-constraints)） |
+| **縮容 ↔ PDB**                            | PDB 太嚴格 → node 永遠 drain 不掉；太鬆 → consolidation 一次中斷太多 Pods | 合理的 `maxUnavailable`、`AlwaysAllow` unhealthy policy、Karpenter disruption budgets                                                                                                          |
+| **Consolidation ↔ HPA 縮容**              | 夜間 HPA 縮容 → Karpenter consolidation 回收 node → 早上擴容又要等 node   | 尖峰前預先擴容（scheduled scaling）、保留 buffer                                                                                                                                               |
+| **HPA ↔ VPA**                             | 兩者都以 CPU 控制同一 workload，互相干擾                                  | 分開指標（見上方 caution）                                                                                                                                                                     |
+| **Preemption ↔ autoscaling**              | 高優先權 Pod 先搶占低優先權 Pods，被搶占的 Pods 再觸發 node 擴容          | 理解 [preemption](/k8s-handbook/chapters/04-scheduler/#preemption) 與 PriorityClass 設計                                                                                                       |
+
+## Component Interactions
+
+| 互動                                    | 介面                                                                                   | 失敗時的表現                                                                             |
+| --------------------------------------- | -------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| metrics-server → kubelet                | HTTPS（resource metrics endpoint）                                                     | metrics-server 掛掉：`kubectl top` 失敗、HPA `FailedGetResourceMetric`，**HPA 停止擴縮** |
+| HPA → metrics API                       | Aggregated API（`metrics.k8s.io`、`custom.metrics.k8s.io`、`external.metrics.k8s.io`） | Adapter 不可用：該 metric 無法計算；若其他 metrics 建議縮容，本輪不縮容                  |
+| HPA → `scale` subresource               | HTTPS                                                                                  | 與其他控制者（GitOps 寫 replicas）衝突 → replicas 來回跳動                               |
+| ReplicaSet controller → API（建立 Pod） | HTTPS + admission                                                                      | ResourceQuota 拒絕 → `FailedCreate` event，replicas 不足                                 |
+| Node autoscaler → 雲端 API              | 雲端 API                                                                               | Quota、容量不足（ICE）、權限 → Pods 長時間 Pending                                       |
+| Node autoscaler → Eviction API          | HTTPS                                                                                  | PDB 拒絕（429）→ node 無法縮容                                                           |
+| VPA updater → Eviction / resize         | HTTPS                                                                                  | 驅逐受 PDB 限制；resize `Infeasible` / `Deferred`                                        |
+
+## Design Trade-offs
+
+| 選擇            | 選項 A                        | 選項 B                                 | 取捨                                                                                                             |
+| --------------- | ----------------------------- | -------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| CPU limit       | 設定 limit                    | 只設 request                           | Limit 提供隔離與可預測性，但造成 throttle；只設 request 延遲較好，但 noisy neighbor 風險較高                     |
+| Memory limit    | limit = request（Guaranteed） | limit > request（Burstable）           | 相等最可預測、不受 node 壓力牽連；Burstable 允許突發，但 node 壓力時先被驅逐                                     |
+| HPA 指標        | CPU Utilization               | QPS / queue depth（custom / external） | CPU 易用但與 request 耦合、反應落後；業務指標更直接，但需要 adapter 與可靠的 metrics pipeline                    |
+| Node autoscaler | Cluster Autoscaler            | Karpenter                              | CA 以 node group 為單位、行為保守、跨雲；Karpenter 動態選 instance、consolidation 積極，代價是更多中斷與雲端耦合 |
+| Instance 大小   | 少量大 instance               | 大量小 instance                        | 大 instance 碎片少、DaemonSet 稅低，但故障影響大；小 instance 隔離好但碎片多                                     |
+| 縮容積極度      | 積極 consolidation            | 保守（WhenEmpty / 長 unneeded time）   | 積極省成本但增加 Pod 中斷；保守穩定但浪費                                                                        |
+| Headroom        | Overprovisioning 佔位 Pods    | 純粹依需求擴容                         | 佔位 Pods 換取尖峰時秒級可用的容量，代價是持續的閒置成本                                                         |
+
+## Failure Modes
+
+| 故障                          | 機制                                                              | 症狀                                                | Troubleshooting                                                                                       |
+| ----------------------------- | ----------------------------------------------------------------- | --------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| Requests 加總超過 allocatable | DaemonSet 稅、request 過大                                        | Pod Pending：`Insufficient cpu`                     | [Insufficient resources](/k8s-handbook/troubleshooting/scheduling-capacity/#insufficient-resources)   |
+| HPA 無法計算 utilization      | Container 缺 request、metrics-server 不可用                       | HPA `<unknown>` / `FailedGetResourceMetric`         | [HPA unexpected behavior](/k8s-handbook/troubleshooting/scheduling-capacity/#hpa-unexpected-behavior) |
+| HPA 不擴容                    | Not-ready Pods 與 missing metrics 的保守計算、tolerance           | Status 顯示超過目標，replicas 不變                  | [HPA unexpected behavior](/k8s-handbook/troubleshooting/scheduling-capacity/#hpa-unexpected-behavior) |
+| HPA flapping                  | Stabilization 太短、指標雜訊大                                    | Replicas 頻繁上下                                   | 調整 `behavior`、tolerance                                                                            |
+| Node autoscaler 不擴容        | 硬性排程限制無法被任何 node 滿足、達到上限、雲端容量不足          | Pending Pods + `NotTriggerScaleUp` 類 event         | [Pod pending](/k8s-handbook/troubleshooting/scheduling-capacity/#pod-pending)                         |
+| Drain / 縮容卡住              | PDB `minAvailable` = replicas、unhealthy Pods + `IfHealthyBudget` | Eviction 一直 429                                   | [PDB blocking drain](/k8s-handbook/troubleshooting/lifecycle-infra/#pdb-blocking-drain)               |
+| Throttle 造成延遲             | CPU limit 太低或 thread 數過多                                    | p99 延遲高但平均 CPU 低                             | [CPU throttling](/k8s-handbook/troubleshooting/linux-runtime/#cpu-throttling)                         |
+| Node memory pressure          | Requests 過低（Burstable 超用）                                   | Evictions、`MemoryPressure` condition               | [Memory pressure](/k8s-handbook/troubleshooting/linux-runtime/#memory-pressure)                       |
+| Quota 拒絕                    | Namespace 總量不足、缺 requests                                   | ReplicaSet `FailedCreate`，Deployment replicas 不足 | `kubectl describe quota`、ReplicaSet events                                                           |
+| 碎片化                        | 總量足夠但無單一 node 放得下                                      | Pending 但叢集平均 allocation 不高                  | 比較每 node 剩餘量與 Pod request                                                                      |
+
+## Troubleshooting
+
+### HPA not scaling as expected
+
+<Steps>
+
+1. `kubectl describe hpa <name>`：看 `Conditions`（`AbleToScale`、`ScalingActive`、`ScalingLimited`）與 events。`ScalingActive=False` 通常是 metrics 取不到；`ScalingLimited=True` 代表碰到 min / max 或 behavior policy。
+2. 確認 metrics pipeline：`kubectl top pods`、`kubectl get apiservice v1beta1.metrics.k8s.io`（custom / external metrics 看對應 adapter 的 APIService）。
+3. `Utilization` target：確認**每個 container**（含被注入的 sidecar）都有對應 request，或改用 `ContainerResource`。
+4. 計算一次：`ceil(currentReplicas × current / target)` 是否落在 tolerance 內？是否有大量 not-ready Pods 讓擴容被抑制？
+5. 縮容慢：預設 300 秒 stabilization window；確認是否有其他 metric 取不到（會阻止縮容）。
+6. Replicas 被改回去：檢查是否有 GitOps（ArgoCD）或 Helm 同時管理 `spec.replicas`。HPA 管理的 workload，manifest 不應寫死 replicas（或讓 GitOps 忽略該欄位）。
+
+</Steps>
+
+```text
+# 模擬 (simulated) — kubectl describe hpa api -n shop（節錄）
+Metrics:                                               ( current / target )
+  resource cpu on pods  (as a percentage of request):  88% (440m) / 60%
+Min replicas:                                          4
+Max replicas:                                          40
+Deployment pods:                                       10 current / 10 desired
+Conditions:
+  Type            Status  Reason            Message
+  ----            ------  ------            -------
+  AbleToScale     True    ReadyForNewScale  recommended size matches current size
+  ScalingActive   True    ValidMetricFound  the HPA was able to successfully calculate a replica count from cpu resource utilization (percentage of request)
+  ScalingLimited  False   DesiredWithinRange  the desired count is within the acceptable range
+```
+
+讀法：88% 超過 60% 目標，但 desired 仍是 10。對照演算法：若剛擴容的 Pods 尚未 ready，它們以 0% 計入重算，平均值被拉低到 tolerance 內或方向反轉，HPA 就不再擴容。Status 的 88% 是**原始值**，不是決策用的值。下一步看 `kubectl get pods` 是否有大量 `0/1 Ready`，以及 readiness probe 是否過慢。
+
+### Pods pending during scale-up
+
+- Pod events 的 `FailedScheduling` 原因說明 scheduler 的觀點（[Ch.04 Troubleshooting](/k8s-handbook/chapters/04-scheduler/#troubleshooting)）。
+- Node autoscaler 的觀點：CA 的 `NotTriggerScaleUp` / `TriggeredScaleUp` events，或 Karpenter 的 NodeClaim 狀態與 controller logs（instance type 不符、zone 限制、NodePool limits、雲端容量不足）。
+- 兩者不一致時（scheduler 說資源不足，autoscaler 說新 node 也放不下），通常是 **Pod 的硬性限制**（selector、affinity、taints、PV zone）讓任何新 node 都不合格。
+
+## Interview Questions
+
+<Question id="res-001">
+<Fragment slot="answer">
+
+Requests are a reservation. The scheduler only compares a node's allocatable resources minus the requests of Pods already on it, never actual usage, so a node at ten percent CPU can still be full. Requests also set the CPU weight under contention, the QoS class, eviction ordering, and they're the denominator for HPA utilization. Cluster Autoscaler and Karpenter decide whether to add nodes from requests too. Limits are a ceiling enforced by the kernel: exceeding the CPU limit means throttling within each scheduling period, and exceeding the memory limit means an OOM kill. If you set only a limit, the request defaults to the limit. The practical consequences: over-requesting wastes capacity and triggers unnecessary scale-ups, under-requesting overloads nodes and causes evictions, and low limits cause throttling or OOMKilled.
+
+</Fragment>
+
+答題核心：**誰看 requests、誰看 limits、誰看實際使用量**。這一句能串起 scheduler、kernel、HPA 與 autoscaler。
+
+**Visual:** [Mental Model table](#mental-model)
+
+**Follow-ups:** 為什麼 CPU 使用率低的 node 會拒絕新 Pod？· 只設 limit 不設 request 會發生什麼？· 你會為延遲敏感服務設 CPU limit 嗎？
+
+**Common mistakes:** 說 scheduler 看實際使用率；說 CPU request 是硬性保留（它是競爭時的權重）。
+
+**Sources:** [Resource Management for Pods and Containers](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/) · [Ch.04 NodeResourcesFit](/k8s-handbook/chapters/04-scheduler/#resource-requests-and-noderesourcesfit) · [Ch.07 CPU](/k8s-handbook/chapters/07-linux-runtime/#cpu-requests-limits-and-throttling)
+
+</Question>
+
+<Question id="res-002">
+<Fragment slot="answer">
+
+Kubernetes derives the QoS class when the Pod is created and never changes it. Guaranteed means every container sets CPU and memory requests equal to limits. BestEffort means no container sets any request or limit. Everything else is Burstable. The class drives two things. First, the kernel OOM score: Guaranteed Pods get a very low oom_score_adj, BestEffort the highest, and Burstable something in between based on its memory request, so when the node runs out of memory before the kubelet reacts, the kernel kills BestEffort first. Second, kubelet eviction under pressure: it considers BestEffort, then Burstable, then Guaranteed, and only Pods using more than their requests are candidates, ordered by priority and then by usage relative to requests. Guaranteed with integer CPUs is also required for exclusive cores with the static CPU manager.
+
+</Fragment>
+
+把**判定規則**和**兩個用途**（OOM score、eviction）講清楚，加分是 CPU Manager static policy。
+
+**Visual:** [QoS classes](#qos-classes)
+
+**Follow-ups:** In-place resize 能把 Burstable 改成 Guaranteed 嗎？（不能）· Guaranteed Pod 會被驅逐嗎？· 為什麼 kernel OOM 有時比 kubelet eviction 先發生？
+
+**Common mistakes:** 說只要有 limit 就是 Guaranteed；說 Guaranteed 永遠不會被殺。
+
+**Sources:** [Pod Quality of Service Classes](https://kubernetes.io/docs/concepts/workloads/pods/pod-qos/) · [Node-pressure Eviction](https://kubernetes.io/docs/concepts/scheduling-eviction/node-pressure-eviction/)
+
+</Question>
+
+<Question id="res-003">
+<Fragment slot="answer">
+
+Every 15 seconds by default, the controller computes desired replicas as current replicas times current metric over target, rounded up. If that ratio is within the tolerance — ten percent by default, and since 1.37 configurable per HPA and per direction — it does nothing. It ignores deleting and failed Pods, and sets aside Pods with missing metrics and, for CPU, Pods that aren't ready yet. If any were set aside, it recomputes conservatively: missing Pods count as 100 percent of target when scaling down and zero when scaling up, and not-ready Pods count as zero. If that reverses the direction or lands within tolerance, it doesn't scale. With several metrics, it takes the largest result, and it won't scale down if any metric is unavailable. Finally, behavior policies and the stabilization window limit the change: by default scale-up is immediate, up to double or plus four Pods per 15 seconds, and scale-down uses the highest recommendation from the last five minutes.
+
+</Fragment>
+
+這題可以深挖。能說出 **保守重算** 與 **status 顯示原始值** 的人很少，是分辨深度的好題。
+
+**Visual:** [HPA algorithm flowchart](#hpa-control-algorithm)、[Behavior defaults](#hpa-behavior-and-stabilization)
+
+**Follow-ups:** 為什麼 HPA 顯示 88% 但不擴容？· 多個 metrics 中一個取不到會怎樣？· 怎麼避免 JVM 啟動時的 CPU 尖峰造成過度擴容？
+
+**Common mistakes:** 忘記 tolerance；以為縮容是立即的；說 HPA 取 metrics 的平均而不是最大值。
+
+**Sources:** [Horizontal Pod Autoscaling — Algorithm details](https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/#algorithm-details) · `pkg/features/kube_features.go`（`HPAConfigurableTolerance`）
+
+</Question>
+
+<Question id="res-004">
+<Fragment slot="answer">
+
+Utilization applies to resource metrics like CPU and memory. For each Pod it computes usage divided by request, averages that, and compares it to a target percentage. The request is the denominator, so every container needs a request — a sidecar without a CPU request makes it uncomputable — and changing requests changes scaling: double the request and utilization halves, so the HPA scales down at the same real load. AverageValue compares the total divided by the number of Pods to an absolute target, like 500 millicores or 100 requests per second per Pod, independent of requests. Value compares one number, like a whole queue's length. I prefer AverageValue on a business metric like QPS or queue depth per Pod for services where CPU doesn't track load, and it's also what lets HPA and VPA coexist without fighting over requests.
+
+</Fragment>
+
+重點是 **分母是 request** 這件事帶來的三個後果：sidecar、VPA 耦合、request 調整影響擴縮。
+
+**Visual:** [Utilization versus AverageValue](#utilization-versus-averagevalue)
+
+**Follow-ups:** `ContainerResource` metric 解決什麼問題？· 為什麼 memory 不適合當 HPA 主要指標？· External metric 怎麼接進 HPA？
+
+**Common mistakes:** 以為 utilization 是對 limit 或 node 容量計算；忽略 sidecar。
+
+**Sources:** [Horizontal Pod Autoscaling](https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/)
+
+</Question>
+
+<Question id="res-005">
+<Fragment slot="answer">
+
+VPA is an add-on with three parts: a recommender that analyzes current and historical CPU and memory usage and writes recommended requests, an updater that applies them by evicting Pods or, now, resizing them in place, and an admission webhook that sets requests on new Pods. In-place resize, GA since 1.35, changes a running container's requests and limits through the Pod's resize subresource. Each resource has a resize policy — NotRequired by default, or RestartContainer for things like a JVM heap set at startup. If the node can't fit it, the kubelet marks the resize pending as Infeasible or Deferred. You can't change the QoS class, and decreasing memory is best-effort. The main pitfall is running VPA and HPA on the same CPU metric: VPA raises requests, utilization drops, HPA scales in, per-Pod usage rises, and VPA raises requests again. Separate them — HPA on a custom metric, or VPA in recommendation mode.
+
+</Fragment>
+
+把 **VPA 三元件** + **in-place resize（v1.35 GA）** + **HPA/VPA 衝突** 串成一個答案。
+
+**Visual:** [VPA and in-place resize](#vpa-and-in-place-resize)
+
+**Follow-ups:** `Deferred` 的 resize 會怎麼被處理？· 為什麼 JVM 改 memory 要用 `RestartContainer`？· VPA 驅逐 Pods 時會尊重 PDB 嗎？
+
+**Common mistakes:** 說 VPA 是 Kubernetes 核心元件；說 in-place resize 可以改 QoS class。
+
+**Sources:** [Vertical Pod Autoscaling](https://kubernetes.io/docs/concepts/workloads/autoscaling/vertical-pod-autoscale/) · [Resize CPU and Memory Resources assigned to Containers](https://kubernetes.io/docs/tasks/configure-pod-container/resize-container-resources/) · `pkg/features/kube_features.go`（`InPlacePodVerticalScaling`）
+
+</Question>
+
+<Question id="res-006">
+<Fragment slot="answer">
+
+Cluster Autoscaler works with node groups like Auto Scaling Groups. When it sees unschedulable Pods, it simulates the scheduler to find a node group where one more node would let them schedule, picks one with an expander strategy, and raises that group's size. It removes nodes whose requested utilization stays below a threshold when their Pods can move elsewhere. Because it simulates per group, each group needs uniform instance shapes, so diversity means many groups. Karpenter skips node groups: it batches pending Pods, combines their requests, selectors, affinity, spread and tolerations, and picks the cheapest instance types allowed by a NodePool, creating machines directly. It also consolidates actively, removing empty nodes or replacing underused or expensive ones, limited by disruption budgets and do-not-disrupt annotations. Both use the Eviction API, so PDBs apply. CA is conservative and portable; Karpenter is faster, more cost-efficient, and more disruptive.
+
+</Fragment>
+
+一句話對比：**CA 問「哪個 node group 加一台能解決」；Karpenter 問「什麼 node 能最便宜地裝下這批 Pods」**。
+
+**Visual:** [Cluster Autoscaler](#cluster-autoscaler)、[Karpenter](#karpenter)
+
+**Follow-ups:** 什麼會阻止 CA 縮容一台 node？· Karpenter consolidation 為什麼會造成更多 Pod 中斷？· Spot instance 中斷怎麼處理？
+
+**Common mistakes:** 說 CA 看實際 CPU 使用率決定擴容（看的是 unschedulable Pods）；說 Karpenter 不受 PDB 限制。
+
+**Sources:** [Node Autoscaling](https://kubernetes.io/docs/concepts/cluster-administration/node-autoscaling/) · Cluster Autoscaler FAQ · Karpenter docs（未鏡像，行為未於本 repo 驗證）
+
+</Question>
+
+<Question id="res-007">
+<Fragment slot="answer">
+
+A PDB limits how many Pods of a set can be down at once from voluntary disruptions, through minAvailable or maxUnavailable. It's enforced only by the Eviction API, which drain, Cluster Autoscaler, Karpenter and the VPA updater use. When an eviction would violate the budget, the API returns 429 and the caller retries, so the drain just waits. It doesn't apply to kubelet node-pressure eviction, deleting a Pod directly, or node failures. The classic way it blocks a drain is minAvailable equal to replicas, which means zero evictions are ever allowed. A subtler one: one Pod is crash-looping, so the budget has no room, and with the default IfHealthyBudget policy even the unhealthy Pod can't be evicted. Setting unhealthyPodEvictionPolicy to AlwaysAllow, which upstream recommends, lets broken Pods be evicted. A single-replica Deployment with minAvailable one is a guaranteed deadlock.
+
+</Fragment>
+
+要點：**只對 Eviction API 生效**、**429 讓 drain 等待**、**`AlwaysAllow` 的用途**。
+
+**Visual:** [PodDisruptionBudget](#poddisruptionbudget)
+
+**Follow-ups:** kubelet eviction 為什麼不看 PDB？· PDB 與 rolling update 的關係？（Deployment rollout 不經過 Eviction API）· 如何設計單 replica 服務的 PDB？
+
+**Common mistakes:** 以為 PDB 能保護 node 故障；以為 `kubectl delete pod` 會被 PDB 擋住。
+
+**Sources:** [Disruptions](https://kubernetes.io/docs/concepts/workloads/pods/disruptions/) · [Specifying a Disruption Budget](https://kubernetes.io/docs/tasks/run-application/configure-pdb/)
+
+</Question>
+
+<Question id="res-008">
+<Fragment slot="answer">
+
+The scheduler, HPA, VPA and node autoscaler each read their own inputs and don't coordinate, so problems show up at the seams. The biggest is timing: HPA reacts in seconds, but a new node takes minutes to boot, register, get CNI and DaemonSets ready, pull images and pass readiness, so a spike outruns capacity. Overprovisioning with low-priority placeholder Pods fixes that, because real Pods preempt them instantly and the autoscaler backfills. Second, autoscalers trust requests — over-requesting adds unneeded nodes, under-requesting leaves overloaded nodes alone. Third, hard scheduling constraints — required affinity, a zone-pinned PV, a taint — can make every possible new node ineligible, so Pods stay pending and the autoscaler reports it can't help. Fourth, scale-down meets PDBs: too strict and nodes never drain, too loose and consolidation disrupts too much. And HPA plus VPA on the same CPU metric fight each other.
+
+</Fragment>
+
+用 **時間尺度不同**、**都信任 requests**、**硬性限制**、**PDB** 四個角度組織答案。
+
+**Visual:** [Scheduling and autoscaling interactions](#scheduling-and-autoscaling-interactions)
+
+**Follow-ups:** Overprovisioning 怎麼實作？· 為什麼 Pod 一直 Pending 但 node autoscaler 不擴容？· Topology spread 與新 node 的互動？
+
+**Common mistakes:** 把問題歸咎於單一元件；忽略 node 開機時間。
+
+**Sources:** [Node Autoscaling](https://kubernetes.io/docs/concepts/cluster-administration/node-autoscaling/) · [Pod Priority and Preemption](https://kubernetes.io/docs/concepts/scheduling-eviction/pod-priority-preemption/)
+
+</Question>
+
+<Question id="res-009">
+<Fragment slot="answer">
+
+Fragmentation is when the cluster has enough free capacity in total but no single node can fit a Pod — say three nodes each with 1.5 free CPUs and a Pod requesting 2. It comes from mismatched CPU-to-memory ratios between workloads and instances, mixing large and small Pods with spreading scoring that leaves every node a little free, a high DaemonSet share on small instances, and hard affinity or spread rules that shrink the eligible set. For capacity planning I track three numbers: allocation, meaning requests over allocatable, which is what the scheduler and autoscalers see; real utilization, usage over allocatable; and request efficiency, usage over requests, which shows how accurate requests are. Fixes are instance types matched to the workload's ratio, larger nodes where the blast radius is acceptable, rightsizing requests with VPA recommendations, bin-packing scoring for batch clusters, and consolidation to repack.
+
+</Fragment>
+
+先用數字例子定義碎片化，再給 **三個容量指標**，最後列對策。
+
+**Visual:** [Capacity planning and fragmentation](#capacity-planning-and-fragmentation)
+
+**Follow-ups:** `MostAllocated` 的代價？· 大 instance 與小 instance 的取捨？· 如何設定 headroom？
+
+**Common mistakes:** 只看叢集平均使用率；以為加 node 一定能解決碎片化。
+
+**Sources:** [Ch.04 NodeResourcesFit scoring](/k8s-handbook/chapters/04-scheduler/#resource-requests-and-noderesourcesfit) · [Reserve Compute Resources for System Daemons](https://kubernetes.io/docs/tasks/administer-cluster/reserve-compute-resources/)
+
+</Question>
+
+<Question id="res-010">
+<Fragment slot="answer">
+
+Allocatable is capacity minus kube-reserved, system-reserved and the hard eviction thresholds, and it's the ceiling the scheduler works against. Reserved values are zero unless configured, though managed node images usually set them. Reserving only stops scheduling; to actually enforce limits on the kubelet and OS you add them to enforceNodeAllocatable with their cgroups. ResourceQuota caps a namespace's total — requests, limits, object counts, storage — and LimitRange constrains individual Pods and containers and fills in default requests and limits. Both run at admission only, so they never affect running Pods. A namespace with a CPU or memory quota rejects Pods without requests, which is why you pair it with a LimitRange. When a Deployment hits quota, kubectl apply succeeds — the ReplicaSet controller's Pod creation is what fails, so you see FailedCreate events on the ReplicaSet and too few replicas.
+
+</Fragment>
+
+三件事一起講：**allocatable 公式**、**quota 是總量 / LimitRange 是單一 Pod 與預設值**、**都只在 admission 生效**。
+
+**Visual:** [Node allocatable](#node-allocatable)、[ResourceQuota and LimitRange](#resourcequota-and-limitrange)
+
+**Follow-ups:** 為什麼小 instance 上可用的資源比例特別低？· LimitRange 的預設值與使用者設定衝突時會怎樣？· Quota 能限制 GPU 嗎？
+
+**Common mistakes:** 說 LimitRange 會限制執行中的 Pod；以為 quota 錯誤會出現在 `kubectl apply`。
+
+**Sources:** [Reserve Compute Resources for System Daemons](https://kubernetes.io/docs/tasks/administer-cluster/reserve-compute-resources/) · [Resource Quotas](https://kubernetes.io/docs/concepts/policy/resource-quotas/) · [Limit Ranges](https://kubernetes.io/docs/concepts/policy/limit-range/)
+
+</Question>
+
+## Common Misconceptions
+
+| 錯誤說法                                  | 正確理解                                                               |
+| ----------------------------------------- | ---------------------------------------------------------------------- |
+| Scheduler 依實際 CPU 使用率排程           | 只看 requests 與 allocatable                                           |
+| CPU request 是硬性保留                    | 是競爭時的權重；有空閒 CPU 時可以超用                                  |
+| 有設 limit 就是 Guaranteed                | 每個 container 的 CPU 與 memory 都要 request = limit                   |
+| HPA 立即縮容                              | 預設 300 秒 stabilization window，取 window 內最大建議值               |
+| HPA 取多個 metrics 的平均                 | 取最大的 desiredReplicas                                               |
+| HPA status 顯示的使用率就是決策依據       | Status 是原始值；決策會對 missing / not-ready Pods 做保守調整          |
+| Utilization 是相對 limit 或 node 容量     | 是相對 request                                                         |
+| PDB 能防止所有 Pod 中斷                   | 只限制 Eviction API；node-pressure eviction、直接刪除、node 故障不受限 |
+| Cluster Autoscaler 依 CPU 使用率擴容      | 依 unschedulable Pods 擴容；縮容才看 requests 使用率                   |
+| VPA 與 HPA 可以都用 CPU 控制同一 workload | 會互相干擾；應分開指標                                                 |
+| In-place resize 能改變 QoS class          | 必須維持原 QoS class                                                   |
+| LimitRange 會限制已執行的 Pods            | 只在 admission 時套用與驗證                                            |
+
+## References
+
+- Docs: [Resource Management for Pods and Containers](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/) · [Pod Quality of Service Classes](https://kubernetes.io/docs/concepts/workloads/pods/pod-qos/) · [Reserve Compute Resources for System Daemons](https://kubernetes.io/docs/tasks/administer-cluster/reserve-compute-resources/) · [Resource Quotas](https://kubernetes.io/docs/concepts/policy/resource-quotas/) · [Limit Ranges](https://kubernetes.io/docs/concepts/policy/limit-range/) · [Horizontal Pod Autoscaling](https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/) · [Vertical Pod Autoscaling](https://kubernetes.io/docs/concepts/workloads/autoscaling/vertical-pod-autoscale/) · [Resize CPU and Memory Resources assigned to Containers](https://kubernetes.io/docs/tasks/configure-pod-container/resize-container-resources/) · [Disruptions](https://kubernetes.io/docs/concepts/workloads/pods/disruptions/) · [Specifying a Disruption Budget](https://kubernetes.io/docs/tasks/run-application/configure-pdb/) · [Node Autoscaling](https://kubernetes.io/docs/concepts/cluster-administration/node-autoscaling/)
+- Source (v1.37.3): `pkg/features/kube_features.go`（`HPAConfigurableTolerance`、`HPAScaleToZero`、`InPlacePodVerticalScaling`、`PodLevelResources`、`InPlacePodLevelResourcesVerticalScaling`）· `pkg/controller/podautoscaler/`
+- KEPs: KEP-853 Configurable HPA scale velocity · KEP-4951 Configurable HPA tolerance · KEP-1287 In-place Pod vertical scaling · KEP-2837 Pod-level resources · KEP-3017 PodHealthyPolicy for PDB
+- External（未在本 repo `sources/` 中鏡像，行為未驗證）: [Cluster Autoscaler FAQ](https://github.com/kubernetes/autoscaler/blob/master/cluster-autoscaler/FAQ.md) · [Karpenter docs](https://karpenter.sh/docs/) · [VPA repository](https://github.com/kubernetes/autoscaler/tree/master/vertical-pod-autoscaler)

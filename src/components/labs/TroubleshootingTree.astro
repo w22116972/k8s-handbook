@@ -1,0 +1,126 @@
+---
+import { trees } from '../../data/labs/troubleshooting';
+---
+
+<div class="klab ktt not-content" aria-label="Troubleshooting Decision Tree">
+  <div class="klab-controls" role="group" aria-label="Symptom">
+    {trees.map((t, i) => (
+      <button type="button" data-tree={t.id} aria-pressed={i === 0 ? 'true' : 'false'}>
+        {t.symptom}
+      </button>
+    ))}
+  </div>
+  <ol class="klab-steps ktt-path" aria-label="Investigation path"></ol>
+  <div class="klab-out" aria-live="polite"></div>
+  <noscript>
+    <p>此互動元件需要 JavaScript。</p>
+  </noscript>
+</div>
+
+<script>
+  import { trees, type TreeOption } from '../../data/labs/troubleshooting';
+  import { h, p, ul, rich, link } from '../../scripts/dom';
+
+  const qualityLabel: Record<TreeOption['quality'], string> = {
+    good: '✓ 好的下一步',
+    weak: '△ 資訊量低',
+    wrong: '✗ 錯誤的假設',
+  };
+  const qualityClass: Record<TreeOption['quality'], string> = { good: 'ok', weak: 'warn', wrong: 'bad' };
+
+  for (const root of document.querySelectorAll<HTMLElement>('.ktt')) {
+    const out = root.querySelector<HTMLElement>('.klab-out')!;
+    const pathEl = root.querySelector<HTMLElement>('.ktt-path')!;
+    let tree = trees[0]!;
+    let path: string[] = [tree.start];
+    let feedback: TreeOption | null = null;
+
+    const render = () => {
+      const id = path[path.length - 1]!;
+      const step = tree.steps[id]!;
+      root.querySelectorAll<HTMLButtonElement>('[data-tree]').forEach((b) => {
+        b.setAttribute('aria-pressed', String(b.dataset.tree === tree.id));
+      });
+      pathEl.replaceChildren(
+        ...path.map((sid, k) =>
+          h(
+            'li',
+            null,
+            h(
+              'button',
+              { type: 'button', 'data-back': String(k), 'data-active': String(k === path.length - 1) },
+              `${k + 1}. ${tree.steps[sid]!.title}`,
+            ),
+          ),
+        ),
+      );
+
+      const parts: (Node | null)[] = [h('h4', null, step.title)];
+      if (step.evidence)
+        parts.push(h('p', { class: 'k-sim' }, '模擬 (simulated)'), h('pre', null, h('code', null, step.evidence)));
+      parts.push(p(step.text));
+      if (step.candidates.length) {
+        parts.push(h('h4', null, '仍可能的原因'), ul(step.candidates));
+      }
+      if (feedback) {
+        parts.push(
+          h(
+            'div',
+            { class: `klab-card ${qualityClass[feedback.quality]}` },
+            h('strong', null, qualityLabel[feedback.quality]),
+            p(feedback.why),
+            feedback.quality === 'good' ? null : p('請選擇另一個步驟。', 'klab-note'),
+          ),
+        );
+      }
+      if (step.options) {
+        parts.push(
+          h('h4', null, '下一步要查什麼？'),
+          h(
+            'div',
+            { class: 'klab-controls ktt-options' },
+            ...step.options.map((o, k) => h('button', { type: 'button', 'data-opt': String(k) }, ...rich(o.label))),
+          ),
+        );
+      }
+      if (step.root) {
+        parts.push(
+          h(
+            'div',
+            { class: 'klab-card ok' },
+            h('strong', null, 'Root cause'),
+            p(step.root.cause),
+            h('strong', null, '修復與預防'),
+            ul(step.root.fix),
+            h('p', { class: 'klab-note' }, '延伸閱讀：', link(step.root.link.label, step.root.link.href)),
+          ),
+        );
+      }
+      out.replaceChildren(...parts.filter((x): x is Node => x !== null));
+    };
+
+    root.addEventListener('click', (e) => {
+      const b = (e.target as HTMLElement).closest<HTMLButtonElement>('button');
+      if (!b) return;
+      if (b.dataset.tree) {
+        tree = trees.find((t) => t.id === b.dataset.tree)!;
+        path = [tree.start];
+        feedback = null;
+      } else if (b.dataset.back !== undefined) {
+        path = path.slice(0, Number(b.dataset.back) + 1);
+        feedback = null;
+      } else if (b.dataset.opt !== undefined) {
+        const step = tree.steps[path[path.length - 1]!]!;
+        const opt = step.options![Number(b.dataset.opt)]!;
+        if (opt.quality === 'good' && opt.next) {
+          path = [...path, opt.next];
+          feedback = opt;
+        } else {
+          feedback = opt;
+        }
+      } else return;
+      render();
+    });
+    render();
+  }
+</script>

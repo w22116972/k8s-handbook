@@ -1,0 +1,46 @@
+---
+title: etcd Quorum Simulator
+description: Choose an etcd cluster size, take members down or split them into a network partition, and see which side keeps a leader, which can accept writes and linearizable reads, how split-brain is prevented, and what recovery requires. An educational quorum model, not a Raft implementation.
+sidebar:
+  order: 4
+  label: etcd Quorum
+---
+
+import EtcdQuorum from '../../../components/labs/EtcdQuorum.astro';
+
+etcd 的可用性只由一件事決定：**能否湊到多數（quorum）**。選擇成員數，點擊成員讓它失效，或切換到 partition 模式把成員分到兩側。
+
+:::caution[簡化模型，不是 Raft 實作]
+這個元件只計算「哪一側有多數」：沒有 log replication、term、election timer 或訊息傳遞。Leader 的選擇規則（多數側中編號最小者）只是為了示範；真實 Raft 中，任何 log 夠新的成員都可能當選。它反映的真實行為是：etcd 預設啟用 **CheckQuorum**（`server/etcdserver/bootstrap.go`），聯絡不到多數的 leader 會自己下台。
+:::
+
+<EtcdQuorum />
+
+## 觀察重點
+
+- **Quorum = ⌊n/2⌋ + 1**：3 個成員容忍 1 個失效，5 個容忍 2 個。
+- **偶數成員沒有好處**：4 個與 3 個都只容忍 1 個失效，6 個與 5 個都只容忍 2 個。
+- **Partition 時最多只有一側能寫入**：兩側都不到多數時整個叢集停止寫入。Raft 選擇一致性而犧牲可用性（CAP 中的 CP）。
+- **Serializable read 在少數側仍可能成功**，但資料可能是舊的；kube-apiserver 需要一致性時使用 linearizable read。
+
+## 練習
+
+<details class="k-reveal">
+<summary>Q1：5 個成員分成 2 + 3，leader 原本在 2 的那一側。會發生什麼？</summary>
+
+3 的那一側選出新 leader 並繼續寫入。舊 leader 在 election timeout 內聯絡不到多數，因 CheckQuorum 下台；即使它沒下台，它的 proposal 也無法得到多數確認，不會被 commit。網路恢復後，它看到更高的 term，成為 follower 並追上 log。
+
+</details>
+
+<details class="k-reveal">
+<summary>Q2：為什麼跨兩個資料中心部署 etcd（例如 2 + 1）不能容忍任何一個資料中心故障？</summary>
+
+失去 2 個成員的那個資料中心，剩下 1 個成員，不到多數。要容忍一個站點故障，需要至少三個站點（例如 1 + 1 + 1 或 2 + 2 + 1）。
+
+</details>
+
+## 相關內容
+
+- [Ch03 Raft consensus and quorum](/k8s-handbook/chapters/03-etcd/#raft-consensus-and-quorum)
+- [情境：etcd quorum loss](/k8s-handbook/troubleshooting/control-plane/#etcd-quorum-loss)
+- [Ch13 Disaster recovery](/k8s-handbook/chapters/13-reliability-lifecycle/)

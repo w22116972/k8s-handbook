@@ -1,0 +1,120 @@
+---
+import { packetScenarios, datapathLabel } from '../../data/labs/packets';
+---
+
+<div class="klab kpf not-content" aria-label="Networking Packet Flow Explorer">
+  <div class="klab-controls" role="group" aria-label="Scenario">
+    {packetScenarios.map((s, i) => (
+      <button type="button" data-scenario={s.id} aria-pressed={i === 0 ? 'true' : 'false'}>
+        {s.label}
+      </button>
+    ))}
+  </div>
+  <div class="klab-controls" role="group" aria-label="Datapath">
+    <button type="button" data-dp="kubeproxy" aria-pressed="true">
+      {datapathLabel.kubeproxy}
+    </button>
+    <button type="button" data-dp="cilium" aria-pressed="false">
+      {datapathLabel.cilium}
+    </button>
+  </div>
+  <p class="kpf-summary"></p>
+  <ol class="klab-steps kpf-hops" aria-label="Hops"></ol>
+  <div class="klab-out" aria-live="polite"></div>
+  <div class="klab-controls">
+    <button type="button" data-nav="-1">
+      ← 上一跳
+    </button>
+    <button type="button" data-nav="1">
+      下一跳 →
+    </button>
+  </div>
+  <noscript>
+    <p>此互動元件需要 JavaScript。</p>
+  </noscript>
+</div>
+
+<script>
+  import { packetScenarios, type Datapath } from '../../data/labs/packets';
+  import { h, rich, link } from '../../scripts/dom';
+
+  for (const root of document.querySelectorAll<HTMLElement>('.kpf')) {
+    let scenario = packetScenarios[0]!.id;
+    let dp: Datapath = 'kubeproxy';
+    let hop = 0;
+    const out = root.querySelector<HTMLElement>('.klab-out')!;
+    const hops = root.querySelector<HTMLElement>('.kpf-hops')!;
+    const summary = root.querySelector<HTMLElement>('.kpf-summary')!;
+
+    const render = () => {
+      const s = packetScenarios.find((x) => x.id === scenario)!;
+      const path = s.paths[dp];
+      hop = Math.min(hop, path.length - 1);
+      const step = path[hop]!;
+      root.querySelectorAll<HTMLButtonElement>('[data-scenario]').forEach((b) => {
+        b.setAttribute('aria-pressed', String(b.dataset.scenario === scenario));
+      });
+      root.querySelectorAll<HTMLButtonElement>('[data-dp]').forEach((b) => {
+        b.setAttribute('aria-pressed', String(b.dataset.dp === dp));
+      });
+      summary.replaceChildren(...rich(s.summary));
+      hops.replaceChildren(
+        ...path.map((st, k) =>
+          h(
+            'li',
+            null,
+            h(
+              'button',
+              {
+                type: 'button',
+                'data-hop': String(k),
+                'data-active': String(k === hop),
+                'aria-current': k === hop ? 'step' : undefined,
+              },
+              `${k + 1}. ${st.where.replace(/`/g, '')}`,
+            ),
+          ),
+        ),
+      );
+      const row = (k: string, v: string) => [h('dt', null, k), h('dd', null, ...rich(v))];
+      out.replaceChildren(
+        h('h4', null, `Hop ${hop + 1} / ${path.length}`),
+        h(
+          'dl',
+          { class: 'klab-kv' },
+          ...row('位置 / netns', step.where),
+          ...row('介面', step.iface),
+          ...row('路由決策', step.routing),
+          ...row('NAT', step.nat),
+          ...row('Policy 執行點', step.policy),
+          ...row('診斷工具', step.tool),
+        ),
+        ...(step.note ? [h('p', { class: 'klab-note' }, ...rich(step.note))] : []),
+        h(
+          'p',
+          { class: 'klab-note' },
+          '延伸閱讀：',
+          ...s.links.flatMap((l, k) => [k ? ' · ' : '', link(l.label, l.href)]),
+        ),
+      );
+      root.querySelector<HTMLButtonElement>('[data-nav="-1"]')!.disabled = hop === 0;
+      root.querySelector<HTMLButtonElement>('[data-nav="1"]')!.disabled = hop === path.length - 1;
+    };
+
+    root.addEventListener('click', (e) => {
+      const b = (e.target as HTMLElement).closest<HTMLButtonElement>('button');
+      if (!b) return;
+      if (b.dataset.scenario) {
+        scenario = b.dataset.scenario;
+        hop = 0;
+      } else if (b.dataset.dp === 'kubeproxy' || b.dataset.dp === 'cilium') {
+        dp = b.dataset.dp;
+        hop = 0;
+      } else if (b.dataset.hop !== undefined) hop = Number(b.dataset.hop);
+      else if (b.dataset.nav) hop = Math.max(0, hop + Number(b.dataset.nav));
+      else return;
+      render();
+    });
+    render();
+  }
+</script>

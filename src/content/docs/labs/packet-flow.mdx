@@ -1,0 +1,51 @@
+---
+title: Networking Packet Flow Explorer
+description: Follow a packet hop by hop for same-node and cross-node Pod traffic, ClusterIP, NodePort and Ingress, and compare a bridge CNI with kube-proxy in iptables mode against Cilium's eBPF datapath. Each hop shows the network namespace, interface, routing decision, NAT, policy enforcement point and diagnostic tool.
+sidebar:
+  order: 3
+  label: Packet Flow
+---
+
+import PacketFlow from '../../../components/labs/PacketFlow.astro';
+
+網路題的關鍵是能說出**封包在哪個 network namespace、經過哪個介面、在哪裡被改寫、在哪裡被 policy 檢查**。選一個情境與 datapath，一跳一跳往下走。
+
+:::caution[簡化模型]
+
+- 「傳統」datapath 假設 bridge 型 CNI（`cni0`）、VXLAN overlay（flannel 風格，UDP 8472）與 kube-proxy **iptables** 模式。nftables 模式的資料結構不同但路徑相同；IPVS 自 v1.35 起 deprecated（見 [Ch09](/k8s-handbook/chapters/09-service-networking/)）。
+- 「Cilium」datapath 假設啟用 kube-proxy replacement 與 socket-LB，tunnel 模式為 VXLAN。
+- 介面名稱、port 與 IP 都是常見預設值，不同 CNI 與雲端環境會不同。
+
+:::
+
+<PacketFlow />
+
+## 觀察重點
+
+- **Pod 對 Pod 不做 NAT**：這是 Kubernetes 網路模型的要求，NetworkPolicy 才能依 Pod IP（或 Cilium 的 identity）判斷。
+- **ClusterIP 只存在於規則中**：iptables 模式下它沒有綁在任何介面上；Cilium socket-LB 下封包上甚至從來不會出現 ClusterIP。
+- **NodePort `externalTrafficPolicy: Cluster` 會 SNAT**：backend 看不到 client IP。要保留 client IP，用 `Local`（或 Cilium DSR）。
+- **Ingress 是 L7 proxy，不是 NAT**：backend 看到的來源是 ingress controller Pod，NetworkPolicy 要放行的是它。
+
+## 練習
+
+<details class="k-reveal">
+<summary>Q1：在 Pod 裡 tcpdump，iptables 模式與 Cilium socket-LB 看到的目的地 IP 有什麼不同？</summary>
+
+iptables 模式下 DNAT 發生在 host netns 的 `PREROUTING`，所以 Pod 內看到的目的地是 **ClusterIP**。Cilium socket-LB 在 `connect()` 時就把 socket 連到 backend，Pod 內看到的目的地是 **backend Pod IP**。
+
+</details>
+
+<details class="k-reveal">
+<summary>Q2：跨 node 的小封包通、大封包不通，最可能是哪一跳的問題？</summary>
+
+封裝那一跳（VXLAN 約增加 50 bytes）。Pod MTU 沒有扣掉封裝 overhead，或 underlay 擋掉 ICMP fragmentation-needed，大封包就會被丟掉。見 [情境：MTU mismatch](/k8s-handbook/troubleshooting/networking/#mtu-mismatch)。
+
+</details>
+
+## 相關內容
+
+- [Ch08 Pod Networking](/k8s-handbook/chapters/08-networking/)
+- [Ch09 Service Networking](/k8s-handbook/chapters/09-service-networking/)
+- [Ch10 Cilium and eBPF](/k8s-handbook/chapters/10-cilium-ebpf/)
+- [情境題 · Networking](/k8s-handbook/troubleshooting/networking/)

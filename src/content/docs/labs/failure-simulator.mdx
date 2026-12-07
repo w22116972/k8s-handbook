@@ -1,0 +1,56 @@
+---
+title: Control Plane Failure Simulator
+description: Select a failed component — API Server, etcd, Scheduler, Controller Manager, kubelet, container runtime, CoreDNS or CNI — and compare a single-replica failure with complete unavailability. Shows the impact on existing and new workloads, API, scheduling and reconciliation, plus symptoms, diagnosis and recovery.
+sidebar:
+  order: 1
+  label: Failure Simulator
+---
+
+import FailureSimulator from '../../../components/labs/FailureSimulator.astro';
+
+面試最常見的追問之一：「**X 掛了會怎樣？**」好的回答要分兩層：
+
+1. **已經在跑的東西**（data plane）與**新的變更**（control plane）分開看。Kubernetes 的設計讓前者在 control plane 故障時盡量繼續運作。
+2. **單一 replica 失效**與**整個元件不可用**分開看。HA 部署下，前者通常只造成短暫的延遲。
+
+:::caution[簡化模型]
+這是教學用的整理，不是模擬器：實際行為取決於拓撲（stacked / external etcd）、版本、CNI 實作與設定。時間數值使用 v1.37 的預設值（例如 node-monitor-grace-period 50s、預設 toleration 300s、leader election lease 15s）。
+:::
+
+<FailureSimulator />
+
+## 觀察重點
+
+- **既有 Pods 幾乎永遠繼續執行**：kubelet 不需要 API Server 就能讓本機的 containers 繼續跑，containerd shim 也不需要 containerd 本身。
+- **Control plane 全部不可用時，反而不會有驅逐**：做驅逐的 node lifecycle controller 也需要 API Server。危險的是恢復的那一刻（見 [Ch13 node failure](/k8s-handbook/chapters/13-reliability-lifecycle/)）。
+- **Pending 但沒有 event** 是 scheduler 不可用的特徵；有 `FailedScheduling` event 代表 scheduler 正常，只是找不到 node。
+- **Leader election 的元件**（scheduler、controller-manager）的單一 replica 失效，代價是最多約一個 lease duration 的停頓。
+
+## 練習
+
+<details class="k-reveal">
+<summary>Q1：etcd 失去 quorum，為什麼 scheduler 與 controller-manager 也會反覆重啟？</summary>
+
+它們用 Lease 物件做 leader election，續約就是寫入。etcd 無法寫入 → Lease 無法續約 → 超過 renew deadline 後 leader 主動退出 process，避免兩個 leader 同時作用（[Ch05 leader election](/k8s-handbook/chapters/05-controllers/)）。
+
+</details>
+
+<details class="k-reveal">
+<summary>Q2：所有 CoreDNS 都掛了，API Server 也會受影響嗎？</summary>
+
+通常不會。API Server 不使用叢集內的 DNS，它直接連 etcd 與 webhooks 的位址（webhook 若以 Service 指定，API Server 用自己的 Service 資料解析成 ClusterIP 或 endpoint 位址，不經過 CoreDNS）。受影響的是應用程式與依賴名稱解析的元件。
+
+</details>
+
+<details class="k-reveal">
+<summary>Q3：containerd 重啟，正在服務的 Pods 會中斷嗎？</summary>
+
+通常不會。每個 Pod 的 containers 由獨立的 `containerd-shim-runc-v2` 程序持有，containerd 重啟後重新連上 shims。中斷的是新 Pods 的建立與 `exec` / `logs` 等操作（[Ch07](/k8s-handbook/chapters/07-linux-runtime/)）。
+
+</details>
+
+## 相關內容
+
+- [Ch01 Failure domains](/k8s-handbook/chapters/01-architecture/#failure-domains)
+- [情境題 · Control Plane](/k8s-handbook/troubleshooting/control-plane/)
+- [Troubleshooting Decision Tree](/k8s-handbook/labs/troubleshooting-tree/)

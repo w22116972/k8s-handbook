@@ -1,0 +1,534 @@
+---
+title: 01 · Kubernetes Architecture
+description: Declarative state, control plane vs data plane, component communication, object lifecycle, and what really happens after kubectl apply.
+---
+
+import Question from '../../../components/Question.astro';
+import { Tabs, TabItem, Steps, LinkCard } from '@astrojs/starlight/components';
+
+## Learning Objectives
+
+面試中「Kubernetes 架構」不是要你背元件清單，而是看你能不能回答三件事：
+
+- **誰擁有哪一份狀態**（state ownership）：etcd 裡的 object 由誰寫、誰讀、誰負責讓它變成真的。
+- **元件之間怎麼溝通**：同步 request 還是 asynchronous watch；誰主動連線誰。
+- **壞掉時會怎樣**：哪些功能立刻停止、哪些可以繼續運作、恢復後如何收斂。
+
+本章建立全書共用的 mental model；後續章節會深入每個元件，本章只在需要時以連結帶過。
+
+## Mental Model
+
+> **Kubernetes = 一個有 schema、有權限控管、可以 watch 的資料庫（kube-apiserver + etcd）+ 一群各自獨立的 control loop。**
+
+- 使用者寫入的是 **desired state**（`spec`）。
+- 每個 controller / agent 讀取 desired state、觀察真實世界，然後採取行動，並把 **observed state** 寫回 `status`。
+- 沒有任何元件「呼叫」另一個元件去做事。Scheduler 不會呼叫 kubelet；Deployment controller 不會呼叫 Scheduler。它們只是**讀寫同一個 API**，再各自對 watch 到的變化做反應。
+
+這就是 **level-triggered reconciliation**：controller 關心的是「現在的狀態和期望差多少」，而不是「剛剛發生了什麼事件」。即使漏掉事件、重啟、網路中斷，只要重新 List 一次，就能從目前狀態繼續收斂。
+
+| 傳統 imperative 系統          | Kubernetes                                   |
+| ----------------------------- | -------------------------------------------- |
+| `start container X on host Y` | `spec.replicas: 3`，由 controller 決定怎麼做 |
+| 指令失敗就需要人工重試        | Loop 會持續重試直到收斂                      |
+| 事件遺失 → 狀態錯誤           | 重新 List → 重新計算差異（level-triggered）  |
+| 呼叫鏈（call chain）          | 共享狀態 + watch（hub-and-spoke）            |
+
+## Architecture
+
+### Component architecture
+
+```mermaid
+flowchart TB
+  accTitle: Kubernetes component architecture
+  accDescr: All control plane and node components talk to kube-apiserver over HTTPS. Only kube-apiserver talks to etcd over gRPC. kube-apiserver also initiates connections to kubelet and to admission webhooks.
+  user([kubectl / CI / ArgoCD]):::ext
+  subgraph CP[Control Plane]
+    api[kube-apiserver]:::cp
+    etcd[(etcd)]:::store
+    sched[kube-scheduler]:::cp
+    kcm[kube-controller-manager]:::cp
+    ccm[cloud-controller-manager]:::cp
+  end
+  subgraph N1[Worker Node]
+    kubelet[kubelet]:::node
+    cri[containerd / CRI-O]:::node
+    proxy[kube-proxy or CNI datapath]:::net
+    cni[CNI plugin]:::net
+    pods[Pods]:::node
+  end
+  hooks[Admission webhooks / aggregated APIs]:::ext
+  cloud[(Cloud provider API)]:::ext
+
+  user -->|HTTPS REST| api
+  api <-->|gRPC, mTLS| etcd
+  sched -. watch + bind .-> api
+  kcm -. watch + write .-> api
+  ccm -. watch + write .-> api
+  ccm -->|HTTPS| cloud
+  kubelet -. watch Pods for this node, write status .-> api
+  proxy -. watch Services / EndpointSlices .-> api
+  api -->|HTTPS: logs, exec, port-forward| kubelet
+  api -->|HTTPS| hooks
+  kubelet -->|CRI gRPC over Unix socket| cri
+  cri -->|exec CNI binary| cni
+  cri --> pods
+
+  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
+  classDef store fill:#ede9fe,stroke:#7c3aed,color:#0f172a
+  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
+  classDef net fill:#ffedd5,stroke:#ea580c,color:#0f172a
+  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
+```
+
+**圖解重點：**
+
+- **只有 kube-apiserver 連 etcd。** 其他元件都是 API Server 的 client。
+- 虛線 = **watch / asynchronous**：元件開一條 long-running watch，收到變更通知後在自己的 loop 裡處理，再把結果寫回 API。
+- 實線 = **同步 request**。注意 API Server 也會**主動**連到 kubelet（`kubectl logs/exec/port-forward`）與 admission webhooks — 這兩條路徑常常是防火牆、憑證與延遲問題的來源。
+- Container runtime 透過 CRI（gRPC over Unix socket）被 kubelet 呼叫；CNI plugin 是 runtime 在建立 Pod sandbox 時 **exec 的二進位檔**，不是常駐 daemon（CNI 的 daemon 是 plugin 自己另外部署的，例如 Cilium agent）。
+
+### Control plane vs data plane
+
+| 平面              | 元件                                                 | 關鍵職責                              | 壞掉時的直接影響                      |
+| ----------------- | ---------------------------------------------------- | ------------------------------------- | ------------------------------------- |
+| Control plane     | kube-apiserver, etcd, scheduler, controller-manager  | 儲存與協調 desired state、做決策      | **無法變更**、無法排程、無法自我修復  |
+| Data plane (node) | kubelet, container runtime, CNI, kube-proxy/eBPF     | 讓 Pod 真的跑起來、封包真的到得了     | 該 node 上的 workload 受影響          |
+| Cluster add-ons   | CoreDNS, metrics-server, CNI agents, Ingress/Gateway | 以一般 workload 形式提供 cluster 功能 | 服務發現、autoscaling、入口流量受影響 |
+
+:::note[CoreDNS 是 workload，不是 control plane]
+CoreDNS 以 Deployment 形式跑在 worker node 上，透過 Service（通常是 `kube-dns`）提供服務。它壞掉時 API Server 完全正常，但幾乎所有應用程式的 service discovery 會失效 — 這是「control plane 健康 ≠ cluster 健康」的經典例子。
+:::
+
+## Internal Mechanism
+
+### What happens after `kubectl apply`
+
+```mermaid
+sequenceDiagram
+  accTitle: Creating a Deployment
+  accDescr: kubectl sends a request to kube-apiserver which persists it in etcd. Controllers, the scheduler and kubelet each observe changes through watches and write their results back through the API Server.
+  autonumber
+  participant U as kubectl
+  participant A as kube-apiserver
+  participant E as etcd
+  participant D as Deployment ctrl
+  participant R as ReplicaSet ctrl
+  participant S as kube-scheduler
+  participant K as kubelet (node-1)
+  U->>A: PATCH/POST Deployment (HTTPS)
+  Note over A: authn → authz → mutating admission<br/>→ validation → validating admission
+  A->>E: Txn put /registry/deployments/... (gRPC)
+  E-->>A: revision N
+  A-->>U: 200/201 (object + resourceVersion)
+  A--)D: watch event: Deployment ADDED
+  D->>A: POST ReplicaSet (ownerReference → Deployment)
+  A--)R: watch event: ReplicaSet ADDED
+  R->>A: POST Pod ×3 (spec.nodeName empty)
+  A--)S: watch event: unscheduled Pods
+  S->>A: POST pods/binding (nodeName=node-1)
+  A--)K: watch event (fieldSelector spec.nodeName=node-1)
+  Note over K: CRI RunPodSandbox → CNI ADD<br/>→ PullImage → Create/StartContainer
+  K->>A: PATCH pods/status (Running, Ready)
+```
+
+逐步說明：
+
+<Steps>
+
+1. **Client 端**：kubectl 讀 kubeconfig、做 API discovery（快取在 `~/.kube/cache`），決定 resource 對應的 group/version。預設的 client-side apply 用 `kubectl.kubernetes.io/last-applied-configuration` annotation 做 three-way merge 並送出 PATCH；`--server-side` 則把合併交給 API Server（[Server-side apply](/k8s-handbook/chapters/02-api-server/#server-side-apply)）。
+
+2. **API Server request pipeline**：authentication → authorization（RBAC/Node authorizer）→ mutating admission → schema validation → validating admission → 寫入 etcd。詳見 [API request lifecycle](/k8s-handbook/chapters/02-api-server/#api-request-lifecycle)。
+
+3. **持久化**：API Server 以 etcd transaction 寫入，etcd 回傳新的 revision，API Server 把它作為 object 的 `resourceVersion` 回給 client。**此時 kubectl 就已經結束了** — 後續一切都是非同步的。
+
+4. **Deployment controller**（在 kube-controller-manager 內）透過 Shared Informer 收到 ADDED 事件，計算出需要一個新的 ReplicaSet（以 pod-template-hash 命名），建立它並設 `ownerReferences`。
+
+5. **ReplicaSet controller** 看到 ReplicaSet 期望 3 個但實際 0 個，建立 3 個 Pod。這些 Pod 的 `spec.nodeName` 是空的。
+
+6. **Scheduler** watch 所有 `spec.nodeName` 為空的 Pod，經過 Filter/Score 選出 node，然後對 `pods/binding` subresource 發 POST。**Scheduler 不會連 kubelet。**
+
+7. **kubelet** 只 watch `spec.nodeName=<自己>` 的 Pod。看到新 Pod 後，透過 CRI 請 runtime 建 sandbox（含 network namespace，期間 runtime 呼叫 CNI）、拉 image、建立並啟動容器。
+
+8. kubelet 把 Pod phase / conditions 寫回 `pods/status`。當 Pod Ready 後，**EndpointSlice controller** 將 Pod IP 加入對應 Service 的 EndpointSlice，kube-proxy（或 eBPF datapath）再據此更新轉發規則。
+
+</Steps>
+
+:::tip[互動版]
+用 [Pod Lifecycle Explorer](/k8s-handbook/labs/pod-lifecycle/) 逐步檢視每個階段的負責元件與可能的 failure mode。
+:::
+
+### Object lifecycle and metadata
+
+每個 object 都有相同的骨架。理解這些欄位是看懂 controller 行為的前提：
+
+| 欄位                        | 誰寫入                       | 意義                                                                                     |
+| --------------------------- | ---------------------------- | ---------------------------------------------------------------------------------------- |
+| `metadata.uid`              | API Server                   | 唯一識別；同名 object 刪除後重建，uid 不同。ownerReference 用 uid 綁定                   |
+| `metadata.resourceVersion`  | API Server（來自 etcd）      | **opaque** 版本字串，用於 optimistic concurrency 與 watch 續傳。不可比大小（API 契約上） |
+| `metadata.generation`       | API Server                   | `spec` 變更時遞增（對多數 resource 而言；status 變更不遞增）                             |
+| `status.observedGeneration` | 負責的 controller            | 「我已經處理到第幾代的 spec」— 判斷 rollout 是否真正完成                                 |
+| `metadata.finalizers`       | 任何 controller              | 刪除前必須清空的 key 清單；非空時 DELETE 只會設 `deletionTimestamp`                      |
+| `metadata.ownerReferences`  | 建立 dependent 的 controller | Garbage collector 依此做 cascading deletion                                              |
+| `metadata.managedFields`    | API Server                   | Server-side apply 的欄位擁有權紀錄                                                       |
+
+```mermaid
+stateDiagram-v2
+  accTitle: Generic object lifecycle
+  accDescr: An object is created, updated many times, and on deletion first gets a deletionTimestamp; it is removed from etcd only after all finalizers are removed.
+  [*] --> Live: POST (validated, admitted, stored)
+  Live --> Live: PUT/PATCH (generation++ if spec changed)
+  Live --> Terminating: DELETE and finalizers non-empty<br/>(deletionTimestamp set)
+  Live --> [*]: DELETE and no finalizers
+  Terminating --> Terminating: controllers clean up,<br/>remove their finalizer
+  Terminating --> [*]: finalizers empty → removed from etcd
+```
+
+**刪除流程是非同步的。** `kubectl delete` 回傳成功只代表 API Server 已接受刪除請求；若有 finalizer，object 會停留在 Terminating，直到負責的 controller 完成清理（例如刪除雲端 Load Balancer、detach volume）並移除 finalizer。Pod 另外有 graceful termination：API Server 設定 `deletionTimestamp` + `deletionGracePeriodSeconds`，kubelet 觀察到後送 SIGTERM、等待 grace period、再 SIGKILL，最後由 kubelet 以 grace period 0 完成刪除。詳見 [Finalizers 與 Garbage Collection](/k8s-handbook/chapters/05-controllers/#owner-references-garbage-collection-and-finalizers)。
+
+## Component Interactions
+
+### Who talks to whom
+
+| From → To                       | Protocol / 方向                 | 認證                                                                        | 常見故障                            |
+| ------------------------------- | ------------------------------- | --------------------------------------------------------------------------- | ----------------------------------- |
+| 所有 client → kube-apiserver    | HTTPS (REST, watch over HTTP/2) | x509 client cert / bearer token / OIDC                                      | 憑證過期、APF 限流、LB 健康檢查錯誤 |
+| kube-apiserver → etcd           | gRPC, mTLS                      | etcd client cert                                                            | etcd 延遲、quorum loss、憑證過期    |
+| kube-apiserver → kubelet :10250 | HTTPS（API Server 主動）        | API Server 的 kubelet client cert；kubelet 用 webhook authz 回問 API Server | 防火牆、kubelet serving cert 未核發 |
+| kube-apiserver → webhooks       | HTTPS（API Server 主動）        | Service CA bundle                                                           | Webhook timeout 拖垮寫入            |
+| kubelet → container runtime     | gRPC over Unix socket           | 本機檔案權限                                                                | runtime hang → PLEG / Node NotReady |
+| runtime → CNI plugin            | exec binary + stdin JSON        | 本機                                                                        | CNI config 缺失 → sandbox 建不起來  |
+
+### State ownership
+
+「誰寫哪個欄位」決定了排查方向。下表是最常被問到的幾個：
+
+| 狀態                                | Writer                         | Reader                                |
+| ----------------------------------- | ------------------------------ | ------------------------------------- |
+| `Deployment.spec`                   | 使用者 / GitOps                | Deployment controller                 |
+| `ReplicaSet` objects                | Deployment controller          | ReplicaSet controller                 |
+| `Pod.spec.nodeName`                 | Scheduler（經 `pods/binding`） | kubelet                               |
+| `Pod.status`                        | kubelet                        | controllers, EndpointSlice controller |
+| `Node.status` / Node Lease          | kubelet                        | node lifecycle controller             |
+| Node taints `not-ready/unreachable` | node lifecycle controller      | scheduler, taint-eviction controller  |
+| `EndpointSlice`                     | EndpointSlice controller       | kube-proxy / CNI datapath, CoreDNS    |
+
+## Failure domains
+
+```mermaid
+flowchart LR
+  accTitle: Failure domains and propagation
+  accDescr: etcd failure blocks all API writes. API Server failure blocks all control loops but running containers continue. A node failure affects only Pods on that node until controllers recreate them elsewhere. A CoreDNS failure breaks service discovery cluster-wide.
+  etcd[(etcd quorum loss)]:::fail --> api[API Server cannot write<br/>reads may fail]:::cp
+  api --> loops[Scheduler / controllers / kubelet<br/>cannot make progress]:::cp
+  loops --> run[Running containers keep running<br/>no self-healing, no scaling]:::node
+  node[Node failure]:::fail --> pods[Pods on node lost]:::node
+  pods --> nlc[After ~50s NotReady,<br/>taint eviction after 300s default]:::cp
+  nlc --> resched[ReplicaSet recreates Pods elsewhere<br/>StatefulSet waits for safe identity]:::cp
+  dns[CoreDNS failure]:::fail --> sd[Service discovery fails<br/>control plane healthy]:::net
+
+  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
+  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
+  classDef net fill:#ffedd5,stroke:#ea580c,color:#0f172a
+  classDef fail fill:#fee2e2,stroke:#dc2626,color:#0f172a
+```
+
+| Failure domain          | 範圍                          | 典型緩解                                                  |
+| ----------------------- | ----------------------------- | --------------------------------------------------------- |
+| 單一 container / Pod    | 一個 replica                  | restartPolicy、多 replica、readiness gate                 |
+| 單一 node               | 該 node 上所有 Pod            | 多 replica + anti-affinity / topology spread、PDB         |
+| Zone / rack             | 多個 node、可能含 etcd member | Topology spread、跨 zone control plane、etcd 奇數成員分散 |
+| Control plane           | 整個 cluster 的「變更能力」   | HA API Server + etcd quorum、備份、監控                   |
+| Shared add-on (DNS/CNI) | 整個 cluster 的資料平面功能   | 多 replica、PDB、priorityClass `system-cluster-critical`  |
+| Region / account        | 整個 cluster                  | Multi-cluster、GitOps 可重建、跨 region 備份              |
+
+節點故障偵測的時間軸（node-monitor-grace-period 在 v1.37 預設 **50s**；`not-ready`/`unreachable` taint 的預設 toleration 為 **300s**）詳見 [Node failure detection](/k8s-handbook/chapters/13-reliability-lifecycle/#node-failure-detection-and-eviction)。
+
+## Self-managed vs managed Kubernetes
+
+<Tabs>
+<TabItem label="責任分工">
+
+| 項目                            | Self-managed (kubeadm / bare-metal)  | Amazon EKS                                                |
+| ------------------------------- | ------------------------------------ | --------------------------------------------------------- |
+| etcd 運維（備份、defrag、擴容） | **你**                               | AWS（不可直接存取 etcd）                                  |
+| API Server HA、LB、憑證         | **你**                               | AWS                                                       |
+| Control plane 升級              | **你**（kubeadm upgrade、skew 規則） | 你觸發，AWS 執行；add-on 與 node 仍是你的責任             |
+| Node OS、kubelet、runtime       | **你**                               | **你**（Managed Node Group / Karpenter 協助，但仍需規劃） |
+| CNI                             | **你**（Calico/Cilium/...）          | 預設 VPC CNI（Pod 使用 VPC IP）；可替換                   |
+| Admission webhooks、add-ons     | **你**                               | **你**                                                    |
+| 可觀測性                        | 完整存取 control plane metrics/log   | Control plane log 需另外開啟；部分 metrics 有限           |
+
+</TabItem>
+<TabItem label="面試重點">
+
+- **Managed 不代表沒有 control plane 問題**：慢的 admission webhook、過多 LIST、超大 CRD 一樣會把 API Server 拖慢；只是你看不到 etcd，排查只能依賴 API Server metrics 與 audit log。
+- **Self-managed 的核心能力**：etcd quorum 與備份還原、憑證輪替、升級順序與 version skew、API Server 前方 LB 健康檢查設計。
+- 你在 EKS 的經驗可以這樣轉譯：「在 EKS 上我負責 data plane 與 add-on；self-managed 要額外承擔 etcd、PKI 與 control plane 生命週期，這些我透過 [第 3 章](/k8s-handbook/chapters/03-etcd/) 與 [第 13 章](/k8s-handbook/chapters/13-reliability-lifecycle/) 的機制來理解。」
+
+</TabItem>
+</Tabs>
+
+## Design Trade-offs
+
+| 設計選擇                                    | 好處                                                       | 代價 / 限制                                                          |
+| ------------------------------------------- | ---------------------------------------------------------- | -------------------------------------------------------------------- |
+| Hub-and-spoke：所有元件只跟 API Server 溝通 | 單一權限與稽核點、元件解耦、可替換                         | API Server 成為吞吐瓶頸；必須有 watch cache、APF                     |
+| Level-triggered reconciliation              | 容忍事件遺失與重啟；天然可重試                             | **Eventual consistency**：狀態收斂有延遲；需要 idempotent 實作       |
+| etcd 作為唯一 source of truth               | 強一致（linearizable）、有 watch                           | 容量有限（預設 2 GiB quota，建議上限 8 GiB）、對 disk fsync 延遲敏感 |
+| Optimistic concurrency（resourceVersion）   | 無鎖、高併發                                               | 衝突時 client 必須重讀重試（409 Conflict）                           |
+| Spec / status 分離                          | 使用者意圖與觀察結果分開、權限可分開（status subresource） | 需要 observedGeneration 才能判斷「status 是否反映最新 spec」         |
+
+## Failure Modes
+
+- **API Server 全掛**：既有容器繼續跑（kubelet 與 runtime 不依賴 API Server 執行容器），但沒有新排程、沒有自我修復、kubelet 無法回報狀態；恢復後所有 client 會重新 List，可能產生 **thundering herd**。
+- **etcd quorum loss**：寫入全部失敗；API Server 的讀取取決於是否要求 consistent read。詳見 [etcd quorum loss](/k8s-handbook/chapters/03-etcd/#failure-modes)。
+- **Scheduler 掛**：新 Pod 停在 Pending，其他一切正常。
+- **controller-manager 掛**：Deployment 不 rollout、Node 不會被標記 NotReady 後驅逐、GC 停止、EndpointSlice 不更新。
+- **單一 node 失聯**：控制面在 grace period 後標記 NotReady，再經 toleration 時間後驅逐。
+
+完整矩陣請用 [Control Plane Failure Simulator](/k8s-handbook/labs/failure-simulator/)。
+
+## Troubleshooting
+
+排查架構層問題時，先定位「哪一個 loop 沒有前進」：
+
+1. **Object 有被寫入嗎？** `kubectl get -o yaml` 看 `resourceVersion`、`generation`、`managedFields` — 確認 desired state 存在且是你以為的版本。
+2. **負責的 controller 有處理嗎？** 比較 `metadata.generation` 與 `status.observedGeneration`；看 Events（`kubectl events --for ...`）。
+3. **下游 object 存在嗎？** Deployment → ReplicaSet → Pod，逐層看 `ownerReferences` 與 status conditions。
+4. **哪個元件該行動卻沒動？** Pending 看 scheduler；ContainerCreating 看 kubelet/runtime/CNI；Ready 但沒流量看 EndpointSlice 與 datapath。
+5. **控制面本身健康嗎？** `kubectl get --raw='/readyz?verbose'`、API Server latency metrics、etcd metrics。
+
+詳細的決策樹與情境題在 [第 16 章](/k8s-handbook/chapters/16-troubleshooting/)。
+
+## Interview Questions
+
+<Question id="arch-001">
+<Fragment slot="answer">
+
+kubectl builds a patch and sends an HTTPS request to the API Server. The API Server authenticates and authorizes it, runs mutating admission, validates the schema, runs validating admission, and writes the object to etcd, returning a new resourceVersion. kubectl is done at that point. Everything else is asynchronous: the Deployment controller watches the Deployment and creates a ReplicaSet, the ReplicaSet controller creates Pods with an empty nodeName, the scheduler watches unscheduled Pods and writes a Binding, and the kubelet on that node watches Pods bound to it, asks the container runtime through CRI to create the sandbox, network and containers, and reports status back. No component calls another directly; they coordinate only through API state.
+
+</Fragment>
+
+重點不是背出元件名稱，而是強調兩件事：**(1) kubectl 只負責把 desired state 寫進去**；**(2) 後續每一步都是某個 controller 透過 watch 觀察到 state 變化而行動**。
+
+面試官常在這題中途打斷問「Scheduler 怎麼通知 kubelet？」— 正確答案是**不通知**：scheduler 寫入 `pods/binding`，API Server 更新 `spec.nodeName`，kubelet 的 watch（field selector `spec.nodeName=<node>`）收到事件。
+
+**Visual:** 本章 [kubectl apply 序列圖](#what-happens-after-kubectl-apply)、[Pod Lifecycle Explorer](/k8s-handbook/labs/pod-lifecycle/)
+
+**Follow-ups:**
+
+- Client-side apply 與 server-side apply 的差別？衝突怎麼偵測？
+- 如果 mutating webhook 掛掉會怎樣？（看 `failurePolicy`）
+- Pod Ready 之後，流量是怎麼開始進來的？（EndpointSlice → kube-proxy）
+
+**Common mistakes:**
+
+- 說「API Server 通知 scheduler / kubelet」— 實際上是它們自己 watch。
+- 說「controller 寫 etcd」— 只有 API Server 寫 etcd。
+- 忘記 admission 與 validation 的順序（mutating 在 validation 之前）。
+
+**Sources:** [Kubernetes Components](https://kubernetes.io/docs/concepts/overview/components/) · [Controllers](https://kubernetes.io/docs/concepts/architecture/controller/) · [Controlling Access to the API](https://kubernetes.io/docs/concepts/security/controlling-access/)
+
+</Question>
+
+<Question id="arch-002">
+<Fragment slot="answer">
+
+Because distributed systems fail partially and continuously. In a declarative model the user stores desired state, and independent controllers repeatedly compare it with observed state and act on the difference. This is level-triggered: if a controller crashes, misses events, or a network partition heals, it simply re-lists current state and converges again. It makes the system self-healing and retry-friendly, and it decouples components so each loop can be developed and scaled independently. The trade-off is eventual consistency — there is always some lag between spec and reality — and controllers must be idempotent.
+
+</Fragment>
+
+Imperative 指令（「在 node A 啟動容器」）在部分失敗時會留下不確定狀態：指令到底有沒有執行？要不要重試？重試會不會重複？Declarative + reconciliation 把問題轉換成「**持續計算差異**」，因此：
+
+- **容錯**：漏事件沒關係，下一輪 resync 或重新 List 會修正。
+- **自癒**：node 掛掉，ReplicaSet 發現實際數量不足就補。
+- **可組合**：Deployment 建 ReplicaSet、ReplicaSet 建 Pod，每層只管自己那一層。
+
+**Visual:** [Controller reconciliation](/k8s-handbook/chapters/05-controllers/#reconciliation-loop)
+
+**Follow-ups:**
+
+- Level-triggered 與 edge-triggered 的差異？Informer 的 event handler 算哪一種？
+- 為什麼 controller 必須 idempotent？舉一個不 idempotent 會出事的例子。
+- Eventual consistency 對 CI/CD（例如 ArgoCD 判斷 Healthy）有什麼影響？
+
+**Common mistakes:** 把 watch event 當成「必須一個不漏處理的指令」；實際上 event 只是「該重新看一下這個 key」的提示。
+
+**Sources:** [Controllers](https://kubernetes.io/docs/concepts/architecture/controller/) · [Kubernetes Design Principles (community)](https://github.com/kubernetes/design-proposals-archive/blob/main/architecture/principles.md)
+
+</Question>
+
+<Question id="arch-003">
+<Fragment slot="answer">
+
+Containers are run by the kubelet and the container runtime on each node, and neither needs the API Server to keep an already-started container running. The Linux processes, network namespaces and datapath rules (iptables/nftables/eBPF) stay in place. What stops is everything that needs the control plane: no new scheduling, no scaling or rollouts, no self-healing when a node dies, no status updates, no new EndpointSlice changes, and `kubectl` doesn't work. The kubelet still restarts crashed containers locally according to restartPolicy, but it cannot learn about new Pods. When the API Server returns, every client re-lists, which can cause a load spike.
+
+</Fragment>
+
+這題考的是 **control plane / data plane 解耦**。
+
+- **繼續運作**：已啟動的容器、本機 restart（kubelet 依 `restartPolicy` 重啟崩潰容器）、liveness probe 造成的重啟、既有 Service 的轉發規則（kube-proxy 不會因為連不到 API 就清除規則）。
+- **停止運作**：排程、controller reconcile、Pod 狀態回報、EndpointSlice 更新（所以**新的不健康 Pod 也不會被移出負載平衡**）、HPA、node 故障後的重建。
+- **恢復時的風險**：大量 informer 同時 re-list → API Server 與 etcd 負載尖峰；APF 與 watch cache 用來緩解。
+
+**Visual:** [Failure domains](#failure-domains)、[Control Plane Failure Simulator](/k8s-handbook/labs/failure-simulator/)
+
+**Follow-ups:**
+
+- 如果此時某個 node 也掛了，會發生什麼？（沒有 controller 會重建 Pod）
+- Static Pod 在 API Server 掛掉時會怎樣？
+- kube-proxy 在 API 恢復後會做什麼？
+
+**Common mistakes:** 說「API Server 掛掉，所有 Pod 都會停」；或說「Service 完全不受影響」（忽略 endpoint 不再更新的風險）。
+
+**Sources:** [Kubernetes Components](https://kubernetes.io/docs/concepts/overview/components/) · [kubelet](https://kubernetes.io/docs/reference/command-line-tools-reference/kubelet/)
+
+</Question>
+
+<Question id="arch-004">
+<Fragment slot="answer">
+
+The API Server is the single gateway that enforces authentication, authorization, admission, validation, versioning and auditing. If components talked to etcd directly, every component would need etcd credentials and its own validation logic, any bug could corrupt shared state, and schema evolution across API versions would be impossible. Routing everything through the API Server also lets it serve reads and watches from its watch cache, so thousands of clients don't hit etcd directly. Components stay decoupled: the scheduler doesn't need to know kubelet exists; it only writes a Binding.
+
+</Fragment>
+
+- **安全邊界**：etcd 沒有 Kubernetes 語意的權限模型；直接存取等於 cluster-admin。
+- **一致的語意**：defaulting、validation、版本轉換（例如 `apps/v1` 與內部版本）都在 API Server。
+- **擴展性**：watch cache 讓多數 LIST/WATCH 不需打到 etcd。
+- **解耦**：元件可以替換（例如換掉 scheduler、用 Cilium 取代 kube-proxy）而不影響其他元件。
+
+**Visual:** [Component architecture](#component-architecture)
+
+**Follow-ups:** API Server 如何在多個 replica 之間保持一致？（無狀態，靠 etcd）· Aggregated API server 如何融入這個模型？
+
+**Common mistakes:** 認為 kube-controller-manager「直接讀寫 etcd」。
+
+**Sources:** [Kubernetes API](https://kubernetes.io/docs/concepts/overview/kubernetes-api/) · [Operating etcd](https://kubernetes.io/docs/tasks/administer-cluster/configure-upgrade-etcd/)
+
+</Question>
+
+<Question id="arch-005">
+<Fragment slot="answer">
+
+`resourceVersion` changes on every write to the object, including status updates, and is used for optimistic concurrency and resuming watches; clients must treat it as opaque. `generation` is incremented by the API Server only when the spec (the desired state) changes. `observedGeneration` is written by the controller into status to say which generation it has acted on. So "rollout finished" means `observedGeneration == generation` and the status conditions report the desired state — not just that the latest status looks good.
+
+</Fragment>
+
+| 欄位                 | 變動時機                        | 用途                               |
+| -------------------- | ------------------------------- | ---------------------------------- |
+| `resourceVersion`    | 任何寫入（含 status、metadata） | Optimistic concurrency、watch 續傳 |
+| `generation`         | spec 變更                       | 標記「意圖」版本                   |
+| `observedGeneration` | Controller 處理完後寫入         | 判斷 status 是否反映最新 spec      |
+
+`kubectl rollout status` 正是檢查 `observedGeneration`、`updatedReplicas`、`availableReplicas`。自己寫 operator 時，**務必在 status 中寫 observedGeneration**（也可放在每個 Condition 中），否則 GitOps 工具無法判斷是否已收斂。
+
+**Visual:** [Object lifecycle table](#object-lifecycle-and-metadata)
+
+**Follow-ups:** 為什麼不能比較兩個 resourceVersion 的大小？· CRD 要怎麼讓 generation 只在 spec 變更時遞增？（啟用 status subresource）
+
+**Common mistakes:** 用 resourceVersion 判斷 spec 是否變更（status 更新也會改變它）。
+
+**Sources:** [API Concepts – resource versions](https://kubernetes.io/docs/reference/using-api/api-concepts/#resource-versions) · [API conventions – status](https://github.com/kubernetes/community/blob/master/contributors/devel/sig-architecture/api-conventions.md#spec-and-status)
+
+</Question>
+
+<Question id="arch-006">
+<Fragment slot="answer">
+
+Most traffic is clients connecting to the API Server, but the API Server also initiates connections: to etcd, to the kubelet on port 10250 for logs, exec, attach and port-forward, to admission webhooks and conversion webhooks, and to aggregated API servers such as metrics-server. These outbound paths need network reachability from the control plane to nodes or Services, correct CA trust, and they add latency to requests. In managed clusters they are a common failure point — for example, a firewall blocking the control plane from a webhook makes writes time out, and `kubectl logs` failing while `kubectl get` works points to the API Server-to-kubelet path.
+
+</Fragment>
+
+排查價值：**「kubectl get 正常但 kubectl logs/exec 失敗」** 幾乎一定是 API Server → kubelet 路徑問題（網路、kubelet serving cert、kubelet authz）。**「建立物件很慢或 timeout，讀取正常」** 常是 admission webhook 路徑。**「`kubectl top` 失敗」** 是 aggregated API（metrics-server）不可達。
+
+安全上，kubelet 預設應開啟 webhook authentication/authorization，API Server 用專屬 client cert 存取 kubelet；早期許多事件源於匿名存取 kubelet API。
+
+**Visual:** [Who talks to whom](#who-talks-to-whom)、[Certificate trust](/k8s-handbook/chapters/13-reliability-lifecycle/#certificates-and-trust)
+
+**Follow-ups:** Konnectivity 解決什麼問題？· 為什麼 webhook 的 `timeoutSeconds` 與 `failurePolicy` 很重要？
+
+**Common mistakes:** 認為通訊全部是「node 連 control plane」單向。
+
+**Sources:** [Control plane–node communication](https://kubernetes.io/docs/concepts/architecture/control-plane-node-communication/)
+
+</Question>
+
+<Question id="arch-007">
+<Fragment slot="answer">
+
+In EKS, AWS runs and scales the API Server and etcd, handles their backups, HA and certificates, and runs the control plane upgrade when I trigger it. I still own the nodes, kubelet and runtime versions, the CNI, add-ons, admission webhooks, IAM-to-RBAC mapping, and capacity. In a self-managed cluster I additionally own etcd quorum, backup and restore, defragmentation and disk performance, the PKI and certificate rotation, API Server load balancing, control plane upgrades and version skew, and all control plane observability. The failure modes I own expand from "my workloads and nodes" to "the cluster's source of truth".
+
+</Fragment>
+
+這題適合把你的 EKS 經驗拉進來，但要展示你理解 self-managed 多出來的風險：
+
+- **etcd**：quorum、fsync 延遲、DB size、compaction/defrag、snapshot 與 restore 演練。
+- **PKI**：kubeadm 憑證預設一年到期；kubelet client cert 輪替；CA 到期是災難性事件。
+- **升級**：control plane 先於 node、一次一個 minor、遵守 version skew。
+- **可觀測性**：EKS 上看不到 etcd metrics，只能從 API Server 端推斷。
+
+**Visual:** [Self-managed vs managed](#self-managed-vs-managed-kubernetes)
+
+**Follow-ups:** 在 EKS 上遇到 API Server latency 你能看到哪些證據？· Self-managed 時 control plane 要幾個節點？為什麼是奇數？
+
+**Common mistakes:** 說「managed 就不用管 control plane 效能」— client 行為（大量 LIST、慢 webhook）仍會讓 managed API Server 變慢或被限流。
+
+**Sources:** [Amazon EKS shared responsibility (AWS docs)](https://docs.aws.amazon.com/eks/latest/best-practices/security.html) · [Creating HA clusters with kubeadm](https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/high-availability/)
+
+</Question>
+
+<Question id="arch-008">
+<Fragment slot="answer">
+
+I think in layers. A container or Pod failure affects one replica and is handled by restart policy and multiple replicas. A node failure affects every Pod on it; the node lifecycle controller marks it NotReady after the grace period and taint-based eviction removes Pods after the toleration period, then controllers recreate them elsewhere. A zone failure can take out several nodes and possibly an etcd member, so I spread workloads and the control plane across zones. A control plane failure removes the cluster's ability to change, but running workloads continue. Shared add-ons like CoreDNS or the CNI are cluster-wide data plane dependencies, so they need their own redundancy. Finally, region or account-level failure requires multi-cluster and rebuildability.
+
+</Fragment>
+
+延伸重點：**blast radius 與偵測時間**。Node failure 從發生到 Pod 在別處重建，預設可能超過 5 分鐘（50s 標記 NotReady + 300s toleration + 排程與啟動時間）。對延遲敏感的服務要靠**多 replica + readiness**撐住，而不是靠驅逐。
+
+**Visual:** [Failure domains diagram](#failure-domains)
+
+**Follow-ups:** 為什麼 StatefulSet 的 Pod 在 node 失聯時不會自動在其他地方重建？· 跨 zone 的 etcd 延遲對寫入有什麼影響？
+
+**Common mistakes:** 只講 node failure，忽略 add-on 與 control plane；或認為 node 一掛 Pod 就立刻重建。
+
+**Sources:** [Nodes – node status & heartbeats](https://kubernetes.io/docs/concepts/architecture/nodes/) · [Taint based evictions](https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/#taint-based-evictions)
+
+</Question>
+
+<Question id="arch-009">
+<Fragment slot="answer">
+
+A DELETE on an object with finalizers doesn't remove it; the API Server sets `deletionTimestamp` and the object becomes Terminating. Each controller that owns a finalizer notices, performs its cleanup, and removes its finalizer with an update. When the list is empty, the API Server removes the object from etcd. Dependents are handled by the garbage collector through ownerReferences: with background propagation the owner is deleted first and the GC deletes dependents afterwards; with foreground propagation the owner gets a `foregroundDeletion` finalizer and stays until dependents with `blockOwnerDeletion` are gone; orphan leaves dependents in place.
+
+</Fragment>
+
+常見事故：**Namespace 卡在 Terminating**。原因通常是其中某個 resource 的 finalizer 無人處理（controller 已被刪除、CRD 的 operator 不在了），或 aggregated API 不可用導致 namespace controller 無法列出所有 resource。正確做法是找出卡住的 finalizer 與其 owner controller；**直接移除 finalizer 是最後手段**，因為它會跳過外部資源清理（例如雲端 LB、volume）而造成資源洩漏。
+
+**Visual:** [Object lifecycle state diagram](#object-lifecycle-and-metadata)
+
+**Follow-ups:** Foreground 與 background cascading deletion 的差別？· 為什麼 PVC 有 `kubernetes.io/pvc-protection` finalizer？
+
+**Common mistakes:** 認為 `kubectl delete` 成功就代表 object 已經不存在。
+
+**Sources:** [Finalizers](https://kubernetes.io/docs/concepts/overview/working-with-objects/finalizers/) · [Garbage Collection](https://kubernetes.io/docs/concepts/architecture/garbage-collection/)
+
+</Question>
+
+## Common Misconceptions
+
+| 錯誤說法                               | 正確理解                                                      |
+| -------------------------------------- | ------------------------------------------------------------- |
+| Scheduler 直接叫 kubelet 啟動 Pod      | Scheduler 寫 Binding；kubelet watch 到後自行啟動              |
+| Controller 直接修改 etcd               | 所有寫入都經過 API Server                                     |
+| API Server 掛掉 = 所有容器停止         | 容器繼續跑，只是失去控制能力                                  |
+| `kubectl delete` 回傳成功 = 物件已刪除 | 可能仍在 Terminating（finalizer、graceful termination）       |
+| Watch event 是保證 exactly-once 的指令 | Watch 可能中斷、需要 re-list；controller 必須 level-triggered |
+| CoreDNS / CNI 屬於 control plane       | 它們是跑在 node 上的 add-on，但影響範圍是全 cluster           |
+
+## References
+
+- Kubernetes docs: [Cluster Architecture](https://kubernetes.io/docs/concepts/architecture/) · [Components](https://kubernetes.io/docs/concepts/overview/components/) · [Control plane–node communication](https://kubernetes.io/docs/concepts/architecture/control-plane-node-communication/) · [Finalizers](https://kubernetes.io/docs/concepts/overview/working-with-objects/finalizers/) · [Garbage Collection](https://kubernetes.io/docs/concepts/architecture/garbage-collection/)
+- Source (v1.37.3): `pkg/controller/deployment/`, `pkg/controller/replicaset/`, `pkg/scheduler/schedule_one.go`, `pkg/kubelet/kubelet.go` (`syncLoop`)
+- Kubernetes The Hard Way — 用來理解元件間的相依與信任關係（非安裝步驟）：`docs/04-certificate-authority.md`、`docs/08-bootstrapping-kubernetes-controllers.md`
+- Local sources: `sources/website/content/en/docs/concepts/architecture/`

@@ -1,0 +1,557 @@
+---
+title: 02 · API Server Internals
+description: Request pipeline, authentication, authorization, admission, List/Watch, resourceVersion, watch cache, API Priority and Fairness, CRDs, aggregation and server-side apply.
+---
+
+import Question from '../../../components/Question.astro';
+import { Tabs, TabItem, Steps } from '@astrojs/starlight/components';
+
+## Learning Objectives
+
+kube-apiserver 是整個 cluster 的**唯一閘道與狀態入口**。面試中與它相關的題目通常落在：
+
+- 一個 request 從進來到寫入 etcd 經過哪些階段、各階段失敗時的錯誤碼。
+- List/Watch、resourceVersion、watch cache 如何讓成千上萬個 client 不打爆 etcd。
+- 為什麼 webhook 能讓整個 cluster 「看起來掛了」，以及 APF 如何保護 API Server。
+- 如何排查 API Server latency。
+
+## Mental Model
+
+> API Server 是一個**無狀態、可水平擴展**的 REST 服務：前半段是安全與政策 pipeline，後半段是對 etcd 的版本化儲存層，外加一個為 watch 優化的記憶體快取。
+
+- **無狀態**：多個 API Server replica 共用同一個 etcd；任何一台都能處理任何 request。
+- **所有語意都在這裡**：defaulting、validation、版本轉換、admission policy、稽核。
+- **讀取多數走快取**：watch cache 讓 LIST/WATCH 大部分不需要碰 etcd。
+
+## Architecture
+
+### API request lifecycle
+
+```mermaid
+flowchart LR
+  accTitle: API request lifecycle inside kube-apiserver
+  accDescr: A request passes through TLS, authentication, audit, API Priority and Fairness, authorization, mutating admission, schema validation, validating admission, then is persisted in etcd. Each stage can reject the request with a specific status code.
+  c([Client]):::ext --> tls[TLS termination]:::cp
+  tls --> authn[Authentication<br/>401]:::cp
+  authn --> apf[API Priority & Fairness<br/>429]:::cp
+  apf --> authz[Authorization<br/>403]:::cp
+  authz --> mut[Mutating admission<br/>built-in, MAP, webhooks]:::cp
+  mut --> val[Schema validation<br/>& defaulting → 422]:::cp
+  val --> vadm[Validating admission<br/>built-in, VAP, webhooks]:::cp
+  vadm --> reg[Registry / storage<br/>conversion → storage version]:::cp
+  reg -->|gRPC Txn| etcd[(etcd)]:::store
+  reg --> wc[(Watch cache)]:::store
+  etcd -. watch .-> wc
+  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
+  classDef store fill:#ede9fe,stroke:#7c3aed,color:#0f172a
+  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
+```
+
+上圖是**簡化的順序**；實作上 audit 在 authentication 後開始記錄，APF 位於 authentication 之後、authorization 之前（APF 需要知道 user 身份才能分類，詳見 handler chain `staging/src/k8s.io/apiserver/pkg/server/config.go` 的 `DefaultBuildHandlerChain`）。讀取 request（GET/LIST/WATCH）不經過 admission。
+
+| 階段                 | 失敗時                       | 典型原因                                              |
+| -------------------- | ---------------------------- | ----------------------------------------------------- |
+| Authentication       | `401 Unauthorized`           | 憑證過期、token audience 不符、OIDC issuer 無法驗證   |
+| APF                  | `429 Too Many Requests`      | Priority level 的 seats 與 queue 都滿                 |
+| Authorization        | `403 Forbidden`              | RBAC 缺權限、Node authorizer 拒絕存取非本 node 的物件 |
+| Mutating admission   | `500`/`400`/timeout          | Webhook 不可達且 `failurePolicy: Fail`                |
+| Validation           | `422 Unprocessable Entity`   | Schema 不符、immutable 欄位被修改                     |
+| Validating admission | `403`/`400`                  | Policy 拒絕（例如 Pod Security Admission）            |
+| Storage              | `409 Conflict` / `500`/`504` | resourceVersion 衝突；etcd timeout、quorum loss       |
+
+## Internal Mechanism
+
+### Authentication
+
+API Server 依序嘗試多個 authenticator，**任一成功即通過**（union）：
+
+- **x509 client certificate**：CN = username，O = groups。kubelet、controller-manager、scheduler 與 admin kubeconfig 常用。缺點：**無法撤銷**，只能等到期或換 CA。
+- **ServiceAccount token**：現代為 **bound, projected token**（JWT，具 audience、有效期，並綁定 Pod 物件；Pod 刪除即失效），由 kubelet 透過 TokenRequest API 取得並定期輪替。
+- **OIDC / structured authentication configuration**：可設定多個 JWT issuer 與 claim mapping（Structured Authentication Configuration 在 v1.37 已 GA）。EKS 的 IAM 身份則透過 webhook token authentication 對應。
+- **Webhook token authentication**、**anonymous**（未通過任何 authenticator 時若允許，user 為 `system:anonymous`）。
+
+### Authorization
+
+依設定的 authorizer 鏈逐一詢問，第一個給出 allow 或 deny 的決定生效；全部 no-opinion 則拒絕。
+
+- **Node authorizer**：限制 kubelet 只能讀取「綁定到自己 node 的 Pod 所引用的」Secret/ConfigMap/PVC 等，搭配 `NodeRestriction` admission 限制 kubelet 只能修改自己的 Node 與 Pod status。
+- **RBAC**：Role/ClusterRole + Binding；只有 allow，沒有 deny 規則。
+- **Webhook**：交給外部服務決策（EKS access entries、OPA 等）。
+
+### Admission control
+
+```mermaid
+flowchart TB
+  accTitle: API request admission flow
+  accDescr: Mutating admission runs first and may run again via reinvocation, then the object is validated against the schema, then validating admission runs in parallel for webhooks. Any rejection stops the request before persistence.
+  req[Authorized write request]:::cp --> m1[Built-in mutating plugins<br/>e.g. ServiceAccount, DefaultStorageClass]:::cp
+  m1 --> m2[MutatingAdmissionPolicy CEL<br/>GA since v1.36]:::cp
+  m2 --> m3[Mutating webhooks<br/>serial, reinvocationPolicy]:::cp
+  m3 --> v0{Schema validation<br/>and defaulting OK?}
+  v0 -- no --> r422[422 Invalid]:::fail
+  v0 -- yes --> v1[Built-in validating plugins<br/>e.g. PodSecurity, ResourceQuota]:::cp
+  v1 --> v2[ValidatingAdmissionPolicy CEL]:::cp
+  v2 --> v3[Validating webhooks<br/>called in parallel]:::cp
+  v3 --> ok{All allowed?}
+  ok -- yes --> store[(Persist to etcd)]:::store
+  ok -- no --> deny[Request denied]:::fail
+  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
+  classDef store fill:#ede9fe,stroke:#7c3aed,color:#0f172a
+  classDef fail fill:#fee2e2,stroke:#dc2626,color:#0f172a
+```
+
+為什麼 **mutating 在前、validating 在後**？因為 validating 必須看到「最終要寫入的物件」；如果 validating 先執行，之後的 mutation 可能讓物件違反政策。Mutating webhooks 依序呼叫，`reinvocationPolicy: IfNeeded` 允許在後續 mutation 改變物件時再呼叫一次；validating webhooks 則**平行呼叫**。
+
+:::caution[ResourceQuota 是 validating admission]
+ResourceQuota 在 admission 階段檢查並**原子地遞增** quota usage（透過對 ResourceQuota 物件做帶 resourceVersion 的更新）。高頻率建立 Pod 的 namespace 會在這裡產生 409 conflict 與重試，是大規模 rollout 的已知熱點。
+:::
+
+**Webhook 安全設計清單：**
+
+| 設定                                 | 建議                                                                                       |
+| ------------------------------------ | ------------------------------------------------------------------------------------------ |
+| `timeoutSeconds`                     | 預設 10s、上限 30s；盡量設短（1–3s），因為它直接加在每個寫入延遲上                         |
+| `failurePolicy`                      | 安全政策用 `Fail`，非關鍵 mutation 用 `Ignore`；評估「webhook 掛掉時要擋寫入還是放行」     |
+| `namespaceSelector`/`objectSelector` | **排除 `kube-system` 與 webhook 自己的 namespace**，避免 webhook Pod 無法被重建的死結      |
+| `matchConditions`（CEL）             | 在 API Server 端先過濾，減少不必要的 webhook 呼叫                                          |
+| `sideEffects`                        | 宣告 `None` 才能支援 dry-run                                                               |
+| 替代方案                             | 能用 ValidatingAdmissionPolicy / MutatingAdmissionPolicy（in-process CEL）就不要用 webhook |
+
+### Storage layer and API versions
+
+- **Served versions**：同一個 resource 可以同時以多個版本提供（例如 CRD 的 `v1beta1` 與 `v1`）。
+- **Storage version**：etcd 中**只用一個版本**儲存。讀取時 API Server 把儲存版本轉換成 client 要求的版本；built-in types 經由內部（hub）版本轉換，CRD 由 `conversion.strategy`（`None` 或 `Webhook`）決定。
+- 改變 storage version 後，**舊物件仍以舊版本存在 etcd**，直到被重寫。移除舊版本前必須做 storage version migration（重寫所有物件），否則舊資料將無法讀取。
+- etcd key 格式：`/registry/<resource>/<namespace>/<name>`，value 預設為 protobuf（built-in types）或 JSON（CRD）；可經 encryption-at-rest（KMS v2）加密。
+
+### List and Watch semantics
+
+Kubernetes client（尤其 Informer）的標準模式：**先 LIST 取得完整狀態與 resourceVersion，再從該 resourceVersion 開始 WATCH 增量變化。**
+
+```mermaid
+sequenceDiagram
+  accTitle: List then Watch with resume and 410 Gone
+  accDescr: A client lists objects and receives a collection resourceVersion, then opens a watch from that version. Events and bookmarks advance its last-seen version. If the version is too old, the server returns 410 Gone and the client must re-list.
+  participant C as Client (Reflector)
+  participant A as kube-apiserver
+  participant W as Watch cache
+  C->>A: LIST /api/v1/pods?resourceVersion=0
+  A->>W: serve from cache
+  A-->>C: PodList (metadata.resourceVersion = 1000)
+  C->>A: WATCH ?resourceVersion=1000&allowWatchBookmarks=true
+  A--)C: ADDED / MODIFIED / DELETED (rv 1001, 1005, …)
+  A--)C: BOOKMARK (rv 1200, no object change)
+  Note over C: connection dropped
+  C->>A: WATCH ?resourceVersion=1200
+  alt rv still in watch window
+    A--)C: events after 1200
+  else rv too old (compacted / out of cache window)
+    A-->>C: 410 Gone (Expired)
+    C->>A: re-LIST, then WATCH again
+  end
+```
+
+- **Watch 不是 exactly-once 訊息佇列**：連線會斷，事件可能被合併；client 只保證從某個 resourceVersion 之後「看到最終狀態」。Informer 因此在斷線時從 last-seen RV 續傳，太舊就重新 LIST。
+- **Bookmark**：沒有物件變化時也推進 client 的 RV，降低重連時拿到 410 的機率。
+- **Streaming list（WatchList）**：以 `sendInitialEvents=true` 的 watch 取代大 LIST，初始狀態以事件串流送出、以 bookmark 標記結束，避免 API Server 一次組出巨大 response 造成記憶體尖峰。API Server 端在 v1.34 起預設啟用（beta）。
+
+### resourceVersion semantics for reads
+
+| 請求參數                                       | 語意                               | 來源                                                                                                           |
+| ---------------------------------------------- | ---------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `resourceVersion` 未設定                       | **Most recent**（consistent read） | 由 watch cache 在確認已追上 etcd 當前 revision 後服務（ConsistentListFromCache，已 GA）；否則 etcd quorum read |
+| `resourceVersion="0"`                          | **Any**：可接受任意舊資料          | Watch cache（最便宜，但可能 stale）                                                                            |
+| `resourceVersion="N"` + `NotOlderThan`（預設） | 至少與 N 一樣新                    | Watch cache（等待追上 N）                                                                                      |
+| `resourceVersion="N"` + `Exact`                | 精確在 N 時的快照                  | etcd（或 cache snapshot，視版本與功能而定）                                                                    |
+| 分頁 `limit` + `continue`                      | 一致的分頁快照                     | 歷史上由 etcd 服務；cache snapshot 功能逐步取代                                                                |
+
+:::note[版本相依]
+「consistent LIST 也可以從 watch cache 服務」是近年的重大變化：API Server 先向 etcd 取得目前 revision（一次輕量的 quorum read），再等 watch cache 追上該 revision 後回應，避免每個 consistent LIST 都把大量資料從 etcd 讀出。此行為需要 etcd 支援 progress notify（v3.4.31+ / v3.5.13+）。舊版 cluster 的 consistent LIST 一律打到 etcd，這是許多大型 cluster etcd 壓力的根源。
+:::
+
+### Optimistic concurrency
+
+每次 UPDATE 都帶著讀到的 `metadata.resourceVersion`。API Server 在 etcd transaction 中比較 key 的 `mod_revision`，不符就回 `409 Conflict`。
+
+```mermaid
+sequenceDiagram
+  accTitle: Updating an object through the API Server with optimistic concurrency
+  accDescr: Two clients read the same object at resourceVersion 7. The first update succeeds and creates version 8. The second update with version 7 fails with 409 Conflict and must re-read and retry.
+  participant A1 as Controller A
+  participant A2 as Controller B
+  participant S as kube-apiserver
+  participant E as etcd
+  A1->>S: GET deploy/web
+  S-->>A1: rv=7
+  A2->>S: GET deploy/web
+  S-->>A2: rv=7
+  A1->>S: PUT deploy/web (rv=7)
+  S->>E: Txn If mod_revision==7 Then Put
+  E-->>S: success (rev 8)
+  S-->>A1: 200 rv=8
+  A2->>S: PUT deploy/web (rv=7)
+  S->>E: Txn If mod_revision==7 Then Put
+  E-->>S: compare failed
+  S-->>A2: 409 Conflict
+  Note over A2: re-GET (rv=8), re-apply change, retry
+```
+
+PATCH（merge/strategic/apply）若不帶 resourceVersion，API Server 會在內部讀取最新版本並套用 patch，必要時自行重試，因此較少遇到 409。這也是 controller 更新 status 時常用 patch 的原因。
+
+### Watch cache
+
+```mermaid
+flowchart LR
+  accTitle: Watch cache architecture
+  accDescr: For each resource type, kube-apiserver keeps one etcd watch feeding an in-memory store and a ring buffer of recent events. Many client watches and cached lists are served from memory.
+  etcd[(etcd)]:::store -- one watch per resource type --> r[Reflector in API Server]:::cp
+  r --> store[In-memory store<br/>current objects, indexed]:::cp
+  r --> ring[Ring buffer of<br/>recent events]:::cp
+  store --> l[LIST rv=0 / consistent LIST<br/>from cache]:::ext
+  ring --> w1[WATCH client 1]:::ext
+  ring --> w2[WATCH client 2..N<br/>kubelets, controllers]:::ext
+  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
+  classDef store fill:#ede9fe,stroke:#7c3aed,color:#0f172a
+  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
+```
+
+- 每個 API Server、每種 resource 對 etcd 只開**一條** watch，再 fan-out 給所有 client — 這是 5,000 個 kubelet 能同時 watch Pod 的關鍵。
+- Ring buffer 只保存**最近一段時間**的事件；client 續傳的 RV 若早於 buffer 起點，就會收到 410。
+- 代價：**記憶體**。API Server 記憶體大致與「物件總量 × 大小」以及 watcher 數量成正比；大量大型 CRD 或 Secret 會直接反映在 API Server RSS。
+- 啟動時 watch cache 需要先從 etcd 初始化；v1.37 中 `WatchCacheInitializationPostStartHook` 已 GA，readiness 會等待 cache 初始化，避免剛啟動的 API Server 把請求全部轉到 etcd。
+
+### API Priority and Fairness
+
+```mermaid
+flowchart LR
+  accTitle: API Priority and Fairness classification and queuing
+  accDescr: Requests are matched to a FlowSchema, which assigns a priority level and a flow distinguisher. Each priority level has a share of concurrency seats and shuffle-sharded queues. When seats and queues are full, the request is rejected with 429.
+  rq[Request<br/>user, verb, resource]:::ext --> fs{FlowSchema<br/>matching by precedence}:::cp
+  fs --> pl1[PriorityLevel: system<br/>node-high, leader-election]:::cp
+  fs --> pl2[PriorityLevel: workload-high]:::cp
+  fs --> pl3[PriorityLevel: workload-low<br/>global-default, catch-all]:::cp
+  pl2 --> q[Shuffle-sharded queues<br/>per flow = user or namespace]:::cp
+  q --> seats[Concurrency seats<br/>share of total server limit]:::cp
+  q -- queues full / timeout --> r429[429 + Retry-After]:::fail
+  fs --> ex[exempt: system:masters<br/>health checks]:::node
+  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
+  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
+  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
+  classDef fail fill:#fee2e2,stroke:#dc2626,color:#0f172a
+```
+
+- 總併發上限仍來自 `--max-requests-inflight` + `--max-mutating-requests-inflight`（預設 400 + 200），APF 啟用時兩者相加後**依 priority level 的 nominal shares 分配**。
+- **Flow**：同一 FlowSchema 內再依 distinguisher（user 或 namespace）分流；**shuffle sharding** 讓一個吵雜的 flow 只會塞滿少數 queue，不會餓死同 priority level 的其他 flow。
+- **Seats**：LIST 這類昂貴請求依預估回傳物件數量佔用多個 seats；WATCH 的初始化與寫入後的 watch 通知也計入成本。
+- **Borrowing**：priority level 可借用其他 level 閒置的 seats（`lendablePercent` / `borrowingLimitPercent`）。
+- 觀察指標：`apiserver_flowcontrol_rejected_requests_total`、`apiserver_flowcontrol_current_inqueue_requests`、`apiserver_flowcontrol_request_wait_duration_seconds`。
+
+### CRDs and API aggregation
+
+| 擴展方式       | 儲存               | 誰處理 request                        | 適用情境                                           |
+| -------------- | ------------------ | ------------------------------------- | -------------------------------------------------- |
+| CRD            | 同一個 etcd        | kube-apiserver 內的 apiextensions     | 宣告式設定 + operator（絕大多數情境）              |
+| Aggregated API | 由擴展 server 決定 | kube-aggregator 代理到你的 API server | 非 etcd 儲存、即時計算（metrics-server）、特殊語意 |
+
+Aggregated API 的可用性會影響 discovery：若某個 APIService `Available=False`，`kubectl api-resources`、namespace 刪除（需要列出所有 resource）與 GC 都可能受影響。
+
+### Server-side apply
+
+- 每個欄位都有 **field manager** 紀錄（`metadata.managedFields`）。
+- 不同 manager 修改同一欄位 → **conflict**（409），除非 `force=true` 取得所有權。
+- 解決 client-side apply 的問題：`last-applied-configuration` annotation 只有 kubectl 知道、其他 controller 的修改會被覆寫或殘留、無法正確處理 list merge。
+- Controller 也可使用 SSA（`client.Apply` / `Patch(..., ApplyPatchType)`）只宣告自己擁有的欄位，這對 operator 與 HPA/GitOps 共存（例如 `spec.replicas`）特別重要。
+
+## Component Interactions
+
+- **API Server ↔ etcd**：每次寫入是一個 etcd transaction（compare `mod_revision` + put）；watch cache 透過 etcd watch 與 progress notify 保持最新。etcd 延遲直接轉成 API 寫入延遲。
+- **API Server ↔ API Server**：無直接狀態共享；彼此透過 Lease（`kube-apiserver-<hash>`，APIServerIdentity）得知對方存在，用於 storage version 與 mixed-version proxy 等功能。
+- **API Server → webhooks / aggregated APIs / kubelet**：outbound 依賴（見 [第 1 章](/k8s-handbook/chapters/01-architecture/#who-talks-to-whom)）。
+- **Client 行為決定負載**：大量 un-paginated LIST、`resourceVersion=""` 的 consistent LIST、頻繁重建 informer，都是最常見的 API 壓力來源。
+
+## Design Trade-offs
+
+| 決策                       | 為什麼                                     | 代價                                                   |
+| -------------------------- | ------------------------------------------ | ------------------------------------------------------ |
+| 無狀態 API Server + etcd   | 簡單水平擴展；一致性交給 etcd              | etcd 成為容量與延遲上限                                |
+| Watch cache                | 將 N 個 watcher 的成本變成 1 條 etcd watch | 記憶體成本；cache 落後時 consistent read 需要等待      |
+| Optimistic concurrency     | 無鎖、高併發                               | 熱點物件（例如 ResourceQuota、大型 ConfigMap）衝突重試 |
+| Webhook 擴展               | 任意邏輯、語言無關                         | 每個寫入多一次網路 round trip；可用性耦合              |
+| APF 取代全域 inflight 限制 | 隔離與公平：一個壞 client 不會拖垮所有人   | 設定複雜；誤分類可能讓重要流量被限流                   |
+
+## Failure Modes
+
+| 情境                    | 症狀                                                      | 本質                                           |
+| ----------------------- | --------------------------------------------------------- | ---------------------------------------------- |
+| etcd 慢（fsync 延遲）   | 寫入 p99 上升，`etcd_request_duration_seconds` 上升       | API Server 等待 etcd                           |
+| Webhook timeout         | 特定資源建立 timeout，讀取正常                            | 寫入路徑上的同步外部依賴                       |
+| Webhook 死結            | Webhook Pod 被刪後無法重建（因為建立 Pod 需要它自己）     | `failurePolicy: Fail` 且未排除自己的 namespace |
+| APF 限流                | 429，`apiserver_flowcontrol_rejected_requests_total` 上升 | Flow 或 priority level 的 seats 不足           |
+| 大 LIST / informer 風暴 | API Server 記憶體尖峰、OOM、重啟後再次被打爆              | 昂貴請求 + thundering herd                     |
+| 憑證過期                | 401；kubelet 無法回報 → node NotReady                     | PKI 生命週期                                   |
+| Aggregated API 不可用   | Discovery 錯誤、namespace 刪除卡住、`kubectl top` 失敗    | APIService unavailable                         |
+
+## Troubleshooting
+
+**API Server latency 的排查順序：**
+
+<Steps>
+
+1. **分解延遲來源**：`apiserver_request_duration_seconds` 依 `verb`、`resource`、`scope` 拆開 — 是 LIST 慢、還是 mutating 慢？
+2. **寫入慢** → 看 `apiserver_admission_webhook_admission_duration_seconds`（哪個 webhook）、`etcd_request_duration_seconds`（API Server 端觀察到的 etcd 延遲）、etcd 的 `wal_fsync` 與 `backend_commit` 延遲（[第 3 章](/k8s-handbook/chapters/03-etcd/#troubleshooting)）。
+3. **讀取慢 / 429** → `apiserver_flowcontrol_*` 看哪個 priority level 在排隊；audit log 依 `user.username` 與 `userAgent` 找出大量 LIST 的 client。
+4. **記憶體 / 重啟** → API Server RSS、`apiserver_storage_objects`（各 resource 物件數）、watcher 數量（`apiserver_registered_watchers`）。
+5. **確認健康檢查**：`/livez`、`/readyz?verbose`，以及前方 load balancer 是否在 API Server 未就緒時就導流。
+
+</Steps>
+
+詳細情境：[API Server latency](/k8s-handbook/troubleshooting/control-plane/#api-server-latency)、[Admission webhook timeout](/k8s-handbook/troubleshooting/control-plane/#admission-webhook-timeout)。
+
+## Interview Questions
+
+<Question id="api-001">
+<Fragment slot="answer">
+
+The request terminates TLS, then authentication identifies the user from a client certificate, token or OIDC. API Priority and Fairness classifies it and may queue or reject it with 429. Authorization — usually Node and RBAC — decides whether the user can perform the verb on the resource. For writes, mutating admission runs, including built-in plugins, mutating admission policies and webhooks; then the object is defaulted and validated against the schema; then validating admission runs, including Pod Security, ValidatingAdmissionPolicy and validating webhooks. Finally the registry converts the object to the storage version and writes it to etcd in a transaction that checks the resourceVersion, and the response returns the new resourceVersion. Watchers get the event through the watch cache.
+
+</Fragment>
+
+答題技巧：**把每個階段對應到錯誤碼**（401 / 429 / 403 / 422 / 409），面試官通常接著問「你看到 X 錯誤，問題在哪一層？」。另外點出：讀取請求不經過 admission；audit 會記錄各階段。
+
+**Visual:** [API request lifecycle](#api-request-lifecycle)、[Admission flow](#admission-control)
+
+**Follow-ups:** APF 為什麼在 authorization 之前？· Dry-run 請求會走到哪一步？（走完 admission，但不寫 etcd；webhook 需 `sideEffects: None`）
+
+**Common mistakes:** 把 validation 放在 mutating admission 之前；忘記 APF。
+
+**Sources:** [Controlling Access to the Kubernetes API](https://kubernetes.io/docs/concepts/security/controlling-access/) · `staging/src/k8s.io/apiserver/pkg/server/config.go` (`DefaultBuildHandlerChain`)
+
+</Question>
+
+<Question id="api-002">
+<Fragment slot="answer">
+
+Mutating admission can change the object — inject sidecars, set defaults, add labels. Validating admission can only accept or reject it. Mutation runs first so that validation sees the final object that will actually be stored; if validation ran first, a later mutation could make an accepted object violate policy. Mutating webhooks run serially and can be reinvoked if a later mutation changes the object; validating webhooks run in parallel because they don't change anything. Today many policies can be written as in-process CEL with ValidatingAdmissionPolicy and MutatingAdmissionPolicy, which avoids the network hop.
+
+</Fragment>
+
+延伸：Pod Security Admission（取代 PodSecurityPolicy）是 validating；ServiceAccount admission 會 mutate（掛載 token volume）；ResourceQuota 在 validating 階段遞增 usage。
+
+**Visual:** [Admission flow](#admission-control)
+
+**Follow-ups:** 兩個 mutating webhook 互相影響時如何保證結果？（reinvocationPolicy、冪等設計）· VAP 與 webhook 的取捨？
+
+**Common mistakes:** 認為 validating webhook 也可以修改物件。
+
+**Sources:** [Admission Control](https://kubernetes.io/docs/reference/access-authn-authz/admission-controllers/) · [Dynamic Admission Control](https://kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/) · [ValidatingAdmissionPolicy](https://kubernetes.io/docs/reference/access-authn-authz/validating-admission-policy/)
+
+</Question>
+
+<Question id="api-003">
+<Fragment slot="answer">
+
+Webhooks are synchronous on the write path. Every matching create or update waits for the webhook up to its timeout, so a slow webhook adds latency to every write and holds API Server concurrency seats, which can cause APF queuing for unrelated requests. If it is unavailable and `failurePolicy` is Fail, all matching writes fail — and if it matches Pods cluster-wide, controllers can't create Pods, including the webhook's own Pods, which is a deadlock. I design webhooks with short timeouts, narrow rules plus matchConditions, namespace selectors that exclude kube-system and the webhook's own namespace, multiple replicas with a PDB, and Ignore for non-critical mutations. Where possible I replace them with CEL admission policies that run in-process.
+
+</Fragment>
+
+可觀測性：`apiserver_admission_webhook_admission_duration_seconds`、`apiserver_admission_webhook_rejection_count`、`apiserver_admission_webhook_request_total`。EKS 上常見問題是 control plane 無法連到 webhook Service 所在的 port（security group）。
+
+**Visual:** [Webhook safety checklist](#admission-control)
+
+**Follow-ups:** 如果 webhook 已經造成死結，如何恢復？（刪除或修改 `ValidatingWebhookConfiguration`/`MutatingWebhookConfiguration`，需 cluster-admin）· 為什麼 webhook 不該攔截 Lease 或 Event？
+
+**Common mistakes:** 只想到「webhook 掛了會擋寫入」，沒想到慢 webhook 佔用 seats 影響其他請求。
+
+**Sources:** [Dynamic Admission Control – best practices](https://kubernetes.io/docs/concepts/cluster-administration/admission-webhooks-good-practices/)
+
+</Question>
+
+<Question id="api-004">
+<Fragment slot="answer">
+
+A client first LISTs to get the full state and the collection's resourceVersion, then opens a WATCH from that resourceVersion to receive ADDED, MODIFIED and DELETED events, plus periodic BOOKMARK events that advance its position. If the connection drops, it resumes from the last resourceVersion it saw. If that version is no longer available — because etcd compacted it or it fell out of the watch cache window — the server returns 410 Gone, and the client must re-list and start a new watch. That's why watches are not an exactly-once queue: controllers must be level-triggered and recompute from current state.
+
+</Fragment>
+
+Informer 的 Reflector 正是這個 loop：`ListAndWatch` → 斷線續傳 → 410 時 relist。大量 client 同時 relist 是 API Server 恢復時的負載尖峰來源；streaming list（`sendInitialEvents=true`）降低大型初始 LIST 的記憶體成本。
+
+**Visual:** [List/Watch sequence](#list-and-watch-semantics)
+
+**Follow-ups:** Bookmark 解決什麼問題？· 如何避免 relist storm？· Informer resync 與 relist 有何不同？（resync 只是從本地 cache 重新觸發 handler，不打 API）
+
+**Common mistakes:** 認為 watch 事件不會遺失、或 resync 會重新打 API Server。
+
+**Sources:** [API Concepts – efficient detection of changes](https://kubernetes.io/docs/reference/using-api/api-concepts/#efficient-detection-of-changes) · `client-go/tools/cache/reflector.go`
+
+</Question>
+
+<Question id="api-005">
+<Fragment slot="answer">
+
+Every object carries a resourceVersion derived from etcd's modification revision. An update includes the version the client read; the API Server performs an etcd transaction that only writes if the key's current mod revision still matches. If someone else wrote in between, the comparison fails and the client gets 409 Conflict. The correct handling is to re-read the latest object, reapply the intended change, and retry — client-go's `RetryOnConflict` does this. Patches without a resourceVersion are applied server-side to the latest version, so they conflict less, while server-side apply adds field-level ownership conflicts on top.
+
+</Fragment>
+
+沒有鎖，因此高併發；代價是熱點物件的重試。注意：409 有兩種 — **resourceVersion 衝突**與 **SSA field manager 衝突**（訊息不同）。另外 `AlreadyExists` 也是 409。
+
+**Visual:** [Optimistic concurrency sequence](#optimistic-concurrency)
+
+**Follow-ups:** 為什麼不用悲觀鎖？· 多個 controller 同時更新同一物件的 status 有什麼風險？
+
+**Common mistakes:** 遇到 409 就以舊物件強制覆寫（會吃掉別人的修改）。
+
+**Sources:** [API Concepts – resource versions](https://kubernetes.io/docs/reference/using-api/api-concepts/#resource-versions) · `staging/src/k8s.io/apiserver/pkg/storage/etcd3/store.go` (`GuaranteedUpdate`)
+
+</Question>
+
+<Question id="api-006">
+<Fragment slot="answer">
+
+For each resource type, each API Server keeps a single etcd watch that feeds an in-memory store of current objects and a ring buffer of recent events. Client watches are served from the ring buffer and many LISTs from the store, so thousands of watchers cost one etcd watch. A LIST with `resourceVersion=0` accepts any data and is served directly from cache, possibly stale. A LIST with a specific version and NotOlderThan waits until the cache reaches it. A LIST with no resourceVersion needs a consistent read; in current versions the API Server asks etcd for its current revision and waits for the cache to catch up before serving it, instead of reading everything from etcd. Exact-version and some paginated reads may still go to etcd.
+
+</Fragment>
+
+這題分辨「會用」與「懂內部」。延伸重點：
+
+- Cache 只保存最近的事件；續傳 RV 太舊 → 410。
+- API Server 記憶體與 watch cache 大小成正比。
+- 舊版本（ConsistentListFromCache 之前）consistent LIST 一律打 etcd，這是大型 cluster etcd 負載的主要來源之一。
+
+**Visual:** [Watch cache diagram](#watch-cache)、[resourceVersion table](#resourceversion-semantics-for-reads)
+
+**Follow-ups:** 為什麼 `kubectl get pods -A` 在大 cluster 很慢？· 為何 informer 初始 LIST 常用 `resourceVersion=0`？風險是什麼？（可能 stale，例如剛 failover 到落後的 API Server）
+
+**Common mistakes:** 說「所有 GET 都打 etcd」或「cache 永遠是最新的」。
+
+**Sources:** [API Concepts – semantics for get and list](https://kubernetes.io/docs/reference/using-api/api-concepts/#semantics-for-get-and-list) · KEP-2340 Consistent reads from cache (`keps/sig-api-machinery/2340-Consistent-reads-from-cache`) · `staging/src/k8s.io/apiserver/pkg/storage/cacher/`
+
+</Question>
+
+<Question id="api-007">
+<Fragment slot="answer">
+
+The old model had two global limits — max in-flight read and mutating requests — so one misbehaving client could consume all capacity and starve kubelets or controllers. APF classifies each request with FlowSchemas into priority levels, each with a share of the server's total concurrency, and within a level it separates flows, such as per user or namespace, using shuffle-sharded fair queuing. Expensive requests like large LISTs occupy more seats. If a level's seats and queues are full, requests get 429 with Retry-After. System-critical traffic like leader election and node heartbeats has its own levels, so a noisy tenant degrades only its own flow.
+
+</Fragment>
+
+實務：自訂 FlowSchema 把某個高流量 operator 隔離到自己的 priority level；觀察 `apiserver_flowcontrol_current_executing_seats` 與 `rejected_requests_total`。APF 是 **per API Server instance**，總容量隨 replica 數增加。
+
+**Visual:** [APF diagram](#api-priority-and-fairness)
+
+**Follow-ups:** 為什麼 WATCH 不長期佔用 seats？· shuffle sharding 如何降低 noisy neighbor 影響？
+
+**Common mistakes:** 以為 APF 是 rate limiting（每秒請求數）；它是**併發**與公平排隊。
+
+**Sources:** [API Priority and Fairness](https://kubernetes.io/docs/concepts/cluster-administration/flow-control/) · `staging/src/k8s.io/apiserver/pkg/apis/flowcontrol/bootstrap/default.go`
+
+</Question>
+
+<Question id="api-008">
+<Fragment slot="answer">
+
+Client-side apply computes a three-way merge in kubectl using the last-applied annotation, so only kubectl knows what it owns; changes made by controllers or other tools are invisible to it and can be overwritten or left behind. Server-side apply moves the merge into the API Server and tracks ownership per field in managedFields. Each manager declares only the fields it cares about; if two managers set the same field to different values, the API Server returns a conflict unless one forces ownership. This makes it safe for GitOps tools, HPA and operators to share an object, for example by letting HPA own `spec.replicas`.
+
+</Fragment>
+
+ArgoCD 經驗可以接在這裡：GitOps 工具與 HPA 搶 `spec.replicas` 的典型衝突，SSA 透過欄位擁有權解決；ArgoCD 也支援 server-side apply 選項。
+
+**Visual:** [Server-side apply](#server-side-apply)
+
+**Follow-ups:** managedFields 會讓物件變大嗎？· Controller 用 SSA 更新 status 的好處？
+
+**Common mistakes:** 認為 SSA 只是「在 server 端跑 kubectl apply」。
+
+**Sources:** [Server-Side Apply](https://kubernetes.io/docs/reference/using-api/server-side-apply/)
+
+</Question>
+
+<Question id="api-009">
+<Fragment slot="answer">
+
+A resource can be served in several versions, but etcd stores each object in one storage version. On read, the API Server converts from the stored version to the requested one; for built-in types it converts through an internal hub version, and for CRDs either no conversion or a conversion webhook. Changing the storage version doesn't rewrite existing data, so old objects stay in the old version until they are rewritten. Before removing a version you must migrate storage — rewrite every object — and then remove the old version from the CRD's `status.storedVersions`, otherwise objects stored in that version become unreadable.
+
+</Fragment>
+
+CRD conversion webhook 也在讀取路徑上 — 它掛掉時，**讀取**該 CRD 的非儲存版本也會失敗，影響 informer 與 GC。
+
+**Visual:** [Storage layer](#storage-layer-and-api-versions)
+
+**Follow-ups:** 升級 Kubernetes 時 deprecated API 被移除會發生什麼？（client 用舊版本請求會 404，但 etcd 中的資料已是新儲存版本）
+
+**Common mistakes:** 以為移除 served version 會自動轉換既有資料。
+
+**Sources:** [Versions in CRDs](https://kubernetes.io/docs/tasks/extend-kubernetes/custom-resources/custom-resource-definition-versioning/) · [Deprecated API migration guide](https://kubernetes.io/docs/reference/using-api/deprecation-guide/)
+
+</Question>
+
+<Question id="api-010">
+<Fragment slot="answer">
+
+CRDs add new resource types that the kube-apiserver itself serves and stores in etcd, with OpenAPI validation, CEL rules, subresources and optional conversion webhooks — that covers most operator use cases. API aggregation registers an APIService so the kube-aggregator proxies a whole API group to a separate API server you run. That server can store data anywhere or compute it on the fly, like metrics-server, and implement custom semantics, but you must operate it, and if it's unavailable, discovery and anything that enumerates all resources, like namespace deletion, can be affected.
+
+</Fragment>
+
+**Visual:** [CRDs and aggregation table](#crds-and-api-aggregation)
+
+**Follow-ups:** `kubectl top` 背後走哪條路？· APIService `Available=False` 會造成哪些連鎖問題？
+
+**Common mistakes:** 認為 metrics-server 的資料存在 etcd。
+
+**Sources:** [Extending the Kubernetes API with the aggregation layer](https://kubernetes.io/docs/concepts/extend-kubernetes/api-extension/apiserver-aggregation/) · [Custom Resources](https://kubernetes.io/docs/concepts/extend-kubernetes/api-extension/custom-resources/)
+
+</Question>
+
+<Question id="api-011">
+<Fragment slot="answer">
+
+First I split request latency by verb and resource from `apiserver_request_duration_seconds` to see whether writes, LISTs or a specific resource are slow. If writes are slow, I check webhook latency metrics and the API Server's view of etcd latency, then etcd's WAL fsync and backend commit latency and leader changes. If reads are slow or I see 429s, I look at APF metrics for queuing per priority level and use audit logs to find the user agents issuing expensive LISTs or high request rates. I also check API Server memory and restarts, object counts per resource, and watcher counts. Mitigations depend on the cause: fix or bypass the webhook, throttle or fix the noisy client, add an APF FlowSchema, scale the API Server, or fix etcd disk performance.
+
+</Fragment>
+
+答題框架：**分解 → 假設 → 證據 → 緩解**。強調「先分辨 latency 在哪一層」，而不是直接說「加機器」。
+
+**Visual:** [Troubleshooting steps](#troubleshooting)、[情境：API Server latency](/k8s-handbook/troubleshooting/control-plane/#api-server-latency)
+
+**Follow-ups:** 在 EKS 上看不到 etcd metrics，你怎麼判斷？（API Server 端的 `etcd_request_duration_seconds`、CloudWatch control plane logs、audit）· 怎麼證明是某個 operator 造成的？
+
+**Common mistakes:** 只看平均延遲；沒有依 verb/resource 拆分；忽略 client 端行為。
+
+**Sources:** [Kubernetes metrics reference](https://kubernetes.io/docs/reference/instrumentation/metrics/) · [Auditing](https://kubernetes.io/docs/tasks/debug/debug-cluster/audit/)
+
+</Question>
+
+<Question id="api-012">
+<Fragment slot="answer">
+
+The kubelet requests a token for the Pod's ServiceAccount through the TokenRequest API and mounts it as a projected volume. The token is a JWT signed by the API Server's service account key, with an audience, an expiry, and a binding to the Pod object, so it becomes invalid when the Pod is deleted. The kubelet refreshes it before expiry. The API Server validates the signature and claims and maps the token to `system:serviceaccount:<namespace>:<name>` plus groups, and RBAC decides what it can do. Legacy long-lived Secret-based tokens are no longer auto-created. The same OIDC-style tokens can be exchanged for cloud credentials, which is how IRSA works on EKS.
+
+</Fragment>
+
+連結你的 EKS 經驗：IRSA/EKS Pod Identity 都依賴 projected ServiceAccount token 與 audience；這也說明為什麼 API Server 的 `--service-account-issuer` 與 signing key 輪替是 self-managed cluster 的重要運維項目。
+
+**Visual:** [Certificate trust relationships](/k8s-handbook/chapters/13-reliability-lifecycle/#certificates-and-trust)
+
+**Follow-ups:** 舊的 Secret-based token 有什麼風險？· `automountServiceAccountToken: false` 的用途？
+
+**Common mistakes:** 以為 ServiceAccount token 永不過期。
+
+**Sources:** [Managing Service Accounts](https://kubernetes.io/docs/reference/access-authn-authz/service-accounts-admin/) · [Authenticating](https://kubernetes.io/docs/reference/access-authn-authz/authentication/)
+
+</Question>
+
+## Common Misconceptions
+
+| 錯誤說法                             | 正確理解                                                        |
+| ------------------------------------ | --------------------------------------------------------------- |
+| 所有 GET/LIST 都直接讀 etcd          | 大部分由 watch cache 服務；只有特定一致性需求才讀 etcd          |
+| Watch 保證每個事件剛好送達一次       | 可能斷線、410、需要 relist；只保證最終狀態                      |
+| APF 是每秒請求數的 rate limit        | APF 管理的是併發 seats 與公平排隊                               |
+| resourceVersion 可以比較大小判斷新舊 | API 契約上是 opaque；只能做相等比較（實作上來自 etcd revision） |
+| Webhook 只在掛掉時才有影響           | 慢 webhook 佔用 seats、增加所有寫入延遲                         |
+| 移除 CRD 舊版本會自動轉換資料        | 需要 storage version migration                                  |
+
+## References
+
+- Docs: [Controlling Access](https://kubernetes.io/docs/concepts/security/controlling-access/) · [API Concepts](https://kubernetes.io/docs/reference/using-api/api-concepts/) · [API Priority and Fairness](https://kubernetes.io/docs/concepts/cluster-administration/flow-control/) · [Admission Controllers](https://kubernetes.io/docs/reference/access-authn-authz/admission-controllers/) · [Server-Side Apply](https://kubernetes.io/docs/reference/using-api/server-side-apply/)
+- Source (v1.37.3): `staging/src/k8s.io/apiserver/pkg/server/config.go`, `pkg/endpoints/filters/`, `pkg/storage/cacher/`, `pkg/storage/etcd3/store.go`, `pkg/util/flowcontrol/`
+- KEPs: KEP-1040 API Priority and Fairness · KEP-2340 Consistent reads from cache · KEP-3157 WatchList (streaming lists) · KEP-555 Server-side apply

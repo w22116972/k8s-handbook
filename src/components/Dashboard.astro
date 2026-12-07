@@ -1,0 +1,134 @@
+---
+import { chapters, weeks } from '../data/chapters';
+import { questions } from '../data/questions';
+
+const base = import.meta.env.BASE_URL.replace(/\/?$/, '/');
+const qCount = (slug: string) => questions.filter((q) => q.chapter === slug).length;
+const byNo = new Map(chapters.map((c) => [c.no, c]));
+---
+
+<div class="kd not-content">
+  <div class="kd-stats" aria-live="polite">
+    <div>
+      <strong class="kd-ch">0</strong>
+      <span>/ {chapters.length} 章完成</span>
+    </div>
+    <div>
+      <strong class="kd-qu">0</strong>
+      <span>/ {questions.length} 題已理解</span>
+    </div>
+    <div>
+      <strong class="kd-qr">0</strong>
+      <span>題待複習</span>
+    </div>
+    <div>
+      <strong class="kd-qb">0</strong>
+      <span>個書籤</span>
+    </div>
+  </div>
+  <div
+    class="kd-bar"
+    role="progressbar"
+    aria-label="Chapter completion"
+    aria-valuemin="0"
+    aria-valuemax="100"
+    aria-valuenow="0"
+  >
+    <div></div>
+  </div>
+
+  <h2 id="eight-week-path">八週路線 · Eight-week path</h2>
+  <ol class="kd-weeks">
+    {weeks.map((w) => (
+      <li>
+        <span class="kd-week">W{w.week}</span>
+        <span class="kd-theme">{w.theme}</span>
+        <span class="kd-links">
+          {w.chapters.map((n) => {
+            const c = byNo.get(n)!;
+            return (
+              <a href={`${base}${c.slug}/`} data-chapter={c.slug}>
+                {String(n).padStart(2, '0')}
+              </a>
+            );
+          })}
+          {w.extra && (
+            <a href={`${base}${w.extra}/`} class="kd-lab">
+              Lab
+            </a>
+          )}
+        </span>
+      </li>
+    ))}
+  </ol>
+
+  <h2 id="chapters">章節 · Chapters</h2>
+  <div class="kd-table-wrap">
+    <table class="kd-table">
+      <thead>
+        <tr>
+          <th scope="col">#</th>
+          <th scope="col">Chapter</th>
+          <th scope="col">Week</th>
+          <th scope="col">時間</th>
+          <th scope="col">難度</th>
+          <th scope="col">Relevance</th>
+          <th scope="col">題數</th>
+          <th scope="col">狀態</th>
+        </tr>
+      </thead>
+      <tbody>
+        {chapters.map((c) => (
+          <tr data-chapter={c.slug}>
+            <td>{String(c.no).padStart(2, '0')}</td>
+            <td>
+              <a href={`${base}${c.slug}/`}>{c.title}</a> <span class="kd-prio">{c.priority}</span>
+            </td>
+            <td>W{c.week}</td>
+            <td>{c.minutes}m</td>
+            <td>{c.difficulty}</td>
+            <td aria-label={`${c.relevance} of 5`}>
+              {'●'.repeat(c.relevance)}
+              {'○'.repeat(5 - c.relevance)}
+            </td>
+            <td>{qCount(c.slug)}</td>
+            <td class="kd-status">—</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<script>
+  import { load, onChange } from '../scripts/progress';
+
+  const root = document.querySelector<HTMLElement>('.kd');
+  if (root) {
+    const render = () => {
+      const s = load();
+      const rows = root.querySelectorAll<HTMLTableRowElement>('tr[data-chapter]');
+      let done = 0;
+      rows.forEach((r) => {
+        const ok = s.chapters[r.dataset.chapter!] === true;
+        if (ok) done++;
+        r.classList.toggle('kd-done', ok);
+        r.querySelector('.kd-status')!.textContent = ok ? '✓' : '—';
+      });
+      root.querySelectorAll<HTMLAnchorElement>('.kd-links a[data-chapter]').forEach((a) => {
+        a.classList.toggle('kd-done', s.chapters[a.dataset.chapter!] === true);
+      });
+      const qs = Object.values(s.questions);
+      root.querySelector('.kd-ch')!.textContent = String(done);
+      root.querySelector('.kd-qu')!.textContent = String(qs.filter((q) => q.understood).length);
+      root.querySelector('.kd-qr')!.textContent = String(qs.filter((q) => q.review).length);
+      root.querySelector('.kd-qb')!.textContent = String(qs.filter((q) => q.bookmark).length);
+      const pct = rows.length ? Math.round((done / rows.length) * 100) : 0;
+      const bar = root.querySelector<HTMLElement>('.kd-bar')!;
+      bar.setAttribute('aria-valuenow', String(pct));
+      bar.querySelector<HTMLElement>('div')!.style.width = `${pct}%`;
+    };
+    render();
+    onChange(render);
+  }
+</script>

@@ -1,0 +1,661 @@
+---
+title: 13 · Cluster Reliability and Lifecycle
+description: Highly available control planes, stacked versus external etcd, API server load balancing, control plane failover, node failure detection and eviction, graceful and non-graceful node shutdown, cluster bootstrap, certificates and rotation, upgrades and version skew, cluster validation, disaster recovery, backup and restore, multi-cluster management, and managed versus self-managed responsibilities.
+---
+
+import Question from '../../../components/Question.astro';
+import { Steps } from '@astrojs/starlight/components';
+
+## Learning Objectives
+
+前面各章講元件「怎麼運作」；這章講叢集**怎麼活下去**：元件或 node 故障時發生什麼、如何升級而不中斷、資料毀損時如何回到過去。面試會考：
+
+- HA control plane 的組成：stacked vs external etcd、API server 前的 load balancer、controller / scheduler 的 leader election，以及每一層的故障語意。
+- Node 故障偵測與驅逐的完整時間軸（50 秒、300 秒），以及 zone disruption 時 node lifecycle controller **刻意放慢或停止驅逐**的原因。
+- Graceful node shutdown 與 non-graceful shutdown（out-of-service taint）。
+- 叢集 bootstrap 與 PKI：哪些 CA、哪些憑證、誰信任誰、過期時會發生什麼。
+- 升級順序、version skew、升級後的驗證。
+- Disaster recovery：etcd snapshot 能救什麼、不能救什麼；GitOps 重建與資源層級備份；多叢集策略。
+- Managed 與 self-managed 的責任分界。
+
+## Mental Model
+
+> **Kubernetes 的可靠性來自兩件事：控制平面每一層都可以被替換（多副本 + leader election + quorum），以及資料平面在控制平面不在時繼續運作。** 但「繼續運作」不等於「自我修復」：沒有 API server 時，壞掉的東西不會被修好。
+
+| 層              | 冗餘方式                         | 故障時                                                                                       | 誰決定「它死了」                 |
+| --------------- | -------------------------------- | -------------------------------------------------------------------------------------------- | -------------------------------- |
+| etcd            | Raft quorum（3 或 5 個 members） | 失去 quorum → 不能寫入（[Ch.03](/k8s-handbook/chapters/03-etcd/#raft-consensus-and-quorum)） | Raft election timeout            |
+| kube-apiserver  | 多個 active 副本 + load balancer | 剩餘副本繼續服務；LB 必須把故障副本移出                                                      | LB health check                  |
+| KCM / scheduler | 多副本，一個 leader（Lease）     | Lease 過期後其他副本接手（[Ch.05](/k8s-handbook/chapters/05-controllers/#leader-election)）  | Lease duration（預設 15s）       |
+| Node            | 多 node + workload replicas      | Pods 在 node 上停擺，等待控制平面判定並在別處重建                                            | Node lifecycle controller（50s） |
+| Workload        | Replicas、PDB、topology spread   | 剩餘 replicas 承接流量                                                                       | Readiness、controller            |
+
+## Architecture
+
+```mermaid
+flowchart TB
+  accTitle: Highly available control plane with stacked etcd
+  accDescr: Clients, kubelets and kube-proxy reach the API through a TCP load balancer in front of port 6443. Three control plane nodes, each in a different zone, run kube-apiserver, kube-controller-manager, kube-scheduler and an etcd member. All three API servers are active. Only one controller manager and one scheduler are the leader at any time, coordinated through Lease objects. The three etcd members form one Raft cluster and each API server talks to etcd.
+  clients["kubectl, kubelets,<br/>kube-proxy, controllers"]:::ext --> lb["Load balancer<br/>TCP :6443 health check"]:::net
+  subgraph cp1["Control plane node · zone a"]
+    api1["kube-apiserver"]:::cp
+    kcm1["KCM (leader)"]:::cp
+    sch1["scheduler"]:::cp
+    e1[("etcd")]:::store
+  end
+  subgraph cp2["Control plane node · zone b"]
+    api2["kube-apiserver"]:::cp
+    kcm2["KCM (standby)"]:::cp
+    sch2["scheduler (leader)"]:::cp
+    e2[("etcd")]:::store
+  end
+  subgraph cp3["Control plane node · zone c"]
+    api3["kube-apiserver"]:::cp
+    kcm3["KCM (standby)"]:::cp
+    sch3["scheduler"]:::cp
+    e3[("etcd")]:::store
+  end
+  lb --> api1 & api2 & api3
+  e1 <-->|"Raft peer :2380"| e2
+  e2 <-->|"Raft peer :2380"| e3
+  e1 <-->|"Raft peer :2380"| e3
+  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
+  classDef store fill:#ede9fe,stroke:#7c3aed,color:#0f172a
+  classDef net fill:#ffedd5,stroke:#ea580c,color:#0f172a
+  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
+```
+
+- **API server 是 active-active**：每個副本都能處理請求，因為狀態都在 etcd，API server 本身（除了 watch cache）是無狀態的。
+- **KCM 與 scheduler 是 active-standby**：同時只有一個 leader 在做事，其他副本只在等 Lease。兩個 scheduler 同時排程會造成重複決策，兩個 ReplicaSet controller 同時運作會多建 Pods。
+- **etcd 是 quorum**：3 個 members 容忍 1 個故障，5 個容忍 2 個；偶數 members 不增加容錯（[Ch.03](/k8s-handbook/chapters/03-etcd/#raft-consensus-and-quorum)）。
+
+## Internal Mechanism
+
+### Highly available control planes: stacked versus external etcd
+
+依 kubeadm 文件（`setup/production-environment/tools/kubeadm/ha-topology.md`）：
+
+| 拓撲              | 組成                                                                         | 優點                                                                                  | 缺點                                                                                                      |
+| ----------------- | ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| **Stacked etcd**  | 每個 control plane node 同時跑 API server、KCM、scheduler 與一個 etcd member | 主機數少、部署與管理簡單                                                              | **耦合失敗**：一台 node 掛掉同時失去一個 etcd member 與一個 API server；至少需要 3 台 control plane nodes |
+| **External etcd** | etcd 跑在獨立主機上，每個 API server 連到 etcd 叢集                          | 失去一個 control plane 或 etcd member 對冗餘的影響較小；etcd 可以獨立調校（專用磁碟） | 主機數加倍：至少 3 台 control plane + 3 台 etcd                                                           |
+
+選擇時的實際考量：
+
+- **etcd 對磁碟延遲極敏感**（[Ch.03](/k8s-handbook/chapters/03-etcd/)）。Stacked 時 API server 的 CPU / memory 尖峰（大量 LIST）會和 etcd 搶資源；external 讓 etcd 有專屬的主機與 SSD。
+- **Failure domain**：三個 control plane nodes 應分散在三個 zones。兩個 zones 的部署無法撐過「失去較大的那個 zone」：3 個 members 放在 2 個 zones，一定有一個 zone 有 2 個，失去它就失去 quorum。
+- **Managed Kubernetes**（EKS、GKE、AKS）：雲端供應商負責這一層，你看不到 etcd，也無法選擇拓撲。
+
+### API server load balancing
+
+API server 前面需要一個穩定的端點，所有 kubelets、kube-proxy、controllers 與使用者都連到它。
+
+| 設計要點           | 說明                                                                                                                                                                                        |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| L4（TCP）轉送      | kubeadm 文件建議使用 TCP forwarding load balancer：TLS 由 API server 自己終結，client 憑證驗證才會成立（L7 終結會破壞 mTLS）                                                                |
+| Health check       | kubeadm 文件的範例是 **TCP check** 在 `:6443`。TCP check 只能確認 port 有在 listen，**無法發現「process 活著但連不到 etcd」**的副本。更精確的做法是 HTTPS check `/readyz`（未就緒時回 500） |
+| 憑證 SAN           | API server 的 serving 憑證必須包含 LB 的 DNS 名稱 / IP，否則 client 驗證失敗                                                                                                                |
+| 長連線             | Watch 是長連線；副本下線時既有 watch 斷開，clients 透過 LB 重連到其他副本，並以 resourceVersion 續傳（[Ch.02](/k8s-handbook/chapters/02-api-server/#list-and-watch-semantics)）             |
+| In-cluster clients | Pods 透過 `default/kubernetes` Service 連 API server；它的 endpoints 由 API servers 自己維護，正常下線的副本會被移出                                                                        |
+
+**Health check 設計是 HA 中最常被忽略的一環**：[Control plane failover](/k8s-handbook/troubleshooting/lifecycle-infra/#control-plane-failover) 情境就是 etcd member 死掉後，同一台 node 上的 API server 回 500，但 TCP health check 仍把它留在 LB 後面，造成約 1/3 的請求失敗。
+
+### Control plane failover
+
+一台 control plane node 突然消失時，各層依序反應：
+
+<Steps>
+
+1. **etcd**：剩下的 2 個 members 仍有 quorum。若死掉的是 leader，followers 在 election timeout 後選出新 leader，期間寫入暫停（通常數秒內）。
+2. **API server**：LB 的 health check 失敗數次後把該副本移出。在此之前，被導到它的請求失敗或逾時；clients（client-go）會重試。
+3. **Watches**：連到故障副本的 watches 斷開；informers 重新連線並從最後的 resourceVersion 繼續，若 resourceVersion 已被 compact 則重新 LIST（[Ch.05](/k8s-handbook/chapters/05-controllers/#list-and-watch-in-client-go)）。
+4. **Leader election**：若 KCM 或 scheduler 的 leader 在這台 node 上，它的 Lease 不再續約。預設 `--leader-elect-lease-duration` 15 秒、renew deadline 10 秒、retry period 2 秒，其他副本最多約 15 秒後接手，接手後先同步 informer cache 才開始 reconcile。
+5. **Workloads**：不受影響。資料平面不依賴控制平面的連續存在。
+
+</Steps>
+
+Leader 失去 Lease 時（例如因 API server / etcd 延遲無法在 renew deadline 內續約），它會**主動退出 process**，由 kubelet 重啟，而不是繼續以「可能已經不是 leader」的身分執行。這是正確的設計（避免 split brain），但 etcd 延遲時會表現為 KCM / scheduler 反覆重啟（[Controller manager unavailable](/k8s-handbook/troubleshooting/control-plane/#controller-manager-unavailable)）。
+
+### Failure domains
+
+Failure domain 的完整分類見 [Ch.01 Failure domains](/k8s-handbook/chapters/01-architecture/#failure-domains)。對叢集生命週期最重要的是：
+
+- **Control plane 分散在 3 個 zones**，etcd member 數為奇數。
+- **Workload 分散**：`topologySpreadConstraints`（zone、hostname）讓單一 zone 故障只影響部分 replicas；搭配 PDB 限制自願性中斷。
+- **共享 add-ons**（CoreDNS、CNI、ingress controller、admission webhooks）是**隱藏的叢集級 failure domain**：它們的故障影響所有 workloads。給它們足夠的 replicas、spread、PDB 與 `system-cluster-critical` priority。
+- **Zonal 資源綁定**：zonal PV、單 zone 的 node group、只在某些 zone 有的 GPU instances，會讓 workload 在 zone 故障時無處可去（[Ch.11 Volume topology](/k8s-handbook/chapters/11-storage/#volume-topology-and-waitforfirstconsumer)）。
+
+### Node failure detection and eviction
+
+```mermaid
+sequenceDiagram
+  accTitle: Timeline from node failure to Pods being recreated elsewhere
+  accDescr: The kubelet stops renewing its Lease when the node fails. After node-monitor-grace-period, 50 seconds by default, the node lifecycle controller marks the Ready condition Unknown and adds the unreachable NoSchedule and NoExecute taints. Pods carry a default toleration of 300 seconds for the unreachable NoExecute taint, added by the DefaultTolerationSeconds admission plugin. When it expires, the taint eviction controller deletes the Pods, subject to the zone's eviction rate limit. The ReplicaSet controller creates replacements, and the scheduler places them on healthy nodes. StatefulSet Pods and RWO volumes need the old Pod to be confirmed gone, so they remain stuck until the node returns, an operator force-deletes them, or the out-of-service taint is applied.
+  autonumber
+  participant K as kubelet (failed node)
+  participant L as node lifecycle controller
+  participant T as taint eviction controller
+  participant R as ReplicaSet controller
+  participant S as kube-scheduler
+  Note over K: node fails, Lease renewals stop
+  L->>L: no heartbeat for 50s (node-monitor-grace-period)
+  L->>L: Ready=Unknown, add unreachable:NoSchedule and NoExecute taints
+  Note over T: Pods tolerate unreachable:NoExecute for 300s by default
+  T->>T: tolerationSeconds expired → delete Pods (rate limited per zone)
+  R->>R: create replacement Pods
+  S->>S: schedule replacements on healthy nodes
+  Note over K,S: StatefulSet Pods and RWO volumes wait<br/>until the old Pod is confirmed gone
+```
+
+逐段說明（v1.37.3）：
+
+| 階段  | 機制                                                                                                                                       | 預設值                                                                                            |
+| ----- | ------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------- |
+| 心跳  | kubelet 每 10 秒更新 Lease；Node status 只在變化或每 5 分鐘更新（[Ch.06](/k8s-handbook/chapters/06-kubelet/#node-status-and-node-leases)） | —                                                                                                 |
+| 判定  | Node lifecycle controller 在 grace period 內沒看到心跳 → `Ready=Unknown`                                                                   | `node-monitor-grace-period` **50s**（`pkg/controller/nodelifecycle/config/v1alpha1/defaults.go`） |
+| Taint | 加上 `node.kubernetes.io/unreachable`（Unknown）或 `not-ready`（False）的 `NoSchedule` 與 `NoExecute` taints                               | —                                                                                                 |
+| 容忍  | `DefaultTolerationSeconds` admission plugin 為沒有指定的 Pods 加上對這兩個 `NoExecute` taints 的 toleration                                | **300s**                                                                                          |
+| 驅逐  | Toleration 到期後，taint eviction controller 刪除 Pods                                                                                     | 依 zone 狀態限速（下表）                                                                          |
+| 重建  | ReplicaSet / Job 等 controllers 補 Pods；scheduler 排到健康 node                                                                           | —                                                                                                 |
+
+所以預設**約 5 分 50 秒**後 Pods 才在別處重建。想更快的 workload 可以自行設定較短的 `tolerationSeconds`；代價是在短暫的網路抖動中誤判。
+
+**Zone disruption：為什麼大規模故障時驅逐反而會停止**
+
+Node lifecycle controller 依每個 zone 的 not-ready 比例決定驅逐速度（`pkg/controller/nodelifecycle/node_lifecycle_controller.go`、`cmd/kube-controller-manager/app/options/nodelifecyclecontroller.go`）：
+
+| Zone 狀態                        | 條件                                                                      | 驅逐速度                                                                                                               |
+| -------------------------------- | ------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `Normal`                         | 不符合下列條件                                                            | `--node-eviction-rate` **0.1** nodes/秒                                                                                |
+| `PartialDisruption`              | not-ready nodes **> 2** 且比例 **≥ 0.55**（`--unhealthy-zone-threshold`） | `--secondary-node-eviction-rate` **0.01** nodes/秒；**zone 的 node 數 ≤ 50（`--large-cluster-size-threshold`）時為 0** |
+| `FullDisruption`                 | Zone 內沒有任何 Ready node                                                | 回到正常速度（該 zone 整個不可用，搬走是合理的）                                                                       |
+| **所有 zones 都 FullDisruption** | 叢集內沒有任何 Ready node                                                 | **停止所有驅逐**，並移除 taints（log：`Entering master disruption mode`）                                              |
+
+設計理由：當大量 node 同時「失聯」時，更可能的原因是**控制平面自己的網路或負載問題**，而不是真的有大量 node 死掉。此時大量驅逐只會讓情況惡化（Pods 被刪除，卻沒有健康的地方可以去，或 node 其實還活著）。這是一個刻意的安全閥（[Node failure](/k8s-handbook/troubleshooting/lifecycle-infra/#node-failure)）。
+
+**Stateful workloads 的特殊處理**：
+
+- Node 只是**不可達**時，kubelet 無法確認 Pod 已停止。驅逐只是在 API 中設定 deletion timestamp，Pod 卡在 `Terminating`。
+- ReplicaSet 會立即補 Pods（它把 terminating Pods 視為非 active），但 **StatefulSet controller 不會**建立同名的新 Pod，因為兩個 `db-0` 同時存在會破壞 at-most-one 語意。
+- RWO volume 仍 attach 在舊 node，A/D controller 等待 6 分鐘逾時後才強制 detach（[Ch.11 Attach and detach lifecycle](/k8s-handbook/chapters/11-storage/#attach-and-detach-lifecycle)）。
+- 確認 node 已關機後，管理者加上 `node.kubernetes.io/out-of-service=nodeshutdown:NoExecute` taint：Pods 被強制刪除、volumes 立即 detach，StatefulSet 才能在別處重建（non-graceful node shutdown，v1.28 GA）。**在 node 可能仍在執行時加這個 taint，可能造成資料損毀。**
+
+### Graceful node shutdown
+
+計畫性關機（OS 更新、spot instance 回收通知後的關機）時，kubelet 可以透過 **systemd inhibitor locks** 延後關機，先優雅地終止 Pods（`concepts/cluster-administration/node-shutdown.md`）：
+
+- **預設未啟用**：`shutdownGracePeriod` 與 `shutdownGracePeriodCriticalPods` 預設都是 0，兩者都要設為非零值才會生效。
+- 偵測到關機時，kubelet 把 Node 設成 `NotReady`（reason `node is shutting down`），scheduler 不再排 Pods 上來，kubelet 也在 admission 時拒絕新 Pods。
+- 兩階段終止：先終止一般 Pods，再終止 critical Pods。例如 `shutdownGracePeriod=30s`、`shutdownGracePeriodCriticalPods=10s`：前 20 秒給一般 Pods，最後 10 秒給 critical Pods。
+- `shutdownGracePeriodByPodPriority` 可依 PriorityClass 分更多階段。
+- 被這樣終止的 Pods 在 `kubectl get pods` 中顯示為 `Terminated`。
+- 限制：systemd 的 `InhibitDelayMaxSec` 必須大於 `shutdownGracePeriod`（文件提到超過 30 秒時要調整 logind 設定）；不經過 inhibitor lock 的關機（強制斷電、hypervisor 直接停機）無法被偵測，這就是 non-graceful shutdown 的情境。
+
+### Cluster bootstrap
+
+以 kubeadm 為例，`kubeadm init` 依序執行（每一步都是可單獨執行的 phase）：
+
+<Steps>
+
+1. **preflight**：檢查 swap、ports、container runtime、kernel 參數。
+2. **certs**：產生 CA 與所有元件憑證到 `/etc/kubernetes/pki`（見下節）。
+3. **kubeconfig**：為 admin、kubelet、KCM、scheduler 產生 kubeconfig 檔。
+4. **control-plane / etcd**：把 kube-apiserver、KCM、scheduler、（stacked）etcd 的 **static Pod manifests** 寫到 `/etc/kubernetes/manifests`。kubelet 直接執行它們，解決「API server 自己也是 Pod」的雞生蛋問題（[Ch.06 Static Pods](/k8s-handbook/chapters/06-kubelet/#static-pods)）。
+5. **upload-config / upload-certs**：把叢集設定存成 ConfigMap；HA 時可把憑證加密上傳，讓其他 control plane nodes 下載。
+6. **bootstrap-token**：建立 bootstrap token 與 RBAC，讓新 nodes 能用 TLS bootstrap 申請 kubelet 憑證（[Ch.06 TLS bootstrap](/k8s-handbook/chapters/06-kubelet/#node-registration-and-tls-bootstrap)）。
+7. **addon**：安裝 CoreDNS 與 kube-proxy（Cilium kube-proxy replacement 時可跳過，見 [Ch.10](/k8s-handbook/chapters/10-cilium-ebpf/#ebpf-service-load-balancing-and-kube-proxy-replacement)）。
+
+</Steps>
+
+`kubeadm join` 的安全關鍵是 `--discovery-token-ca-cert-hash`：新 node 用它驗證連到的是**真正的** API server（比對 CA 公鑰的 hash），避免被中間人冒充。CNI 不在 kubeadm 範圍內；裝好 CNI 前，nodes 停在 `NotReady`（`NetworkPluginNotReady`）。
+
+### Certificates and trust
+
+```mermaid
+flowchart LR
+  accTitle: Certificate authorities and trust relationships in a kubeadm cluster
+  accDescr: The cluster CA signs the kube-apiserver serving certificate, the API server's client certificate for the kubelet, kubelet client certificates through the CSR API, and client certificates for admins, the controller manager and the scheduler, all of which the API server verifies. A separate etcd CA signs etcd server and peer certificates and the API server's etcd client certificate. A front-proxy CA signs the client certificate the API server uses to call aggregated API servers. The service account key pair is not a CA: the API server signs ServiceAccount tokens with the private key and verifies them with the public key.
+  ca["Cluster CA<br/>pki/ca.crt"]:::cp
+  etcdca["etcd CA<br/>pki/etcd/ca.crt"]:::store
+  fpca["front-proxy CA<br/>pki/front-proxy-ca.crt"]:::cp
+  sa["SA key pair<br/>pki/sa.key, sa.pub<br/>(not a CA)"]:::cp
+  ca --> apisrv["kube-apiserver serving cert<br/>(SANs incl. LB name)"]:::cp
+  ca --> clients["client certs: admin, KCM,<br/>scheduler, kubelet (via CSR)"]:::node
+  ca --> akc["apiserver-kubelet-client"]:::cp
+  etcdca --> etcdcerts["etcd server + peer certs"]:::store
+  etcdca --> aec["apiserver-etcd-client"]:::cp
+  fpca --> fpc["front-proxy-client<br/>(aggregated APIs)"]:::cp
+  sa --> tokens["ServiceAccount tokens<br/>(JWT signatures)"]:::node
+  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
+  classDef store fill:#ede9fe,stroke:#7c3aed,color:#0f172a
+  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
+```
+
+讀這張圖：Kubernetes 用**多個獨立的信任根**，每個只負責一種關係。
+
+| 信任根         | 簽發 / 驗證                                                                                                                       | 若外洩 / 過期                                                                     |
+| -------------- | --------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| Cluster CA     | API server serving 憑證；所有對 API server 的 client 憑證（admin、KCM、scheduler、kubelets）；API server → kubelet 的 client 憑證 | 外洩：任何人都能簽出 `system:masters` 憑證，等同叢集 root；過期：全叢集 mTLS 失效 |
+| etcd CA        | etcd server / peer 憑證；API server 連 etcd 的 client 憑證                                                                        | 與 cluster CA 分開，讓「能連 API」不等於「能直接讀寫 etcd」                       |
+| front-proxy CA | API server 呼叫 aggregated API servers（例如 metrics-server）時使用的 client 憑證                                                 | 只影響 aggregation layer                                                          |
+| SA key pair    | 不是 CA：私鑰簽 ServiceAccount token，公鑰驗證（[Ch.02](/k8s-handbook/chapters/02-api-server/)）                                  | 外洩：可偽造任何 ServiceAccount token；輪替需要同時接受新舊公鑰一段時間           |
+
+**有效期與輪替**（`tasks/administer-cluster/kubeadm/kubeadm-certs.md`）：
+
+- kubeadm 預設：一般憑證 **1 年**（`certificateValidityPeriod: 8760h`），CA **10 年**（`caCertificateValidityPeriod: 87600h`），兩者都可以設定。
+- **控制平面升級時 kubeadm 會更新所有憑證**；每年至少升級一次的叢集通常不會遇到過期問題（可用 `--certificate-renewal=false` 關閉）。
+- `kubeadm certs check-expiration` 列出到期日；`kubeadm certs renew` 手動更新後，必須**重啟 static Pods** 才會載入新憑證。
+- **kubelet 憑證**不在上述列表中：kubelet client 憑證透過 CSR API 自動輪替（`rotateCertificates`，預設啟用）；serving 憑證需要 `serverTLSBootstrap` 加上另外的 approver。
+
+**過期時的症狀**很有辨識度：client 憑證過期時，API server 回 **401 Unauthorized**（API server 以 `RequestClientCert` 模式接受憑證，驗證失敗是在 authentication 層而不是 TLS handshake 層），KCM 與 scheduler 開始失敗，但已執行的 workloads 繼續運作（[Certificate expiration](/k8s-handbook/troubleshooting/control-plane/#certificate-expiration)）。
+
+### Kubernetes upgrades and version skew
+
+**升級順序**（kubeadm 文件 `tasks/administer-cluster/kubeadm/kubeadm-upgrade.md`）：
+
+<Steps>
+
+1. **事前**：閱讀 release notes 的 deprecations 與移除的 API / feature gates；備份 etcd；確認 add-ons（CNI、CSI、ingress、webhooks）支援目標版本。
+2. **第一台 control plane node**：`kubeadm upgrade plan` → `kubeadm upgrade apply v1.37.x`（更新 static Pod manifests、憑證、叢集設定）。
+3. **其他 control plane nodes**：`kubeadm upgrade node`。
+4. **每台 control plane node 的 kubelet**：drain → 升級 kubelet / kubectl 套件 → 重啟 kubelet → uncordon。
+5. **Worker nodes**：逐台（或分批）drain → `kubeadm upgrade node` → 升級 kubelet → uncordon。託管服務常以「建新 node group、遷移、刪舊 node group」取代原地升級。
+6. **事後**：驗證（下節），更新依賴 API 版本的 manifests。
+
+</Steps>
+
+**Version skew 規則**：
+
+| 規則                                                                                                 | 來源 / 驗證狀態                                                                 |
+| ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| 一次只升一個 minor 版本，**不能跳過 minor**                                                          | kubeadm upgrade 文件：「Skipping MINOR versions when upgrading is unsupported」 |
+| kubeadm 可搭配同版本或**舊 1 版**的控制平面元件                                                      | kubeadm 文件（`create-cluster-kubeadm.md`）                                     |
+| kubeadm 可搭配同版本或**舊 3 版**的 kubelet                                                          | kubeadm 文件（`create-cluster-kubeadm.md`）                                     |
+| kubelet **不能比** kube-apiserver 新；最多舊 3 個 minor                                              | Version Skew Policy 頁面（本 repo 的 sparse checkout 未包含，**未驗證**）       |
+| KCM / scheduler 不能比 kube-apiserver 新，最多舊 1 個 minor；HA 時 API servers 之間最多差 1 個 minor | 同上，**未驗證**                                                                |
+
+這些規則的根本原因：**API server 必須先懂新的 API**，其他元件才能使用它。所以永遠是 API server 先升、kubelet 最後升；也因此升級過程中的回滾通常只能回到「API server 的前一版」，而且要注意 etcd 中已用新格式寫入的物件。
+
+**Compatibility version**（`concepts/cluster-administration/compatibility-version.md`）：新版 Kubernetes 的元件可以用 `--emulated-version` 模擬前一個 minor 的 API 與 feature 行為，讓「升級 binary」與「啟用新行為」分成兩步，降低升級風險並保留回滾空間。
+
+**常見升級失敗**（[Failed cluster upgrade](/k8s-handbook/troubleshooting/lifecycle-infra/#failed-cluster-upgrade)）：
+
+- **被移除的 API 版本**：manifests、Helm charts 或 controllers 仍使用已移除的 `apiVersion`。
+- **被移除的 feature gate**：API server 的 flags 中仍指定已移除的 gate，新版 API server 無法啟動。
+- **Admission webhooks** 不相容或在升級期間不可用（[Admission webhook timeout](/k8s-handbook/troubleshooting/control-plane/#admission-webhook-timeout)）。
+- **PDB 阻擋 drain**（[PDB blocking drain](/k8s-handbook/troubleshooting/lifecycle-infra/#pdb-blocking-drain)）。
+
+### Cluster validation
+
+升級、重建或還原後，「元件都 Running」不代表叢集正常。分層驗證：
+
+| 層          | 驗證                                                                                                                           |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| 控制平面    | `/readyz?verbose` 每項檢查通過；etcd `endpoint health` 與 `endpoint status`（leader、DB 大小）；KCM / scheduler Lease 正常續約 |
+| Nodes       | 全部 `Ready`、版本符合預期；kubelet 沒有持續的錯誤；CNI 與 CSI DaemonSets 全部 ready                                           |
+| 網路        | 跨 node Pod-to-Pod、Pod-to-Service、DNS（叢集內外名稱）、外部 ingress 端到端                                                   |
+| 儲存        | 建立 PVC → 掛載 → 寫入 → 刪除的完整流程                                                                                        |
+| API 相容性  | 沒有使用已 deprecated / 移除 API 的 clients（`apiserver_requested_deprecated_apis` metric）                                    |
+| Workloads   | 關鍵應用的 smoke tests 與 SLO dashboards                                                                                       |
+| Conformance | 需要完整驗證時，以 Kubernetes conformance tests（e2e）檢查叢集是否符合 API 規格                                                |
+
+### Disaster recovery
+
+先問：**你要從什麼災難中恢復？** 不同災難需要不同工具：
+
+| 災難                                      | 恢復方式                                                                  | etcd snapshot 有用嗎？                           |
+| ----------------------------------------- | ------------------------------------------------------------------------- | ------------------------------------------------ |
+| 一個 etcd member 掛掉                     | 移除並重新加入 member，從其他 members 同步                                | 不需要                                           |
+| etcd 失去 quorum，但多數 members 資料還在 | 修復 members 恢復 quorum                                                  | 不需要                                           |
+| etcd 資料全毀 / 無法恢復 quorum           | 從 snapshot 還原                                                          | **是**                                           |
+| 誤刪 namespace / 資源                     | 從 GitOps 重新 apply；或資源層級備份工具（例如 Velero）還原單一 namespace | 太粗糙：還原整個 etcd 會讓所有其他變更也回到過去 |
+| PV 資料損毀或誤刪                         | 儲存層快照（VolumeSnapshot、雲端磁碟快照）                                | **否**：etcd 只有 PV 物件，沒有資料              |
+| 整個叢集 / region 消失                    | 在其他地方重建叢集（IaC + GitOps），還原 PV 資料                          | 有時（若要保留完全相同的叢集狀態）               |
+
+**etcd snapshot 還原的影響**（`tasks/administer-cluster/configure-upgrade-etcd.md`）：
+
+<Steps>
+
+1. **停止所有 API server instances**（不能讓它們在還原中寫入）。
+2. 用 `etcdutl snapshot restore` 還原**所有** etcd members（每個 member 都從同一個 snapshot），產生新的 cluster 身分（[Ch.03 WAL, snapshots and recovery](/k8s-handbook/chapters/03-etcd/#wal-snapshots-and-recovery)）。
+3. 重啟所有 API servers。
+4. Upstream 建議**也重啟 kube-scheduler、kube-controller-manager、kubelet**，避免它們依賴過時的資料。
+
+</Steps>
+
+還原後叢集的「時間」回到 snapshot 那一刻：
+
+- Snapshot 之後建立的 Pods、Deployments、Secrets 不存在了；但 node 上可能還在執行它們的 containers（kubelet 會清掉 API 中不存在的 Pods）。
+- Snapshot 之後刪除的物件又回來了；controllers 會依據「舊的期望狀態」重新 reconcile。
+- Snapshot 之後動態建立的 PVs 在 API 中消失，但**雲端磁碟還在**（孤兒資源）。
+- Clients 與 controllers 手上的 resourceVersion 可能比還原後的 etcd 更新，watch cache 與 informers 需要重新同步；etcd 的 `etcdutl snapshot restore --bump-revision --mark-compacted` 選項就是為了讓還原後的 revision 往前跳並強制 clients 重新 LIST（etcd 文件，本 repo 未鏡像，**未驗證**）。
+
+**etcd 以外必須另外備份的東西**：
+
+- `/etc/kubernetes/pki` 的 **CA 私鑰**與 SA key pair：沒有它們，還原的叢集無法驗證既有的 kubelet 憑證與 ServiceAccount tokens。
+- **Encryption at rest 設定與金鑰**（`EncryptionConfiguration` 或 KMS 存取）：etcd snapshot 中的 Secrets 是加密的，沒有金鑰就無法讀取。
+- **PV 中的資料**：用儲存層快照。
+- 叢集外的設定：IaC（Terraform）、GitOps repo、DNS、雲端 IAM。
+
+**RPO / RTO 思維**：etcd snapshot 的 RPO 取決於快照頻率；GitOps 的 RPO 是「最後一次 merge」，但只涵蓋宣告式設定，不涵蓋 runtime 狀態（例如 controllers 建立的資源、HPA 當下的 replicas）。實務上常見的策略是：**叢集是牛不是寵物**（以 IaC + GitOps 重建），**資料是寵物**（PV 快照、資料庫自己的備份與複寫），etcd snapshot 作為 self-managed 叢集的最後手段。
+
+### Multi-cluster management
+
+為什麼要多個叢集：故障隔離（blast radius）、region 冗餘、合規與租戶隔離、規模上限、升級的金絲雀策略（先升一個叢集）。
+
+| 面向         | 常見做法                                                                                                                                                                |
+| ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 叢集生命週期 | IaC（Terraform）或 Cluster API（以 Kubernetes 物件描述叢集，由管理叢集 reconcile 工作叢集）                                                                             |
+| 設定一致性   | GitOps：ArgoCD ApplicationSet / Flux 依叢集 labels 產生每個叢集的應用                                                                                                   |
+| 流量         | 全域 DNS / GSLB 在叢集間切換；跨叢集 service discovery（Cilium Cluster Mesh，見 [Ch.10](/k8s-handbook/chapters/10-cilium-ebpf/#cluster-mesh-fundamentals)；或 MCS API） |
+| 身分與政策   | 集中式 IdP（OIDC）、policy engine（Kyverno / Gatekeeper）的一致設定                                                                                                     |
+| 可觀測性     | 每個叢集的 metrics 匯入集中式系統（Prometheus federation / remote write）                                                                                               |
+
+多叢集的代價：管理平面本身成為新的關鍵依賴（GitOps 控制器、管理叢集），以及設定漂移的風險。
+
+### Managed versus self-managed responsibilities
+
+完整的責任表見 [Ch.01 Self-managed vs managed Kubernetes](/k8s-handbook/chapters/01-architecture/#self-managed-vs-managed-kubernetes)。從生命週期角度看：
+
+| 生命週期工作                         | Self-managed                     | Managed（例如 EKS）                                       |
+| ------------------------------------ | -------------------------------- | --------------------------------------------------------- |
+| Control plane HA 與 etcd 備份        | 你                               | 供應商                                                    |
+| 控制平面憑證輪替                     | 你（kubeadm 升級時自動，或手動） | 供應商                                                    |
+| 控制平面升級                         | 你執行每一步                     | 你觸發，供應商執行                                        |
+| Node 升級、kubelet skew              | 你                               | **你**（managed node group / Karpenter drift 協助）       |
+| Add-ons 相容性（CNI、CSI、webhooks） | 你                               | **你**（部分可用 managed add-ons）                        |
+| 被移除的 API 的遷移                  | 你                               | **你**：供應商升級 API server 不會幫你改 manifests        |
+| Disaster recovery                    | etcd snapshot + GitOps + PV 快照 | 無法存取 etcd：**只能**靠 GitOps / 資源層級備份 + PV 快照 |
+
+面試重點：**託管服務把「控制平面活著」外包了，但「叢集能正確升級」與「資料能恢復」大部分仍是你的責任。**
+
+## Component Interactions
+
+| 互動                              | 介面                   | 失敗時的表現                                                                |
+| --------------------------------- | ---------------------- | --------------------------------------------------------------------------- |
+| Clients → LB → kube-apiserver     | TCP / HTTPS :6443      | Health check 太粗 → 壞掉的副本留在 LB 後面，部分請求失敗                    |
+| kube-apiserver → etcd             | gRPC + mTLS（etcd CA） | etcd quorum 失去或延遲 → 寫入失敗或逾時；leader election 續約失敗           |
+| KCM / scheduler → Lease           | HTTPS                  | 無法在 renew deadline 內續約 → 主動退出並重啟；另一副本接手                 |
+| kubelet → Lease                   | HTTPS                  | 心跳中斷 50 秒 → node `Unknown`、taints、300 秒後驅逐                       |
+| Node lifecycle controller → Nodes | HTTPS                  | 大規模失聯 → zone disruption 規則限速或停止驅逐                             |
+| kubelet → systemd                 | D-Bus inhibitor lock   | 未設定 shutdown grace period → 關機時 Pods 被硬殺                           |
+| kubeadm → static Pod manifests    | 檔案系統               | 錯誤的 manifest（例如引用不存在的檔案或被移除的 flag）→ API server 無法啟動 |
+
+## Design Trade-offs
+
+| 選擇                        | 選項 A               | 選項 B                          | 取捨                                                                                       |
+| --------------------------- | -------------------- | ------------------------------- | ------------------------------------------------------------------------------------------ |
+| etcd 拓撲                   | Stacked              | External                        | Stacked 省主機、簡單；external 隔離故障與資源競爭，但主機加倍                              |
+| etcd members                | 3                    | 5                               | 5 可容忍 2 個故障，但每次寫入要等更多 members，延遲較高                                    |
+| LB health check             | TCP                  | HTTPS `/readyz`                 | TCP 簡單但看不到「活著但壞了」；`/readyz` 精確，但 LB 需支援 HTTPS check 與適當的 TLS 設定 |
+| 驅逐等待                    | 預設 300s toleration | 較短的 `tolerationSeconds`      | 短：恢復快但容易在網路抖動時誤殺；長：穩定但故障時服務降級更久                             |
+| Node 故障時的 stateful 處理 | 等待（安全）         | Out-of-service taint / 強制刪除 | 等待避免雙寫但恢復慢；強制處理快，但 node 其實還活著時可能損毀資料                         |
+| 升級方式                    | 原地升級（in-place） | 藍綠（新 node group / 新叢集）  | 原地省資源；藍綠可快速回滾，但需要容量與流量切換                                           |
+| DR 策略                     | etcd snapshot 還原   | IaC + GitOps 重建               | Snapshot 保留完整狀態但「時光倒流」副作用大；重建乾淨可重現，但不含 runtime 狀態           |
+| 叢集數量                    | 少數大叢集           | 多個小叢集                      | 大叢集資源效率高、管理面少；多叢集故障隔離好，但管理與一致性成本高                         |
+
+## Failure Modes
+
+| 故障                    | 機制                                                   | 症狀                                                              | Troubleshooting                                                                                 |
+| ----------------------- | ------------------------------------------------------ | ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| Control plane node 故障 | Stacked 拓撲同時失去 API server 與 etcd member         | 部分 API 請求失敗；LB health check 不夠精確時持續                 | [Control plane failover](/k8s-handbook/troubleshooting/lifecycle-infra/#control-plane-failover) |
+| etcd quorum 失去        | 多數 members 不可用                                    | API 寫入全部失敗，讀取可能失敗；workloads 繼續執行                | [etcd quorum loss](/k8s-handbook/troubleshooting/control-plane/#etcd-quorum-loss)               |
+| Node 失聯               | 心跳中斷                                               | Node `Unknown`，5 分 50 秒後 Pods 被驅逐；StatefulSet Pods 卡住   | [Node failure](/k8s-handbook/troubleshooting/lifecycle-infra/#node-failure)                     |
+| Zone 大規模失聯         | Partial disruption 規則                                | 驅逐速度降到 0，Pods 不搬走                                       | [Node failure](/k8s-handbook/troubleshooting/lifecycle-infra/#node-failure)                     |
+| 憑證過期                | kubeadm 憑證 1 年到期且未升級                          | 401 Unauthorized；KCM / scheduler 失敗；kubectl 無法使用          | [Certificate expiration](/k8s-handbook/troubleshooting/control-plane/#certificate-expiration)   |
+| 升級失敗                | 被移除的 API / feature gate、skew 違規、webhook 不相容 | API server 起不來、元件 CrashLoop、workloads 部署失敗             | [Failed cluster upgrade](/k8s-handbook/troubleshooting/lifecycle-infra/#failed-cluster-upgrade) |
+| Drain 卡住              | PDB 不允許驅逐                                         | 升級停在某台 node                                                 | [PDB blocking drain](/k8s-handbook/troubleshooting/lifecycle-infra/#pdb-blocking-drain)         |
+| 關機時 Pods 被硬殺      | 未設定 graceful node shutdown                          | 連線中斷、資料未 flush                                            | 設定 `shutdownGracePeriod`                                                                      |
+| 還原後狀態錯亂          | etcd snapshot 還原造成時光倒流                         | 孤兒雲端資源、已刪除的物件復活、clients 的 resourceVersion 不一致 | 依程序重啟所有元件，核對雲端資源                                                                |
+| DR 時無法讀取 Secrets   | 未備份 encryption key / KMS 存取                       | 還原的叢集中 Secrets 無法解密                                     | 備份計畫必須包含金鑰                                                                            |
+
+## Troubleshooting
+
+### Control plane health after a failure
+
+<Steps>
+
+1. **etcd**：`etcdctl endpoint health --cluster` 與 `endpoint status --cluster -w table`：每個 member 是否健康、誰是 leader、DB 大小與 raft index 是否一致。
+2. **API servers 逐一檢查**：直接對每個副本（繞過 LB）打 `/readyz?verbose`，找出「活著但未就緒」的副本（例如 `[-]etcd failed`）。
+3. **LB**：target 健康狀態是否與第 2 步一致；不一致代表 health check 設計有問題。
+4. **Leader election**：`kubectl get lease -n kube-system kube-controller-manager kube-scheduler -o wide`：holder 是誰、`renewTime` 是否持續更新。
+5. **憑證**：`kubeadm certs check-expiration`；元件 logs 中的 `x509` 或 401 錯誤。
+
+</Steps>
+
+```text
+# 模擬 (simulated) — 繞過 LB，逐一檢查 API server
+$ for h in cp-a cp-b cp-c; do echo "== $h"; curl -sk https://$h:6443/readyz?verbose | grep -E '^\[-\]|readyz check'; done
+== cp-a
+readyz check passed
+== cp-b
+[-]etcd failed: reason withheld
+readyz check failed
+== cp-c
+readyz check passed
+```
+
+讀法：`cp-b` 的 API server process 在 listen（TCP check 會通過），但它連不到 etcd。若 LB 只做 TCP check，約 1/3 的請求會失敗。修正方向：把 health check 改成 HTTPS `/readyz`，並修復 `cp-b` 上的 etcd member（[Control plane failover](/k8s-handbook/troubleshooting/lifecycle-infra/#control-plane-failover)）。
+
+### Node failure
+
+- `kubectl get nodes` 與 `kubectl describe node`：`Ready` condition 的 status / reason、taints、最後心跳時間（Lease `renewTime`）。
+- KCM logs：zone 狀態的轉換（`Controller detected that zone … is now in new state …`）。
+- Pods：是否已被驅逐、是否卡在 `Terminating`（StatefulSet、RWO volumes）。
+- 確認 node 真的已關機（雲端 console、BMC）後，才考慮 out-of-service taint 或強制刪除。
+
+## Interview Questions
+
+<Question id="rel-001">
+<Fragment slot="answer">
+
+An HA control plane has three layers with different redundancy models. etcd uses Raft quorum, so three members tolerate one failure and five tolerate two. kube-apiserver is active-active: it's stateless apart from its cache, so several replicas sit behind a load balancer and all serve traffic. The controller manager and scheduler are active-standby: replicas compete for a Lease and only the leader works, because two schedulers or two ReplicaSet controllers acting at once would make conflicting decisions. Stacked etcd puts an etcd member on each control plane node — fewer hosts, simpler, but losing a node loses both an API server and an etcd member. External etcd runs on dedicated hosts, so failures are decoupled and etcd gets its own disks, at twice the host count. Either way, you spread three nodes across three zones, because two zones can't survive losing the larger one.
+
+</Fragment>
+
+用「**三層、三種冗餘模型**」組織答案：quorum、active-active、active-standby。
+
+**Visual:** [Architecture](#architecture)、[Stacked versus external etcd](#highly-available-control-planes-stacked-versus-external-etcd)
+
+**Follow-ups:** 為什麼 etcd 不用 4 個 members？· 為什麼 API server 可以 active-active 而 scheduler 不行？· Stacked 拓撲的 etcd 與 API server 搶資源會怎樣？
+
+**Common mistakes:** 說 API server 也有 leader；說兩個 zones 就足夠 HA。
+
+**Sources:** [Options for Highly Available Topology](https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/ha-topology/) · [Ch.03 Raft](/k8s-handbook/chapters/03-etcd/#raft-consensus-and-quorum) · [Ch.05 Leader election](/k8s-handbook/chapters/05-controllers/#leader-election)
+
+</Question>
+
+<Question id="rel-002">
+<Fragment slot="answer">
+
+The kubelet renews its Lease every 10 seconds. If the node lifecycle controller sees no heartbeat for the grace period — 50 seconds by default in 1.37 — it sets the Ready condition to Unknown and adds the unreachable NoSchedule and NoExecute taints. Pods get a default 300-second toleration for that NoExecute taint from the DefaultTolerationSeconds admission plugin, so about five minutes later the taint eviction controller deletes them and controllers recreate them elsewhere — roughly five minutes fifty in total. Eviction is rate-limited by zone health. Normally it's 0.1 nodes per second. If more than two nodes and at least 55 percent of a zone are not ready, the rate drops to 0.01, and to zero for zones of 50 nodes or fewer. If every zone is fully down, eviction stops entirely, because that usually means the control plane lost connectivity, not that every node died. StatefulSet Pods and RWO volumes stay stuck until the old Pod is confirmed gone.
+
+</Fragment>
+
+數字要講對（**10s / 50s / 300s / 0.55 / 50 nodes**），更重要的是說出「**大規模失聯時停止驅逐**」的設計理由。
+
+**Visual:** [Node failure timeline](#node-failure-detection-and-eviction)、[Zone disruption table](#node-failure-detection-and-eviction)
+
+**Follow-ups:** 如何讓某個 workload 更快被搬走？· 為什麼 StatefulSet 不會自動在別處重建？· Out-of-service taint 什麼時候可以加？
+
+**Common mistakes:** 說 node NotReady 後立刻重建 Pods；不知道 zone disruption 的限速。
+
+**Sources:** `pkg/controller/nodelifecycle/node_lifecycle_controller.go`（`ComputeZoneState`、`setLimiterInZone`）· `pkg/controller/nodelifecycle/config/v1alpha1/defaults.go` · `cmd/kube-controller-manager/app/options/nodelifecyclecontroller.go` · [Taints and Tolerations](https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/)
+
+</Question>
+
+<Question id="rel-003">
+<Fragment slot="answer">
+
+kubeadm uses several independent trust roots. The cluster CA signs the API server's serving certificate and all client certificates for talking to it — admins, the controller manager, the scheduler, and kubelets through the CSR API — plus the API server's client certificate for calling kubelets. A separate etcd CA covers etcd's server and peer certificates and the API server's etcd client certificate, so being able to reach the API doesn't mean being able to read etcd. A front-proxy CA is for the API server calling aggregated API servers. The service account key pair isn't a CA — the API server signs ServiceAccount tokens with it. kubeadm's leaf certificates last one year and its CAs ten, both configurable, and every control plane upgrade renews the leaf certificates. kubelet client certificates rotate automatically. If they expire, clients get 401s, the controller manager and scheduler fail, but running workloads continue.
+
+</Fragment>
+
+畫出**四個信任根**各自負責什麼；能說出「etcd CA 為什麼要分開」與「過期時是 401」就很完整。
+
+**Visual:** [Certificates and trust diagram](#certificates-and-trust)
+
+**Follow-ups:** CA 私鑰外洩的影響？· 為什麼憑證過期時是 401 而不是 TLS 錯誤？· SA signing key 怎麼輪替？
+
+**Common mistakes:** 說 kubeadm 會自動定期更新憑證（只在升級時，或手動）；忽略 kubelet serving 憑證需要另外的 approver。
+
+**Sources:** [PKI certificates and requirements](https://kubernetes.io/docs/setup/best-practices/certificates/) · [Certificate Management with kubeadm](https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-certs/)
+
+</Question>
+
+<Question id="rel-004">
+<Fragment slot="answer">
+
+Order matters because the API server has to understand an API before anything uses it. Before starting, I read the release notes for removed APIs and feature gates, check that add-ons like the CNI, CSI drivers and admission webhooks support the target version, scan for clients using deprecated APIs, and take an etcd backup. Then I upgrade the control plane one node at a time — with kubeadm, upgrade apply on the first node and upgrade node on the rest — then the kubelets on control plane nodes, then workers in batches: drain, upgrade, uncordon. You go one minor at a time; skipping minors isn't supported. The kubelet must never be newer than the API server, and it can lag by up to three minors, so workers can trail behind. Afterwards I validate each layer: readyz, etcd health, nodes, networking, storage, deprecated API usage, and app smoke tests.
+
+</Fragment>
+
+答題順序：**事前檢查 → control plane → kubelets → workers → 驗證**，並說明順序背後的原因（API server 先懂新 API）。
+
+**Visual:** [Kubernetes upgrades and version skew](#kubernetes-upgrades-and-version-skew)
+
+**Follow-ups:** 升級中途失敗怎麼回滾？· 託管服務的升級你還要負責什麼？· `--emulated-version` 的用途？
+
+**Common mistakes:** 先升 kubelet；以為可以直接從 1.35 跳到 1.37。
+
+**Sources:** [Upgrading kubeadm clusters](https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-upgrade/) · [Creating a cluster with kubeadm — version skew](https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/create-cluster-kubeadm/) · [Version Skew Policy](https://kubernetes.io/releases/version-skew-policy/)（未鏡像）
+
+</Question>
+
+<Question id="rel-005">
+<Fragment slot="answer">
+
+An etcd snapshot restores the entire cluster state to one point in time, so it's for when etcd itself is lost — data destroyed or quorum unrecoverable — not for a deleted namespace. The procedure is: stop all API servers, restore every etcd member from the same snapshot, which creates a new cluster identity, restart the API servers, and restart the scheduler, controller manager and kubelets so they don't act on stale data. Side effects come from time travel. Objects created after the snapshot vanish while their containers or cloud disks may still exist. Deleted objects come back and controllers act on them. Clients may hold resource versions newer than the restored store. And a snapshot doesn't cover everything: PV data needs storage snapshots, and you also need the CA and service account keys and the encryption-at-rest keys, otherwise you can't read the restored Secrets. For most incidents, GitOps rebuild plus resource-level backups is the better tool.
+
+</Fragment>
+
+這題分辨「做過」與「讀過」。強調**時光倒流的副作用**與**snapshot 沒有涵蓋的東西**（PV 資料、PKI、加密金鑰）。
+
+**Visual:** [Disaster recovery](#disaster-recovery)
+
+**Follow-ups:** 在託管服務上怎麼做 DR？· 為什麼要重啟 kubelet？· 還原後的孤兒雲端資源怎麼處理？
+
+**Common mistakes:** 說 etcd snapshot 包含 PV 資料；在 API server 執行中還原 etcd；只還原部分 members。
+
+**Sources:** [Operating etcd clusters for Kubernetes — Restoring](https://kubernetes.io/docs/tasks/administer-cluster/configure-upgrade-etcd/#restoring-an-etcd-cluster) · [Encrypting Confidential Data at Rest](https://kubernetes.io/docs/tasks/administer-cluster/encrypt-data/) · [Ch.03 WAL, snapshots and recovery](/k8s-handbook/chapters/03-etcd/#wal-snapshots-and-recovery)
+
+</Question>
+
+<Question id="rel-006">
+<Fragment slot="answer">
+
+Graceful node shutdown lets the kubelet delay a planned shutdown using systemd inhibitor locks and terminate Pods first. It's off by default — you set shutdownGracePeriod and shutdownGracePeriodCriticalPods to non-zero values. When it detects shutdown, the kubelet marks the node NotReady with "node is shutting down", rejects new Pods, and terminates regular Pods first, then critical Pods in the final window; you can add more stages by priority. Systemd's maximum inhibit delay has to be longer than the grace period. Non-graceful shutdown is when the kubelet never sees it coming — power loss, a hypervisor stop. The Pods stay Terminating on an unreachable node and StatefulSets can't recreate them. Once you've confirmed the node is really off, adding the out-of-service taint force-deletes the Pods and immediately detaches volumes. Adding it to a node that's still running risks data corruption.
+
+</Fragment>
+
+兩個情境的對比：**kubelet 知道要關機 vs 不知道**；後者的解法是 out-of-service taint，前提是人工確認。
+
+**Visual:** [Graceful node shutdown](#graceful-node-shutdown)、[Node failure detection](#node-failure-detection-and-eviction)
+
+**Follow-ups:** Spot instance 回收時怎麼利用這個機制？· 為什麼預設不啟用？· Out-of-service taint 為什麼要人工加？
+
+**Common mistakes:** 以為 graceful shutdown 預設啟用；以為 out-of-service taint 會自動加上。
+
+**Sources:** [Node Shutdowns](https://kubernetes.io/docs/concepts/cluster-administration/node-shutdown/)
+
+</Question>
+
+<Question id="rel-007">
+<Fragment slot="answer">
+
+The load balancer has to be layer 4 — TCP passthrough — because the API server terminates TLS itself and authenticates clients with certificates, which breaks if the load balancer terminates TLS. Its name must be in the API server certificate's SANs. The health check is the subtle part. kubeadm's docs show a TCP check on 6443, but that only proves the process is listening. An API server that can't reach etcd still accepts TCP connections and returns errors, so a TCP check keeps it in rotation and a fraction of requests fail. An HTTPS check on /readyz, which fails when etcd is unreachable, is better. When a replica leaves, clients see their watches drop and reconnect through the load balancer, resuming from their last resource version. In-cluster clients use the default kubernetes Service, whose endpoints the API servers maintain themselves.
+
+</Fragment>
+
+答題亮點：**TCP check 看不到「活著但壞了」**，以及 L7 終結會破壞 client 憑證驗證。
+
+**Visual:** [API server load balancing](#api-server-load-balancing)、[模擬 readyz 檢查](#control-plane-health-after-a-failure)
+
+**Follow-ups:** `/livez` 與 `/readyz` 的差別？· Watch 斷線後 client 怎麼續傳？· 如果 LB 本身是 SPOF 怎麼辦？
+
+**Common mistakes:** 用 L7 LB 終結 TLS；只做 TCP health check。
+
+**Sources:** [Creating Highly Available Clusters with kubeadm](https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/high-availability/) · [Kubernetes API health endpoints](https://kubernetes.io/docs/reference/using-api/health-checks/)
+
+</Question>
+
+<Question id="rel-008">
+<Fragment slot="answer">
+
+Managed services outsource keeping the control plane alive: etcd quorum and backups, API server HA, control plane certificates, and executing control plane upgrades. What stays with you is most of what makes upgrades and recovery succeed. You still upgrade nodes and keep the kubelet within the skew window, keep add-ons like the CNI, CSI drivers, ingress controllers and admission webhooks compatible, migrate manifests off removed APIs — the provider upgrading the API server doesn't rewrite your Helm charts — and design PDBs so drains work. For disaster recovery, you can't touch etcd, so you rely on GitOps or infrastructure as code to rebuild, resource-level backups for selective restores, and storage snapshots for PV data. And you still debug control plane symptoms you cause, like slow webhooks or expensive LIST calls, with only API server metrics and audit logs.
+
+</Fragment>
+
+一句話總結：**託管把「控制平面活著」外包，但「能正確升級」與「資料能恢復」大部分仍是你的責任**。
+
+**Visual:** [Managed versus self-managed responsibilities](#managed-versus-self-managed-responsibilities)
+
+**Follow-ups:** 在 EKS 上怎麼做叢集 DR？· 託管服務升級時最常出問題的地方？· 什麼情況下你會選 self-managed？
+
+**Common mistakes:** 說託管服務「不用管升級」；忘記 add-ons 與 API 移除。
+
+**Sources:** [Ch.01 Self-managed vs managed](/k8s-handbook/chapters/01-architecture/#self-managed-vs-managed-kubernetes) · 雲端供應商的 shared responsibility 文件（未鏡像）
+
+</Question>
+
+<Question id="rel-009">
+<Fragment slot="answer">
+
+Each layer reacts on its own timer. etcd still has quorum with two of three members; if the dead member was the leader, the others elect a new one within seconds and writes pause briefly. The load balancer marks that API server unhealthy after a few failed checks; until then, requests routed there fail and client-go retries. Watches connected to it drop, and informers reconnect through the load balancer and resume from their last resource version, or relist if it was compacted. If the controller manager or scheduler leader was on that node, its Lease stops renewing, and after the 15-second lease duration another replica takes over and syncs its caches before acting. A leader that can't renew in time exits deliberately rather than risk split brain, which is why etcd latency shows up as controller managers restarting. Workloads aren't affected at all, because the data plane doesn't need the control plane continuously.
+
+</Fragment>
+
+按**時間順序**逐層講，並點出「leader 主動退出」的設計理由。
+
+**Visual:** [Control plane failover](#control-plane-failover)
+
+**Follow-ups:** 為什麼 leader 失去 Lease 要退出 process？· Watch 的 resourceVersion 被 compact 後怎麼辦？· 如何量測 failover 時間？
+
+**Common mistakes:** 說 workloads 會中斷；說 API server 需要選 leader。
+
+**Sources:** [Ch.05 Leader election](/k8s-handbook/chapters/05-controllers/#leader-election) · [Ch.02 List and Watch semantics](/k8s-handbook/chapters/02-api-server/#list-and-watch-semantics) · [kube-scheduler flags](https://kubernetes.io/docs/reference/command-line-tools-reference/kube-scheduler/)（`--leader-elect-lease-duration` 15s）
+
+</Question>
+
+<Question id="rel-010">
+<Fragment slot="answer">
+
+I start by asking why multiple clusters: blast radius, regional redundancy, tenant or compliance isolation, scale limits, or canarying upgrades cluster by cluster. Then I treat clusters as cattle. Their lifecycle is declarative — infrastructure as code or Cluster API, where a management cluster reconciles workload clusters as Kubernetes objects. Configuration flows through GitOps, for example ArgoCD ApplicationSets generating per-cluster apps from cluster labels, so every cluster converges to the same baseline. Traffic moves between clusters with global DNS or a global load balancer, and cross-cluster service discovery comes from something like Cilium Cluster Mesh or the MCS API. Identity, policy engines and observability are centralized. The costs are real: the management plane becomes a critical dependency, configuration drift is a constant risk, and every add-on upgrade now happens N times.
+
+</Fragment>
+
+先講 **為什麼**，再講 **生命週期 / 設定 / 流量 / 政策** 四個面向，最後講代價。
+
+**Visual:** [Multi-cluster management](#multi-cluster-management)
+
+**Follow-ups:** 管理叢集掛掉會怎樣？· 跨叢集的資料（有狀態服務）怎麼處理？· 一個大叢集與多個小叢集怎麼選？
+
+**Common mistakes:** 把多叢集當成解決所有可靠性問題的方法；忽略管理平面的依賴。
+
+**Sources:** [Cluster API](https://cluster-api.sigs.k8s.io/)（未鏡像）· [ArgoCD ApplicationSet](https://argo-cd.readthedocs.io/en/stable/operator-manual/applicationset/)（未鏡像）· [Ch.10 Cluster Mesh](/k8s-handbook/chapters/10-cilium-ebpf/#cluster-mesh-fundamentals)
+
+</Question>
+
+## Common Misconceptions
+
+| 錯誤說法                                | 正確理解                                                      |
+| --------------------------------------- | ------------------------------------------------------------- |
+| Node NotReady 後 Pods 立即被重建        | 50s 判定 + 300s 預設 toleration，約 5 分 50 秒                |
+| 節點大量故障時 Kubernetes 會加速搬移    | Zone disruption 時降速或停止驅逐；所有 zones 都失聯時完全停止 |
+| API server 有 leader                    | API server active-active；KCM / scheduler 才有 leader         |
+| 兩個 zones 的 control plane 就是 HA     | 無法撐過失去較大的 zone；需要 3 個 zones                      |
+| TCP health check 足以保護 API server LB | 看不到「process 活著但連不到 etcd」；應使用 `/readyz`         |
+| kubeadm 會定期自動更新憑證              | 只在控制平面升級時更新，或手動 `kubeadm certs renew`          |
+| 憑證過期時看到的是 TLS handshake 錯誤   | Client 憑證過期通常是 401 Unauthorized                        |
+| 可以直接跳過 minor 版本升級             | 不支援；一次一個 minor                                        |
+| etcd snapshot 可以救回誤刪的 PV 資料    | etcd 只有 PV 物件；資料要靠儲存快照                           |
+| 還原 etcd 只需要還原一個 member         | 所有 members 從同一個 snapshot 還原，並先停止所有 API servers |
+| Graceful node shutdown 預設啟用         | 預設 grace period 為 0，需要設定                              |
+| 託管服務不需要管升級                    | Nodes、add-ons、被移除的 API 仍是你的責任                     |
+
+## References
+
+- Docs: [Options for Highly Available Topology](https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/ha-topology/) · [Creating Highly Available Clusters with kubeadm](https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/high-availability/) · [Node Shutdowns](https://kubernetes.io/docs/concepts/cluster-administration/node-shutdown/) · [Taints and Tolerations](https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/) · [PKI certificates and requirements](https://kubernetes.io/docs/setup/best-practices/certificates/) · [Certificate Management with kubeadm](https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-certs/) · [Upgrading kubeadm clusters](https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-upgrade/) · [Compatibility Version](https://kubernetes.io/docs/concepts/cluster-administration/compatibility-version/) · [Operating etcd clusters for Kubernetes](https://kubernetes.io/docs/tasks/administer-cluster/configure-upgrade-etcd/) · [Encrypting Confidential Data at Rest](https://kubernetes.io/docs/tasks/administer-cluster/encrypt-data/)
+- Source (v1.37.3): `pkg/controller/nodelifecycle/node_lifecycle_controller.go`（`ComputeZoneState`、`setLimiterInZone`、master disruption mode）· `pkg/controller/nodelifecycle/config/v1alpha1/defaults.go`（50s / 60s）· `cmd/kube-controller-manager/app/options/nodelifecyclecontroller.go`（eviction rates、thresholds）
+- KEPs: KEP-589 Efficient node heartbeats · KEP-2000 Graceful node shutdown · KEP-2268 Non-graceful node shutdown · KEP-4330 Compatibility versions
+- External（未在本 repo `sources/` 中鏡像）: [Version Skew Policy](https://kubernetes.io/releases/version-skew-policy/) · [etcd disaster recovery](https://etcd.io/docs/current/op-guide/recovery/)（`--bump-revision`、`--mark-compacted`）· [Cluster API](https://cluster-api.sigs.k8s.io/) · [Velero](https://velero.io/docs/)

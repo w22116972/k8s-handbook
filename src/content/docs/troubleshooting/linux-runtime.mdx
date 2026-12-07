@@ -1,0 +1,671 @@
+---
+title: 情境題 · Linux and Runtime
+description: Seven node-level incident scenarios — kubelet and containerd outages, CPU throttling, memory pressure, OOMKilled, disk pressure and file descriptor exhaustion — with simulated evidence and progressive reveal.
+sidebar:
+  order: 2
+  label: Linux and Runtime
+---
+
+這一頁的 7 個情境發生在 **node 上**：kubelet、containerd、cgroup、kernel。共同的推理工具只有兩個：
+
+1. **誰在報告這個症狀？** kubelet 自己回報的（Node condition、Pod status）、kernel 做的（OOM kill、throttle），還是 control plane 推斷的（Node `Unknown`）。
+2. **限制在哪一層？** 容器的 cgroup、Pod 的 cgroup、node 的 allocatable，還是整台機器的 kernel 資源。
+
+所有證據都是**模擬（simulated）**。背景知識見 [Ch.06 kubelet](/k8s-handbook/chapters/06-kubelet/) 與 [Ch.07 Linux runtime](/k8s-handbook/chapters/07-linux-runtime/)。
+
+```mermaid
+flowchart TB
+  accTitle: Node-level triage by who reports the symptom
+  accDescr: If the Node is Unknown, the control plane stopped hearing from the kubelet, so check the kubelet process and its connectivity. If the Node is Ready False with a runtime message, check containerd. If a pressure condition is set, the kubelet eviction manager is acting on memory or disk. If a single container is affected, look at its cgroup, either an OOM kill, CPU throttling or a per-process limit like file descriptors.
+  s["Node or container symptom"]:::ext --> n{"Node Ready condition?"}
+  n -- "Unknown" --> k["kubelet unavailable<br/>process, node, network"]:::fail
+  n -- "False, runtime message" --> c["containerd unavailable"]:::fail
+  n -- "True + MemoryPressure" --> m["Memory pressure<br/>kubelet eviction"]:::node
+  n -- "True + DiskPressure" --> d["Disk pressure<br/>image GC, eviction"]:::node
+  n -- "True, one workload affected" --> w{"Container symptom?"}
+  w -- "exit 137, OOMKilled" --> o["OOMKilled<br/>cgroup memory.max"]:::fail
+  w -- "latency, low avg CPU" --> t["CPU throttling<br/>cgroup cpu.max"]:::node
+  w -- "too many open files" --> f["FD exhaustion<br/>rlimit or inotify"]:::fail
+  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
+  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
+  classDef fail fill:#fee2e2,stroke:#dc2626,color:#0f172a
+```
+
+Node `Ready` 的三種值各自指向不同的元件：`Unknown` 表示 control plane 聽不到 kubelet，`False` 表示 kubelet 活著但回報問題，`True` 加上 pressure condition 表示 kubelet 正在因為資源壓力採取行動。見 [Ch.16 Reading Node status](/k8s-handbook/chapters/16-troubleshooting/#reading-node-status)。
+
+## kubelet unavailable
+
+**症狀：** 新 node group 換了 OS image 後，新加入的 12 台 node 一直沒有變成 `Ready`；而一台舊 node 上的 kubelet 被重啟後，也停在 `NotReady`。舊 node 上的 Pod 一開始仍在服務，但約 5 分鐘後開始被重建到別的 node。
+
+**相關架構：** kubelet 每 10 秒續約 Lease；node lifecycle controller 在 `node-monitor-grace-period`（v1.37 預設 50s）內看不到 Lease 與 status 更新，就把 `Ready` 設成 `Unknown`、加上 `node.kubernetes.io/unreachable` taint，並把該 node 上 Pod 的 `Ready` condition 設為 `False`（EndpointSlice 因此移除它們）。Pod 預設容忍 unreachable taint 300 秒，之後被驅逐。**容器本身由 containerd 與 shim 維持，kubelet 停止不會讓它們停止**。見 [Ch.06 Node status and Node leases](/k8s-handbook/chapters/06-kubelet/#node-status-and-node-leases)。
+
+<details class="k-reveal">
+<summary>提示：初步調查策略</summary>
+
+- `Unknown` 只代表「聽不到」：node 掛了、kubelet 掛了、或 node 到 API Server 的網路斷了，control plane 分不出來。
+- 先看 **instance 狀態**（雲端 console），再 SSH 看 `systemctl status kubelet` 與 `journalctl -u kubelet`。
+- 新 node 與舊 node 同時出問題，而它們的共同點是什麼？這裡是**新的 OS image**。
+- 注意時間軸：Pod 在約 50 秒後從 endpoint 移除、約 300 秒後被驅逐，這兩個數字可以用來驗證你的推論。
+
+</details>
+
+<details class="k-reveal">
+<summary>假設與區分證據</summary>
+
+| 假設                            | 區分證據                                                                                                                               |
+| ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| Node 本身停止或 kernel panic    | 無法 SSH；雲端 status check 失敗；console log 有 panic                                                                                 |
+| kubelet process 起不來          | 可以 SSH；`systemctl status kubelet` 顯示 `activating (auto-restart)`；journal 有啟動錯誤                                              |
+| kubelet 活著但連不到 API Server | kubelet Running；journal 有對 API Server 的 timeout 或 TLS 錯誤；同 subnet 的 node 都受影響                                            |
+| kubelet 憑證過期                | journal 有 `Unauthorized` 或憑證錯誤，見 [Certificate expiration](/k8s-handbook/troubleshooting/control-plane/#certificate-expiration) |
+
+</details>
+
+<details class="k-reveal">
+<summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
+
+```text title="模擬 (simulated)"
+$ kubectl get node node-new-01 -o jsonpath='{.status.conditions[?(@.type=="Ready")]}{"\n"}'
+{"type":"Ready","status":"Unknown","reason":"NodeStatusNeverUpdated","message":"Kubelet never posted node status."}
+
+node-new-01$ systemctl status kubelet | head -3
+● kubelet.service - kubelet: The Kubernetes Node Agent
+     Active: activating (auto-restart) (Result: exit-code) since 10:42:31; 4s ago
+
+node-new-01$ journalctl -u kubelet -n 3 --no-pager
+E1207 10:42:31 "Failed to run kubelet" err="failed to run Kubelet: running with swap on is not supported, please disable swap or set --fail-swap-on flag to false"
+
+node-new-01$ swapon --show
+NAME       TYPE      SIZE  USED PRIO
+/dev/zram0 partition 7.6G    0B  100
+# 新 OS image 預設啟用 zram swap
+```
+
+</details>
+
+<details class="k-reveal">
+<summary>根因</summary>
+
+新的 OS image 預設啟用 zram swap。kubelet 的 `failSwapOn` 預設 `true`，偵測到 swap 時拒絕啟動。新 node 從未註冊成功（`NodeStatusNeverUpdated`）；舊 node 套用同一個 image 的 package 更新後重啟 kubelet，也因為同樣原因起不來，Lease 停止更新，50 秒後變成 `Unknown`，300 秒後 Pod 被驅逐。
+
+</details>
+
+<details class="k-reveal">
+<summary>緩解 · 恢復驗證 · 預防</summary>
+
+**緩解：**
+
+1. 停止 node group 的 rollout，避免更多 node 受影響。
+2. 在受影響的 node 上停用 swap（並從開機設定中移除），kubelet 的 systemd restart 迴圈會自己把它帶起來。
+3. 若要使用 swap，需要明確設定 `failSwapOn: false` 與 swap 行為（NodeSwap），並評估對 memory 隔離的影響，這是一個設計決策，不是事故中的修補。
+
+**恢復驗證：**
+
+- `systemctl is-active kubelet` 為 `active`；Node `Ready=True`，unreachable taint 被移除。
+- Lease `renewTime` 每 10 秒前進；新 Pod 可以排到這些 node 並成功啟動。
+
+**預防：**
+
+- 新 OS image 先在 canary node group 驗證，gate 條件包含「Node Ready 且能跑 Pod」。
+- 告警：kubelet 重啟次數、`NodeStatusNeverUpdated`、Lease 過期。
+
+</details>
+
+<details class="k-reveal">
+<summary>面試追問</summary>
+
+- **kubelet 停止時，node 上的容器會怎樣？** 繼續執行：每個容器由 containerd shim 照顧。但 probe 停止、crash 不會被重啟、Pod status 不會更新；50 秒後 control plane 把 Pod 標成 not ready，流量被移走。
+- **為什麼 Pod 是 300 秒後才被驅逐？** DefaultTolerationSeconds admission plugin 預設為 Pod 加上容忍 `not-ready` 與 `unreachable` taint 300 秒，給暫時性的網路問題恢復空間。
+- **Node 只是網路斷了，Pod 被驅逐後原本的容器還在跑，會有什麼問題？** 同一個 StatefulSet Pod 可能在兩處執行。Control plane 只會在 kubelet 確認刪除後，或使用 `out-of-service` taint 時才讓 StatefulSet 建立替代 Pod。見 [Ch.16 Failure Modes](/k8s-handbook/chapters/16-troubleshooting/#failure-modes)。
+- **重啟 kubelet 會影響正在跑的容器嗎？** 不會；kubelet 重啟後從 runtime 重新取得狀態並繼續 reconcile。
+
+</details>
+
+## containerd unavailable
+
+**症狀：** 一台 node 變成 `NotReady`，message 是 `container runtime is down`。這台 node 上的 Pod 還在服務，但 `kubectl logs` 與 `kubectl exec` 都失敗，新排到這台的 Pod 停在 `ContainerCreating`。
+
+**相關架構：** kubelet 透過 CRI（Unix socket）呼叫 containerd；每個容器由一個 `containerd-shim-runc-v2` process 照顧，**containerd daemon 停止不會殺掉容器**。kubelet 的 runtime health check 包含 runtime status 與 PLEG relist（超過 3 分鐘沒有完成 relist 就判定 PLEG 不健康）；任一失敗都會讓 Node `Ready=False`。見 [Ch.07 OCI, CRI and containerd internals](/k8s-handbook/chapters/07-linux-runtime/#oci-cri-and-containerd-internals)、[Ch.06 PLEG](/k8s-handbook/chapters/06-kubelet/#pleg-and-version-dependent-alternatives)。
+
+<details class="k-reveal">
+<summary>提示：初步調查策略</summary>
+
+- `Ready=False` 代表 kubelet 活著並在回報問題：**讀 condition 的 message**。
+- `container runtime is down` 和 `PLEG is not healthy` 都指向 runtime，但前者是 runtime 不回應，後者是 relist 太慢（runtime 很慢或容器很多）。
+- 在 node 上直接用 `crictl info` / `crictl ps` 測 CRI，用 `systemctl status containerd` 與 `journalctl -u containerd` 看 daemon。
+- 看 daemon **為什麼**停止：crash、OOM kill、卡住、設定錯誤。
+
+</details>
+
+<details class="k-reveal">
+<summary>假設與區分證據</summary>
+
+| 假設                                    | 區分證據                                                                             |
+| --------------------------------------- | ------------------------------------------------------------------------------------ |
+| containerd 被 OOM kill                  | `journalctl -u containerd` 或 `dmesg` 有 OOM kill 紀錄；systemd 顯示 `oom-kill` 結果 |
+| containerd 設定錯誤，起不來             | 剛有升級或設定變更；journal 有設定解析錯誤                                           |
+| containerd 卡住（例如等待卡住的 mount） | process 存在但 `crictl` 逾時；log 停在某個操作                                       |
+| PLEG 太慢而不是 runtime 掛掉            | Message 是 `PLEG is not healthy`；`crictl ps` 慢但會回應；node 上容器數量異常多      |
+
+</details>
+
+<details class="k-reveal">
+<summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
+
+```text title="模擬 (simulated)"
+$ kubectl get node node-17 -o jsonpath='{.status.conditions[?(@.type=="Ready")].message}{"\n"}'
+container runtime is down, PLEG is not healthy: pleg was last seen active 3m12s ago; threshold is 3m0s
+
+node-17$ crictl ps
+FATA connect: connect endpoint 'unix:///run/containerd/containerd.sock', make sure you are running as root and the endpoint has been configured correctly
+
+node-17$ systemctl status containerd | grep -E "Active|Main PID"
+     Active: activating (auto-restart) (Result: oom-kill) since 14:02:10
+
+node-17$ systemctl show containerd -p MemoryMax
+MemoryMax=536870912
+# 由 CIS hardening baseline 的 systemd drop-in 加入：/etc/systemd/system/containerd.service.d/50-limits.conf
+
+node-17$ ps -eo pid,comm | grep -c containerd-shim
+84
+# shim 都還在 → 容器仍在執行
+```
+
+</details>
+
+<details class="k-reveal">
+<summary>根因</summary>
+
+Hardening baseline 為 containerd 加了 `MemoryMax=512M` 的 systemd drop-in。這台 node 執行 80 多個容器，加上一次大型 image pull 時解壓縮的記憶體需求，containerd daemon 超過上限被 OOM kill，重啟後又很快被殺。容器由各自的 shim 維持，所以 Pod 還在服務；但所有需要 CRI 的操作（建立、刪除、logs、exec、status）都失敗。
+
+</details>
+
+<details class="k-reveal">
+<summary>緩解 · 恢復驗證 · 預防</summary>
+
+**緩解：**
+
+1. Cordon 這台 node，避免新的 Pod 進來。
+2. 移除或調高 drop-in 的 `MemoryMax`，`systemctl daemon-reload && systemctl restart containerd`。重啟 containerd 不會影響由 shim 照顧的容器。
+3. 若同一個 baseline 已套用到其他 node，同步修正。
+
+**恢復驗證：**
+
+- `crictl info` 回傳正常；Node `Ready=True`。
+- `kubectl logs/exec` 正常；`ContainerCreating` 的 Pod 完成啟動。
+- 觀察 containerd 的記憶體使用在 image pull 尖峰時仍低於上限。
+
+**預防：**
+
+- Hardening baseline 套用到 node 前，先在 canary node 上跑實際 workload 驗證。
+- 告警：`container runtime is down`、PLEG 不健康、containerd 重啟次數。
+- 用 kubelet 的 `systemReserved` / `kubeReserved` 為系統 daemon 保留資源，而不是硬性上限。
+
+</details>
+
+<details class="k-reveal">
+<summary>面試追問</summary>
+
+- **為什麼 containerd 掛掉容器還能跑？** 每個容器的 shim 是獨立 process，持有容器的 stdio 與 exit status；runc 建立容器後就退出了。containerd 重啟後重新連接 shim。
+- **PLEG 不健康常見的原因？** Runtime 回應慢（磁碟慢、daemon 過載）、node 上容器數量太多、某個容器的 status 查詢卡住。
+- **為什麼 runtime 不健康要把整個 node 標成 NotReady？** kubelet 無法保證能啟動、停止或回報 Pod，scheduler 就不應該再放新的 Pod 進來。
+- **Node `Ready=False` 會驅逐 Pod 嗎？** Node lifecycle controller 會加上 `node.kubernetes.io/not-ready` taint；Pod 預設容忍 300 秒，之後被驅逐。
+
+</details>
+
+## CPU throttling
+
+**症狀：** 一個 Go 寫的 API 服務 p99 latency 從 40ms 升到 400ms，但它的平均 CPU 使用率只有 limit 的 30%。HPA 看 CPU 使用率，所以沒有擴展。
+
+**相關架構：** `limits.cpu` 在 cgroup v2 變成 `cpu.max`，以 100ms period 計算 quota，**所有 thread 共用**。一個 limit 1 CPU 的容器，若同時有 8 個 thread 在跑，12.5ms 就用完整個 period 的 quota，剩下的 87.5ms 全部被 throttle。平均使用率看不出這種短時間的尖峰。見 [Ch.07 CPU: requests, limits and throttling](/k8s-handbook/chapters/07-linux-runtime/#cpu-requests-limits-and-throttling)。
+
+<details class="k-reveal">
+<summary>提示：初步調查策略</summary>
+
+- 「平均 CPU 低 + 尾延遲高」是 throttling 的指紋：看 **throttled periods 比例**，不是使用率。
+- 看 runtime 開了多少個並行 thread：Go 的 `GOMAXPROCS`、JVM 的 GC thread 數與 thread pool 大小。
+- 排除其他延遲來源：下游依賴、GC pause、node 層的 CPU 競爭（requests 太小時，在 CPU 滿的 node 上分到的時間少，但這不是 throttling）。
+
+</details>
+
+<details class="k-reveal">
+<summary>假設與區分證據</summary>
+
+| 假設                           | 區分證據                                                                                                                   |
+| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------- |
+| CFS quota throttling           | `container_cpu_cfs_throttled_periods_total / container_cpu_cfs_periods_total` 高；cgroup `cpu.stat` 的 `nr_throttled` 增加 |
+| Node CPU 競爭（requests 太小） | Throttling 比例低，但 node CPU 接近 100%；同 node 其他 Pod 也變慢                                                          |
+| 下游依賴變慢                   | Tracing 顯示時間花在外部呼叫；throttling 比例正常                                                                          |
+| GC pause                       | Runtime 的 GC metric 與延遲尖峰吻合                                                                                        |
+
+</details>
+
+<details class="k-reveal">
+<summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
+
+```text title="模擬 (simulated) — Pod api-7c9f，limits.cpu=1，node 64 cores"
+rate(container_cpu_usage_seconds_total[5m])                       0.31 cores
+rate(container_cpu_cfs_throttled_periods_total[5m])
+  / rate(container_cpu_cfs_periods_total[5m])                     0.62
+
+$ kubectl exec api-7c9f -- cat /sys/fs/cgroup/cpu.max
+100000 100000
+$ kubectl exec api-7c9f -- cat /sys/fs/cgroup/cpu.stat | grep throttled
+nr_throttled 1843120
+throttled_usec 912004113
+
+# 應用程式啟動 log
+runtime: GOMAXPROCS=64 NumCPU=64
+```
+
+</details>
+
+<details class="k-reveal">
+<summary>根因</summary>
+
+服務使用的 Go 版本依 node 的 CPU 數量設定 `GOMAXPROCS=64`，而不是依容器的 CPU limit。每次請求尖峰時，數十個 goroutine 被分到 64 個 OS thread 上同時執行，幾毫秒內就用完 100ms period 的 1 CPU quota，之後整個容器被暫停到下一個 period。62% 的 period 都有被 throttle，但平均使用率只有 0.31 core。
+
+HPA 看的是**平均使用率相對於 requests**，所以它認為服務很閒。
+
+</details>
+
+<details class="k-reveal">
+<summary>緩解 · 恢復驗證 · 預防</summary>
+
+**緩解：**
+
+1. 讓 runtime 的並行度符合 limit：設定 `GOMAXPROCS`（例如等於 limit），或使用依 cgroup 設定它的 runtime / 函式庫。
+2. 評估是否需要 CPU limit：很多團隊對 latency 敏感的服務只設 requests 不設 limit，讓它使用 node 的閒置 CPU；代價是失去硬性上限。
+3. 需要獨佔 CPU 的服務：Guaranteed QoS 加上 kubelet 的 static CPU Manager policy。
+
+**恢復驗證：**
+
+- Throttled periods 比例降到接近 0；p99 latency 回到基線。
+- 在負載測試中重現尖峰，確認修正後尾延遲穩定。
+
+**預防：**
+
+- Dashboard 加入 throttled periods 比例；告警以它為準，不以平均使用率。
+- 平台的 base image / 範本預設設定 runtime 並行度。
+
+</details>
+
+<details class="k-reveal">
+<summary>面試追問</summary>
+
+- **CPU requests 與 limits 在 kernel 裡分別是什麼？** Requests 是 `cpu.weight`（競爭時的相對比例），limits 是 `cpu.max`（絕對上限）。只有 limits 會造成 throttling。
+- **為什麼 CPU 超過 limit 是 throttle，memory 超過 limit 是 kill？** CPU 是可壓縮資源，晚點執行即可；memory 不能被「延後」，kernel 只能回收或殺掉。
+- **不設 CPU limit 有什麼風險？** 一個失控的 Pod 可以用掉 node 的所有閒置 CPU，但 requests 仍保證其他 Pod 的比例；風險主要是「借來的 CPU 隨時會被收回」造成的效能不穩定。
+- **HPA 為什麼沒擴展？** HPA 的 CPU utilization 是使用量除以 requests 的平均值，看不到 throttling；可以改用延遲或 request rate 等 custom metric。
+
+</details>
+
+## Memory pressure
+
+**症狀：** 晚上 batch 時段，多台 node 出現 `MemoryPressure=True`，前端服務的 Pod 一個接一個變成 `Evicted`。前端服務自己的記憶體使用很穩定。
+
+**相關架構：** kubelet 的 eviction manager 監看 `memory.available`（Linux 預設 hard threshold 是低於 `100Mi`）。超過 threshold 時設定 `MemoryPressure` condition 與 taint，然後依序排序 Pod：**使用量是否超過 requests**、Pod priority、使用量相對 requests 的差距，逐一驅逐。Scheduler 是依 **requests** 放置 Pod，不看實際使用量。見 [Ch.06 Eviction manager and resource pressure](/k8s-handbook/chapters/06-kubelet/#eviction-manager-and-resource-pressure)。
+
+<details class="k-reveal">
+<summary>提示：初步調查策略</summary>
+
+- 被驅逐的 Pod 不一定是「兇手」：讀被驅逐 Pod 的 status message，它會寫出 threshold、當時 available，以及該容器的使用量與 request。
+- 比較 node 上每個 Pod 的**使用量 vs requests**：requests 遠小於實際使用的 Pod 會讓 scheduler 過度放置。
+- 區分 kubelet eviction（Pod `Evicted`）與 kernel OOM kill（容器 `OOMKilled`），它們是不同機制。
+
+</details>
+
+<details class="k-reveal">
+<summary>假設與區分證據</summary>
+
+| 假設                                     | 區分證據                                                              |
+| ---------------------------------------- | --------------------------------------------------------------------- |
+| 某個 workload 的 requests 遠低於實際使用 | Node 上 Pod 使用量總和遠超過 requests 總和；差距集中在某個 workload   |
+| BestEffort Pod（沒有 requests）大量進駐  | 該 workload QoS class 為 `BestEffort`；scheduler 不為它保留任何記憶體 |
+| 系統 daemon 吃掉記憶體                   | Pod 使用量正常，但 node 層的使用量高；`systemReserved` 沒有設定       |
+| 記憶體洩漏                               | 某個 Pod 的 working set 隨時間單調上升，與 batch 時段無關             |
+
+</details>
+
+<details class="k-reveal">
+<summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
+
+```text title="模擬 (simulated)"
+$ kubectl get pod -n web frontend-5f7d-k2p9 -o jsonpath='{.status.reason}: {.status.message}{"\n"}'
+Evicted: The node was low on resource: memory. Threshold quantity: 100Mi, available: 87212Ki. Container frontend was using 612Mi, request is 512Mi, has larger consumption of memory.
+
+$ kubectl describe node node-22 | grep -A3 "Allocated resources" ; kubectl top pods -A --sort-by=memory | head -4
+  Resource  Requests       Limits
+  memory    13.1Gi (91%)   14Gi (97%)
+NAMESPACE  NAME                    MEMORY
+batch      report-gen-8d2c-a       3104Mi
+batch      report-gen-8d2c-b       2987Mi
+batch      report-gen-8d2c-c       3011Mi
+
+$ kubectl get deploy -n batch report-gen -o jsonpath='{.spec.template.spec.containers[0].resources}{"\n"}'
+{"requests":{"cpu":"500m","memory":"256Mi"}}
+```
+
+</details>
+
+<details class="k-reveal">
+<summary>根因</summary>
+
+`report-gen` 的 memory request 是 256Mi，但每個 replica 實際用約 3Gi，而且**沒有 memory limit**。Scheduler 依 requests 在每台 node 放了多個 replica，node 的實際使用量遠超過 allocatable。`memory.available` 跌破 100Mi 時，eviction manager 排序 Pod：`report-gen` 使用量超過 requests 最多，但前端 Pod 也略為超過 requests，於是它們也一起被驅逐。
+
+前端被驅逐是因為它「也超過 requests」，不是因為它造成壓力。
+
+</details>
+
+<details class="k-reveal">
+<summary>緩解 · 恢復驗證 · 預防</summary>
+
+**緩解：**
+
+1. 先降低壓力：暫停或縮小 `report-gen`。
+2. 把它的 memory request 改成接近實際使用量（約 3Gi），並設定 limit；scheduler 從此會正確分散它。
+3. 前端服務把 request 設到實際使用量以上（或 Guaranteed），讓它在排序中排在後面。
+
+**恢復驗證：**
+
+- `MemoryPressure=False`，taint 移除；沒有新的 `Evicted` Pod。
+- Node 的 requests 總和與實際使用量接近；batch 時段的 `memory.available` 保持在 threshold 之上。
+
+**預防：**
+
+- 用 LimitRange 為 namespace 設預設 requests；用 VPA 推薦值或歷史使用量校正 requests。
+- 告警：node 的實際使用量 / allocatable 比例，與 Pod 使用量超過 requests 的程度。
+- 為系統 daemon 設定 `systemReserved` / `kubeReserved`。
+
+</details>
+
+<details class="k-reveal">
+<summary>面試追問</summary>
+
+- **kubelet eviction 和 kernel OOM kill 差在哪？** Eviction 是 kubelet 依週期性觀察主動驅逐整個 Pod（`Evicted`）；OOM kill 是 kernel 在記憶體真的耗盡的瞬間殺掉 process（`OOMKilled`）。記憶體在兩次觀察之間被吃光時，kernel 會先動手。
+- **kubelet 的 hard eviction 尊重 `terminationGracePeriodSeconds` 和 PDB 嗎？** 都不尊重：hard eviction 以 0 秒終止，PDB 只約束 Eviction API。
+- **QoS class 在 memory pressure 中扮演什麼角色？** 它決定 kernel 的 `oom_score_adj`；kubelet 的排序則看「使用量是否超過 requests」與 priority，BestEffort 的 requests 為 0，所以總是超過。
+- **`memory.available` 怎麼算？** Node capacity 減去 working set；working set 不含可回收的 inactive file page cache。
+
+</details>
+
+## OOMKilled
+
+**症狀：** 一個 Java 服務每隔幾小時重啟一次，`kubectl get pod` 顯示 `RESTARTS` 持續增加，`lastState.terminated.reason` 是 `OOMKilled`，exit code 137。JVM 的 heap 監控顯示 heap 使用率從未超過 80%。
+
+**相關架構：** `limits.memory` 在 cgroup v2 變成 `memory.max`。超過時 kernel 在**這個 cgroup 內**觸發 OOM killer；cgroup v2 上 kubelet 預設設定 `memory.oom.group=1`，整個容器的 process 一起被殺。cgroup 計算的是 process 的**所有**記憶體：heap、metaspace、thread stack、direct buffer、native library，以及部分 page cache。見 [Ch.07 Memory accounting and the OOM killer](/k8s-handbook/chapters/07-linux-runtime/#memory-accounting-and-the-oom-killer)。
+
+<details class="k-reveal">
+<summary>提示：初步調查策略</summary>
+
+- 先確認是 **cgroup OOM**（容器超過自己的 limit）還是 **node 全域 OOM**（整台 node 記憶體耗盡）。
+- Exit code 137 只代表 SIGKILL；`reason: OOMKilled` 才代表 OOM。liveness probe 失敗或 preStop 逾時也會造成 137。
+- 比較容器的 working set 與 limit 的曲線，以及 JVM 回報的 heap 與 non-heap。
+
+</details>
+
+<details class="k-reveal">
+<summary>假設與區分證據</summary>
+
+| 假設                   | 區分證據                                                                                          |
+| ---------------------- | ------------------------------------------------------------------------------------------------- |
+| Heap 設定太接近 limit  | `-Xmx` 或 `MaxRAMPercentage` 讓 heap 上限接近 limit；non-heap 加上去超過 limit                    |
+| Native / off-heap 洩漏 | Heap 穩定，但容器 working set 持續上升；Native Memory Tracking 顯示特定區域成長                   |
+| Node 全域 OOM          | `dmesg` 顯示全域 OOM，同 node 其他 process 也被殺；容器 cgroup 的 `memory.events` 沒有 `oom_kill` |
+| 非 OOM 的 SIGKILL      | `reason` 不是 `OOMKilled`；event 顯示 liveness probe 失敗                                         |
+
+</details>
+
+<details class="k-reveal">
+<summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
+
+```text title="模擬 (simulated)"
+$ kubectl get pod orders-6b8d-zt4q -o jsonpath='{.status.containerStatuses[0].lastState}{"\n"}'
+{"terminated":{"exitCode":137,"reason":"OOMKilled","startedAt":"2026-12-07T06:12:03Z","finishedAt":"2026-12-07T09:48:51Z"}}
+
+$ kubectl get pod orders-6b8d-zt4q -o jsonpath='{.spec.containers[0].resources.limits.memory} {.spec.containers[0].env[?(@.name=="JAVA_TOOL_OPTIONS")].value}{"\n"}'
+2Gi -Xmx1900m
+
+# 容器內 JVM Native Memory Tracking 摘要（重啟前 10 分鐘）
+Java Heap      reserved=1900MB committed=1520MB
+Thread         committed=212MB   (#threads 410)
+Metaspace      committed=148MB
+Internal/NIO   committed=196MB   (direct buffers)
+Code           committed=61MB
+GC             committed=84MB
+Total committed ≈ 2221MB   > limit 2048MB
+```
+
+</details>
+
+<details class="k-reveal">
+<summary>根因</summary>
+
+`-Xmx1900m` 讓 heap 上限幾乎等於 2Gi 的 limit。Heap 本身只用到 80%，但 410 個 thread 的 stack、metaspace、direct buffer、JIT code cache 與 GC 結構加起來超過 700MB。總量超過 `memory.max` 時，kernel 在容器的 cgroup 內觸發 OOM kill。Heap 監控只看得到 heap，所以「heap 沒滿卻被 OOM」。
+
+</details>
+
+<details class="k-reveal">
+<summary>緩解 · 恢復驗證 · 預防</summary>
+
+**緩解：**
+
+1. 把 heap 上限設為 limit 的一部分（例如 `-XX:MaxRAMPercentage=70` 而不是固定 `-Xmx`），保留 non-heap 的空間。
+2. 若 non-heap 確實需要更多，提高 memory limit 與 request。
+3. 限制 thread pool 大小與 direct buffer 上限。
+
+**恢復驗證：**
+
+- 數天內沒有新的 `OOMKilled`；容器 working set 穩定在 limit 的 85% 以下。
+- 在尖峰負載下 working set 不再逼近 limit。
+
+**預防：**
+
+- Dashboard 同時顯示**容器 working set 對 limit**，而不只是 runtime 回報的 heap。
+- 告警：`OOMKilled` 重啟、working set 接近 limit。
+- 平台範本使用百分比形式的 heap 設定。
+
+</details>
+
+<details class="k-reveal">
+<summary>面試追問</summary>
+
+- **為什麼 cgroup v2 上整個容器一起被殺？** kubelet 設定 `memory.oom.group=1`，避免「worker 被殺、主 process 存活」的半壞狀態；`singleProcessOOMKill` 可以改回只殺單一 process。
+- **OOMKilled 與 Evicted 怎麼分？** `OOMKilled` 是容器狀態，Pod 不會改變 node，依 `restartPolicy` 重啟；`Evicted` 是 Pod 被 kubelet 終止，由上層 controller 在別處建立新 Pod。
+- **page cache 會造成 OOM 嗎？** Page cache 計入 cgroup 使用量，但大部分可回收；kernel 會先回收 page cache 才觸發 OOM。但 working set 包含 active file page，所以大量寫檔的容器可能看起來接近 limit。
+- **memory request 和 limit 設成一樣有什麼好處？** Guaranteed QoS：`oom_score_adj` 最低，node 層 OOM 時最後被殺，且 scheduler 保留完整的量。
+
+</details>
+
+## Disk pressure
+
+**症狀：** 一個 node group 中有 5 台 node 同時出現 `DiskPressure=True`。這些 node 上的 Pod 被驅逐，新 Pod 無法排程到這些 node，image pull 偶爾失敗。
+
+**相關架構：** kubelet 監看 `nodefs`（kubelet 根目錄、容器 log、emptyDir）與 `imagefs`（image 與容器 writable layer），Linux 預設 hard threshold：`nodefs.available` 低於 10%、`imagefs.available` 低於 15%、inodes 低於 5%。Image GC 在磁碟使用率超過 85% 時啟動、降到 80% 時停止。容器 log 預設每檔 10Mi、保留 5 檔，由 kubelet 輪替。見 [Ch.06 Image garbage collection](/k8s-handbook/chapters/06-kubelet/#image-garbage-collection)、[Ch.07 OverlayFS and image layers](/k8s-handbook/chapters/07-linux-runtime/#overlayfs-and-image-layers)。
+
+<details class="k-reveal">
+<summary>提示：初步調查策略</summary>
+
+- 先問「**哪一個檔案系統、被什麼佔滿？**」：image、容器 writable layer、emptyDir、容器 log、還是 node 上的其他檔案。
+- 看是**空間**還是 **inode** 不足；大量小檔案會先耗盡 inode。
+- 找共同點：這 5 台 node 上都有什麼 workload？
+- kubelet 已經會先做 image GC；如果還在壓力中，代表佔用空間的是 kubelet 不能 GC 的東西。
+
+</details>
+
+<details class="k-reveal">
+<summary>假設與區分證據</summary>
+
+| 假設                    | 區分證據                                                                                     |
+| ----------------------- | -------------------------------------------------------------------------------------------- |
+| Image 太多或太大        | `crictl images` 總量大；image GC 已執行但仍不夠（很多 image 正被使用）                       |
+| 容器寫入 writable layer | 某些容器的 writable layer（overlay upperdir）很大；`crictl stats` 的 writable layer 使用量高 |
+| emptyDir 沒有 sizeLimit | `/var/lib/kubelet/pods/<uid>/volumes/kubernetes.io~empty-dir/` 很大                          |
+| 容器 log 沒被輪替       | `/var/log/pods` 很大；應用寫 log 到 stdout 以外的檔案                                        |
+| Inode 耗盡              | `df -i` 接近 100%，但 `df -h` 還有空間                                                       |
+
+</details>
+
+<details class="k-reveal">
+<summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
+
+```text title="模擬 (simulated) — node-31"
+$ kubectl describe node node-31 | grep -E "DiskPressure|ImageGC" ; kubectl get events --field-selector involvedObject.name=node-31 | tail -2
+  DiskPressure   True    KubeletHasDiskPressure   kubelet has disk pressure
+Warning  FreeDiskSpaceFailed  kubelet  Failed to garbage collect required amount of images. Attempted to free 18GB, but only found 2GB eligible to free.
+
+node-31$ df -h /var/lib/containerd /var/lib/kubelet
+/dev/nvme0n1p1  100G   93G  7.0G  93% /
+
+node-31$ crictl stats -o table | sort -k5 -h | tail -3
+CONTAINER      NAME      CPU %  MEM     DISK      INODES
+a91f0c2b44e1   ingestor  1.2    410MB   38.2GB    2104
+b2c7d1e8f033   ingestor  0.9    398MB   36.9GB    2087
+
+$ kubectl exec -n data ingestor-74c6-p8x1 -- du -sh /tmp/debug
+37G     /tmp/debug
+# 3 天前的 release 把 debug log 寫到 /tmp/debug/*.log（容器 writable layer）
+```
+
+</details>
+
+<details class="k-reveal">
+<summary>根因</summary>
+
+`ingestor` 的新版本把 debug log 寫到 `/tmp/debug`，這是容器的 writable layer，不是 stdout，所以 kubelet 的 log 輪替管不到；Pod 也沒有設定 `ephemeral-storage` limit。每個容器累積近 40GB，佔滿了 node 的根檔案系統。Image GC 只能刪除未使用的 image，釋放不了這些空間，於是 eviction manager 開始驅逐 Pod，而 `ingestor` 被驅逐後在另一台 node 上重來一次。
+
+</details>
+
+<details class="k-reveal">
+<summary>緩解 · 恢復驗證 · 預防</summary>
+
+**緩解：**
+
+1. 回滾 `ingestor` 或關閉 debug logging；被驅逐並刪除的容器 writable layer 會一起被清除。
+2. 為它設定 `resources.limits.ephemeral-storage`：超過時 kubelet 只驅逐**這個 Pod**，而不是讓整台 node 進入壓力狀態。
+3. Log 寫到 stdout/stderr，交給 kubelet 輪替與 log 收集系統。
+
+**恢復驗證：**
+
+- `DiskPressure=False`，taint 移除；node 可以再接受 Pod。
+- 磁碟使用率回到 image GC 的 high threshold 以下，且不再成長。
+
+**預防：**
+
+- 用 LimitRange 預設 `ephemeral-storage` requests/limits；emptyDir 設 `sizeLimit`。
+- 告警：容器 writable layer 大小、node 磁碟使用率趨勢（在 eviction threshold 之前就告警）。
+- 把 image 與容器資料放在獨立的檔案系統（`imagefs`），避免影響 kubelet 本身。
+
+</details>
+
+<details class="k-reveal">
+<summary>面試追問</summary>
+
+- **為什麼 image GC 救不了？** Image GC 只能刪除沒有被任何容器使用的 image；writable layer 與 emptyDir 屬於正在執行的 Pod。
+- **`ephemeral-storage` limit 超過時會怎樣？** kubelet 驅逐該 Pod（不是 OOM 那樣的立即 kill，而是週期性檢查後驅逐）。
+- **Node 根檔案系統滿了還會影響什麼？** kubelet、containerd、journald 都可能無法寫入，最後連 node 本身都不穩定；這是為什麼 threshold 要留有餘裕。
+- **`nodefs` 與 `imagefs` 分開有什麼好處？** Image 與容器 layer 的成長不會耗盡 kubelet 與 log 所需的空間，且 eviction 可以分別處理。
+
+</details>
+
+## File descriptor exhaustion
+
+**症狀：** Node group 從 containerd 1.7 升級到 2.x 後，一個 Python（asyncio）服務在流量尖峰時出現 `OSError: [Errno 24] Too many open files`，新連線失敗。同時，平台團隊回報在部分 node 上 `kubectl logs -f` 失敗，錯誤訊息也是 `too many open files`。
+
+**相關架構：** 「open files」有好幾層限制：
+
+| 層       | 限制                                                | 超過時的訊息                          |
+| -------- | --------------------------------------------------- | ------------------------------------- |
+| Process  | `RLIMIT_NOFILE`（soft / hard），由父 process 繼承   | `EMFILE` / `too many open files`      |
+| User     | `fs.inotify.max_user_instances`、`max_user_watches` | 建立 inotify 時 `too many open files` |
+| 整台機器 | `fs.file-max`                                       | `ENFILE` / `file-max limit reached`   |
+
+容器的 `RLIMIT_NOFILE` **繼承自 containerd daemon**。containerd 2.0 的參考 systemd unit 移除了 `LimitNOFILE` 設定，改用 systemd 預設值（systemd 240 以後為 `1024:524288`，也就是 soft 1024）；1.x 的參考 unit 則有明確設定 `LimitNOFILE`（containerd `docs/containerd-2.0.md`）。
+
+<details class="k-reveal">
+<summary>提示：初步調查策略</summary>
+
+- 兩個症狀訊息一樣，但可能是**不同層**的限制。先分開它們。
+- 對應用程式：讀 `/proc/<pid>/limits` 的 `Max open files`，並和 `/proc/<pid>/fd` 的數量比較。
+- 對 `kubectl logs -f`：這條路徑是 kubelet 在 node 上用 inotify 監看 log 檔，所以要看 **node 上的 inotify 限制**。
+- 什麼改變了？containerd 升級。
+
+</details>
+
+<details class="k-reveal">
+<summary>假設與區分證據</summary>
+
+| 假設                             | 區分證據                                                                                |
+| -------------------------------- | --------------------------------------------------------------------------------------- |
+| 容器的 soft `RLIMIT_NOFILE` 變小 | `/proc/<pid>/limits` 顯示 soft 1024；fd 數量接近 1024；只在新版 containerd 的 node 發生 |
+| 應用程式 fd 洩漏                 | fd 數量隨時間單調上升，與流量無關；`ls -l /proc/<pid>/fd` 大量相同類型的 fd             |
+| Node 的 inotify instances 用盡   | 錯誤出現在 kubelet 或 `kubectl logs -f`；node 上 inotify instance 數量接近上限          |
+| 整台機器 `fs.file-max` 用盡      | `/proc/sys/fs/file-nr` 接近上限；node 上很多 process 同時失敗                           |
+
+</details>
+
+<details class="k-reveal">
+<summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
+
+```text title="模擬 (simulated) — 應用程式"
+$ kubectl exec -n web gateway-5b9f-q7wd -- sh -c 'grep "open files" /proc/1/limits; ls /proc/1/fd | wc -l'
+Max open files            1024                 524288               files
+1021
+
+# 同一個 image 在 containerd 1.7 的 node 上
+Max open files            1048576              1048576              files
+```
+
+```text title="模擬 (simulated) — node 上的 inotify"
+$ kubectl logs -f -n web gateway-5b9f-q7wd
+failed to create fsnotify watcher: too many open files
+
+node-08$ sysctl fs.inotify.max_user_instances
+fs.inotify.max_user_instances = 128
+node-08$ find /proc/*/fd -lname 'anon_inode:inotify' 2>/dev/null | wc -l
+128
+# 這台 node 上有 60 個 Pod 帶 config-reloader sidecar，每個建立 2 個 inotify instance
+```
+
+</details>
+
+<details class="k-reveal">
+<summary>根因</summary>
+
+兩個獨立的根因，症狀訊息相同：
+
+1. **應用程式**：containerd 2.x 的 node 上，容器繼承 soft limit 1024。Python 不會自動把 soft limit 提高到 hard limit，尖峰時的連線數超過 1024，`accept()` 回傳 `EMFILE`。在 containerd 1.7 的 node 上 limit 是 1048576，所以從來沒有發生過。
+2. **`kubectl logs -f`**：node 上的 inotify instances 被大量 config-reloader sidecar 用完（預設上限 128，以 user 為單位；容器內的 root 和 host 上的 root 在沒有 user namespace 時是同一個 user）。kubelet 為了 follow log 需要建立新的 inotify instance 而失敗。
+
+</details>
+
+<details class="k-reveal">
+<summary>緩解 · 恢復驗證 · 預防</summary>
+
+**緩解：**
+
+1. 應用程式：在啟動 script 中提高 soft limit（`ulimit -n` 到 hard limit 以內），或讓應用程式在啟動時自己提高。不建議把 containerd daemon 的 `LimitNOFILE` 改回明確的大數值，containerd 2.0 的文件建議使用 systemd 預設值。
+2. inotify：在 node 上提高 `fs.inotify.max_user_instances` 與 `max_user_watches`（透過 node image 或 node tuning 機制），並檢查 sidecar 是否真的需要各自建立 watcher。
+
+**恢復驗證：**
+
+- 應用程式的 `/proc/1/limits` 顯示新的 soft limit；尖峰時沒有 `EMFILE`。
+- `kubectl logs -f` 在受影響的 node 上正常；inotify instance 數量低於新上限。
+
+**預防：**
+
+- Runtime 升級的 release note 審查要包含 rlimit 這類「看不見的預設值」。
+- Node 的 sysctl 基線納入 inotify 限制；監控 node 上 fd 與 inotify 使用量。
+- 應用程式的 readiness / 指標包含 fd 使用量。
+
+</details>
+
+<details class="k-reveal">
+<summary>面試追問</summary>
+
+- **為什麼容器的 rlimit 和 containerd 有關？** 容器 process 是 containerd → shim → runc 一路 fork 出來的，rlimit 由父 process 繼承，除非 OCI spec 明確設定 `rlimits`。
+- **soft limit 與 hard limit 差在哪？** Process 可以自己把 soft 提高到 hard，但只有特權 process 能提高 hard。有些 runtime 會在啟動時自動提高 soft limit，有些不會。
+- **inotify 的限制為什麼和容器隔離無關？** inotify 限制以 user 為單位計算；沒有 user namespace 時，所有容器的 root 都是同一個 UID 0，共用額度。
+- **怎麼避免「一個 Pod 用光 node 層的 kernel 資源」？** 對可設定的資源用 limit（PID 有 `podPidsLimit`）；fd 與 inotify 沒有 Pod 層級的 Kubernetes 設定，只能靠 node sysctl 與監控。
+
+</details>

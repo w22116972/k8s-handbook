@@ -1,0 +1,539 @@
+---
+title: 情境題 · Scheduling and Capacity
+description: Six scheduling and capacity incident scenarios — reading Pending Pods, insufficient resources and allocatable, affinity conflicts, taints and tolerations, topology spread constraints and HPA behavior — with simulated evidence and progressive reveal.
+sidebar:
+  order: 4
+  label: Scheduling and Capacity
+---
+
+這一頁的 6 個情境都從同一份證據開始：**`FailedScheduling` event 的訊息**。kube-scheduler 為每一台 node 記錄第一個拒絕它的 filter，訊息的格式是 `0/N nodes are available: <各原因的 node 數>`，各原因的數字加起來等於 node 總數，後面可能接著 preemption 的結果。
+
+讀懂這行訊息就能排除大部分假設。所有證據都是**模擬（simulated）**。背景知識見 [Ch.04 Scheduler](/k8s-handbook/chapters/04-scheduler/) 與 [Ch.12 Resources and autoscaling](/k8s-handbook/chapters/12-resources-autoscaling/)。
+
+```mermaid
+flowchart TB
+  accTitle: Reading a FailedScheduling message
+  accDescr: A Pending Pod either has no scheduling events, which means no scheduler is looking at it, or has a FailedScheduling event. The event lists, per rejection reason, how many nodes were filtered out. Insufficient resource reasons lead to the insufficient resources scenario, untolerated taints to taints and tolerations, node affinity or selector mismatches and anti-affinity to affinity conflicts, topology spread mismatches to topology constraints, and volume reasons to the storage scenarios.
+  p["Pod Pending"]:::ext --> e{"FailedScheduling event?"}
+  e -- "none" --> ns["No scheduler looking<br/>see Scheduler unavailable"]:::fail
+  e -- "yes" --> m["0/N nodes are available:<br/>count per reason"]:::cp
+  m --> r1["Insufficient cpu or memory"]:::node
+  m --> r2["untolerated taint(s)"]:::node
+  m --> r3["node affinity or selector,<br/>pod anti-affinity"]:::node
+  m --> r4["topology spread constraints"]:::node
+  m --> r5["PersistentVolume node affinity,<br/>unbound PVC"]:::store
+  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
+  classDef store fill:#ede9fe,stroke:#7c3aed,color:#0f172a
+  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
+  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
+  classDef fail fill:#fee2e2,stroke:#dc2626,color:#0f172a
+```
+
+v1.37 的原因字串來自各 filter plugin，例如 `Insufficient cpu`（NodeResourcesFit）、`node(s) had untolerated taint(s)`（TaintToleration）、`node(s) didn't match Pod's node affinity/selector`（NodeAffinity）、`node(s) didn't match pod anti-affinity rules`（InterPodAffinity）、`node(s) didn't match pod topology spread constraints`（PodTopologySpread）、`node(s) were unschedulable`（NodeUnschedulable，即被 cordon）。
+
+## Pod Pending
+
+**症狀：** `search-indexer` 的新版本 rollout 卡住：新的 Pod 全部 `Pending` 超過 20 分鐘。Cluster 有 20 台 node，整體 CPU 與 memory 使用率不到 40%。
+
+**相關架構：** Scheduler 對每個 Pod 執行 PreFilter → Filter → Score → Reserve → Bind。Filter 階段每台 node 依序通過各個 filter plugin，**第一個失敗的 plugin 就是這台 node 被記錄的原因**。所有 node 都被過濾掉時，scheduler 嘗試 preemption，然後把 Pod 放回 unschedulable queue，等到相關的 cluster 事件（node 新增、Pod 刪除等）再重試。見 [Ch.04 Scheduling cycle step by step](/k8s-handbook/chapters/04-scheduler/#scheduling-cycle-step-by-step)。
+
+<details class="k-reveal">
+<summary>提示：初步調查策略</summary>
+
+- 先確認有沒有 `FailedScheduling` event。沒有 event → [Scheduler unavailable](/k8s-handbook/troubleshooting/control-plane/#scheduler-unavailable)。
+- 把訊息中的每個數字加起來，確認等於 node 總數，然後**逐一解釋每一組 node**。
+- 整體使用率低不代表能排程：scheduler 看的是 requests、label、taint、topology，不看使用率。
+- 比較新舊版本的 Pod spec：rollout 卡住通常代表新 spec 引入了新的限制。
+
+</details>
+
+<details class="k-reveal">
+<summary>假設與區分證據</summary>
+
+| 假設                               | 區分證據                                                                                            |
+| ---------------------------------- | --------------------------------------------------------------------------------------------------- |
+| 新 spec 的 nodeSelector / affinity | 訊息中大量 `didn't match Pod's node affinity/selector`；新舊 spec 差異在 selector                   |
+| 可用的 node 被 cordon              | 訊息中有 `were unschedulable`；那些 node 的 `spec.unschedulable=true`                               |
+| Requests 太大                      | 訊息中有 `Insufficient cpu/memory` → 見 [Insufficient resources](#insufficient-resources)           |
+| PVC 未綁定或 volume topology       | 訊息與 PersistentVolume 相關 → 見 [PVC Pending](/k8s-handbook/troubleshooting/storage/#pvc-pending) |
+| SchedulingGated                    | Pod status 為 `SchedulingGated`，`spec.schedulingGates` 非空；沒有 FailedScheduling event           |
+
+</details>
+
+<details class="k-reveal">
+<summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
+
+```text title="模擬 (simulated)"
+$ kubectl describe pod -n search search-indexer-7d9c-4xk2 | sed -n '/Events/,$p'
+Events:
+  Type     Reason            From               Message
+  Warning  FailedScheduling  default-scheduler  0/20 nodes are available: 4 node(s) were unschedulable, 16 node(s) didn't match Pod's node affinity/selector. preemption: 0/20 nodes are available: 20 Preemption is not helpful for scheduling.
+
+$ kubectl get deploy -n search search-indexer -o jsonpath='{.spec.template.spec.nodeSelector}{"\n"}'
+{"node.example.com/pool":"storage-optimized"}
+
+$ kubectl get nodes -l node.example.com/pool=storage-optimized
+NAME          STATUS                     ROLES    AGE   VERSION
+storage-01    Ready,SchedulingDisabled   <none>   3d    v1.36.4
+storage-02    Ready,SchedulingDisabled   <none>   3d    v1.36.4
+storage-03    Ready,SchedulingDisabled   <none>   3d    v1.36.4
+storage-04    Ready,SchedulingDisabled   <none>   3d    v1.36.4
+# 3 天前開始的 node upgrade 在 cordon 後卡住，沒有 drain 也沒有 uncordon
+```
+
+</details>
+
+<details class="k-reveal">
+<summary>根因</summary>
+
+新版本加入 `nodeSelector` 把 Pod 限制在 `storage-optimized` pool（16 台 node 因此被 NodeAffinity 拒絕）。而這個 pool 的 4 台 node 都在 3 天前的 node upgrade 中被 cordon，upgrade 卡住後沒有人 uncordon（4 台被 NodeUnschedulable 拒絕）。16 + 4 = 20，每一台 node 都有原因，preemption 也幫不上忙，因為刪除其他 Pod 不會改變 label 或 cordon 狀態。
+
+</details>
+
+<details class="k-reveal">
+<summary>緩解 · 恢復驗證 · 預防</summary>
+
+**緩解：**
+
+1. 決定 storage pool 的 upgrade 是要完成還是回復；若 node 健康，先 uncordon。
+2. 若 pool 短期內無法使用，暫時回滾 Deployment 到沒有 nodeSelector 的版本。
+
+**恢復驗證：**
+
+- Pending Pod 被排程並 Ready；rollout 完成（`kubectl rollout status` 成功）。
+- 被 uncordon 的 node 上 Pod 正常啟動。
+
+**預防：**
+
+- 告警：node 處於 `SchedulingDisabled` 超過預期時間；Pod `Pending` 超過 N 分鐘。
+- Node upgrade 工具在失敗時要回報並留下明確狀態，而不是靜默停止。
+
+</details>
+
+<details class="k-reveal">
+<summary>面試追問</summary>
+
+- **為什麼「preemption is not helpful」？** Preemption 只能透過刪除較低 priority 的 Pod 釋放資源；label、taint、cordon 造成的拒絕不會因為刪除 Pod 而改變。
+- **Pending 的 Pod 多久重試一次？** Scheduler 把它放在 unschedulable queue，在相關的 cluster 事件發生時（由 plugin 宣告的 queueing hints 決定）移回 active queue，另有定期的 flush 作為保底。
+- **`kubectl cordon` 和 `NoSchedule` taint 有什麼關係？** Cordon 設定 `spec.unschedulable=true`，node lifecycle controller 會對應加上 `node.kubernetes.io/unschedulable:NoSchedule` taint；DaemonSet Pod 預設容忍它。
+
+</details>
+
+## Insufficient resources
+
+**症狀：** 一個需要 `3500m` CPU 的 ML 推論服務被部署到 4 vCPU 的 node pool。Pod 一直 Pending，而 cluster autoscaler 也**沒有**新增 node，即使 pool 還沒到上限。
+
+**相關架構：** Scheduler 比較的是 Pod 的 requests 和 node 的 **allocatable 減去已排程 Pod 的 requests 總和**。Allocatable = capacity − `kubeReserved` − `systemReserved` − hard eviction threshold。DaemonSet Pod 也佔用 requests。Cluster autoscaler 只有在「新 node 加入後這個 Pod 就能排上去」時才擴展，它用 node 範本模擬這件事。見 [Ch.04 Resource requests and NodeResourcesFit](/k8s-handbook/chapters/04-scheduler/#resource-requests-and-noderesourcesfit)。
+
+<details class="k-reveal">
+<summary>提示：初步調查策略</summary>
+
+- 用 allocatable，不要用 capacity，也不要用使用率。
+- 計算**一台空的新 node** 能放多少：allocatable 減去每台 node 都會有的 DaemonSet requests。
+- Autoscaler 沒有擴展是一個很強的訊號：它認為「加 node 也沒用」。看它的 event。
+
+</details>
+
+<details class="k-reveal">
+<summary>假設與區分證據</summary>
+
+| 假設                                  | 區分證據                                                                              |
+| ------------------------------------- | ------------------------------------------------------------------------------------- |
+| Pod 在空 node 上也放不下              | Allocatable − DaemonSet requests 小於 Pod requests；autoscaler event 表示不會觸發擴展 |
+| 現有 node 被其他 Pod 的 requests 佔滿 | 新 node 能放下；autoscaler 正在擴展或已達 pool 上限                                   |
+| Pool 已達 autoscaler 上限             | Autoscaler event 提到 max size；node 數等於上限                                       |
+| Requests 遠大於實際使用（浪費）       | 已排程 Pod 的 requests 總和高但使用率低；這是效率問題，也會造成 Insufficient          |
+
+</details>
+
+<details class="k-reveal">
+<summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
+
+```text title="模擬 (simulated)"
+$ kubectl describe pod -n ml infer-5f6d-q2wz | grep FailedScheduling
+Warning  FailedScheduling  default-scheduler  0/14 nodes are available: 14 Insufficient cpu. preemption: 0/14 nodes are available: 14 No preemption victims found for incoming pod.
+
+$ kubectl get events -n ml --field-selector involvedObject.name=infer-5f6d-q2wz | grep -i scale
+Normal  NotTriggerScaleUp  cluster-autoscaler  pod didn't trigger scale-up: 1 Insufficient cpu
+
+$ kubectl get node cpu4-01 -o jsonpath='capacity={.status.capacity.cpu} allocatable={.status.allocatable.cpu}{"\n"}'
+capacity=4 allocatable=3920m
+
+# 每台 node 上的 DaemonSet requests
+cilium 100m, kube-proxy 100m, node-exporter 100m, log-agent 150m, csi-node 30m  → 480m
+# 空 node 可用：3920m − 480m = 3440m < 3500m
+```
+
+</details>
+
+<details class="k-reveal">
+<summary>根因</summary>
+
+4 vCPU node 的 allocatable 是 3920m，每台 node 上的 DaemonSet 已經 request 了 480m，一台全新的空 node 也只剩 3440m，小於 Pod 的 3500m。Scheduler 在所有 node 上都得到 `Insufficient cpu`；autoscaler 模擬新 node 後得到相同結論，所以不擴展。「cluster 很空」和「Pod 放不下」同時成立。
+
+</details>
+
+<details class="k-reveal">
+<summary>緩解 · 恢復驗證 · 預防</summary>
+
+**緩解：**
+
+1. 把服務排到更大的 node pool（例如 8 vCPU），或新增一個這樣的 pool 給 autoscaler 使用。
+2. 若服務實際上不需要 3.5 core，依實測降低 requests。
+
+**恢復驗證：**
+
+- Pod 被排程並 Ready；autoscaler 在需要時擴展對應的 pool。
+- 計算 node 的 bin-packing：每台 node 的 requests 使用率合理，沒有大量無法使用的碎片。
+
+**預防：**
+
+- 容量規劃時用「allocatable − DaemonSet overhead」作為一台 node 的有效容量。
+- 單一 Pod 的 requests 不應接近 node 的有效容量；若需要，使用更大的 instance type。
+- 告警：`NotTriggerScaleUp` event、Pod Pending 時間。
+
+</details>
+
+<details class="k-reveal">
+<summary>面試追問</summary>
+
+- **為什麼 scheduler 不看實際使用量？** Requests 是保證：scheduler 必須確保所有 Pod 同時用到 requests 時都放得下。用使用量排程會在尖峰時互相擠壓。
+- **Karpenter 和 cluster autoscaler 對這個情況的反應有什麼不同？** Cluster autoscaler 只能擴展既有 node group 的範本；Karpenter 依 Pod 的需求從允許的 instance type 中挑選，若 NodePool 允許更大的 instance type，它會直接建立一台放得下的 node。見 [Ch.12 Scheduling and autoscaling interactions](/k8s-handbook/chapters/12-resources-autoscaling/#scheduling-and-autoscaling-interactions)。
+- **`No preemption victims found` 是什麼意思？** 即使刪除所有較低 priority 的 Pod，這個 Pod 仍然放不下（或沒有可以被搶佔的 Pod）。
+
+</details>
+
+## Affinity conflicts
+
+**症狀：** `api` Deployment 有 6 個 replica，設定了 `requiredDuringSchedulingIgnoredDuringExecution` 的 pod anti-affinity（同一台 node 只能有一個 replica），並以 nodeSelector 限制在 `frontend` pool。今天的 rollout 卡在第一個新 Pod，它一直 Pending。
+
+**相關架構：** Required 的 inter-pod anti-affinity 是**硬性 filter**：只要 node（或 topology domain）上已有符合 selector 的 Pod，就不能放。RollingUpdate 先建立新 Pod（`maxSurge`）再刪除舊 Pod（受 `maxUnavailable` 限制）。見 [Ch.04 Scheduling constraints compared](/k8s-handbook/chapters/04-scheduler/#scheduling-constraints-compared)。
+
+<details class="k-reveal">
+<summary>提示：初步調查策略</summary>
+
+- 數一數：符合 nodeSelector 的 node 有幾台？已有幾個 replica？Rollout 時同時存在的 Pod 最多幾個？
+- 檢查 anti-affinity 的 label selector：它是否也選中**舊版本**的 Pod？
+- 看 Deployment 的 `strategy`：`maxSurge` 與 `maxUnavailable`。
+
+</details>
+
+<details class="k-reveal">
+<summary>假設與區分證據</summary>
+
+| 假設                                  | 區分證據                                                                    |
+| ------------------------------------- | --------------------------------------------------------------------------- |
+| Rollout 需要的 Pod 數超過可用 node 數 | 符合條件的 node 數 = replica 數；`maxSurge` 大於 0 且 `maxUnavailable` 為 0 |
+| Anti-affinity selector 太寬           | Selector 也選中其他 workload 的 Pod，佔用了 node                            |
+| Pool 中有 node 不可用                 | 訊息中同時有 `were unschedulable` 或 taint 相關原因                         |
+| Required affinity 指向不存在的 Pod    | 訊息是 `didn't match pod affinity rules`（affinity，不是 anti-affinity）    |
+
+</details>
+
+<details class="k-reveal">
+<summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
+
+```text title="模擬 (simulated)"
+$ kubectl get nodes -l pool=frontend --no-headers | wc -l
+6
+
+$ kubectl describe pod api-84c9-new01 | grep FailedScheduling
+Warning  FailedScheduling  default-scheduler  0/30 nodes are available: 6 node(s) didn't match pod anti-affinity rules, 24 node(s) didn't match Pod's node affinity/selector. preemption: 0/30 nodes are available: 6 No preemption victims found for incoming pod, 24 Preemption is not helpful for scheduling.
+
+$ kubectl get deploy api -o jsonpath='{.spec.strategy.rollingUpdate}{"\n"}{.spec.template.spec.affinity.podAntiAffinity}{"\n"}'
+{"maxSurge":1,"maxUnavailable":0}
+{"requiredDuringSchedulingIgnoredDuringExecution":[{"labelSelector":{"matchLabels":{"app":"api"}},"topologyKey":"kubernetes.io/hostname"}]}
+```
+
+</details>
+
+<details class="k-reveal">
+<summary>根因</summary>
+
+`frontend` pool 剛好 6 台 node，6 個 replica 各佔一台。Rollout 要先建立第 7 個 Pod（`maxSurge: 1`），但 anti-affinity 的 selector `app: api` 同時選中新舊版本，6 台 node 都已有一個 `app: api` 的 Pod；`maxUnavailable: 0` 又不允許先刪除舊 Pod。結果是死結：新 Pod 等舊 Pod 被刪，舊 Pod 等新 Pod Ready。
+
+（之前的 rollout 能成功，是因為 pool 原本有 7 台 node；上週縮減成 6 台。）
+
+</details>
+
+<details class="k-reveal">
+<summary>緩解 · 恢復驗證 · 預防</summary>
+
+**緩解（任選一）：**
+
+1. 把策略改成 `maxSurge: 0, maxUnavailable: 1`：先刪一個舊 Pod，再建立新 Pod。
+2. Pool 增加一台 node。
+3. 把 anti-affinity 改成 `preferredDuringScheduling...`，或改用 `topologySpreadConstraints`（`maxSkew: 1`），在 node 不足時仍能放置。
+
+**恢復驗證：**
+
+- Rollout 完成；每台 node 仍然只有一個 replica（若這是需求）。
+- 模擬下一次 rollout 與一台 node 故障時，Pod 仍能被排程。
+
+**預防：**
+
+- 審查 required anti-affinity 與 replica 數、pool 大小、rollout 策略之間的關係，並在縮減 pool 前檢查。
+- 優先使用 topology spread 或 preferred 規則表達「分散」，只在真正的硬需求時使用 required。
+
+</details>
+
+<details class="k-reveal">
+<summary>面試追問</summary>
+
+- **`IgnoredDuringExecution` 是什麼意思？** 規則只在排程時檢查；Pod 執行後即使 label 改變導致不再符合，也不會被移走。
+- **為什麼 inter-pod affinity 在大 cluster 中很貴？** 對每個候選 node，scheduler 都要檢查該 topology domain 中已存在的 Pod 是否符合 selector；成本隨 Pod 數與 node 數成長。
+- **Anti-affinity 和 topology spread 怎麼選？** Anti-affinity 是「不能和誰在一起」的硬規則；topology spread 是「盡量平均」，可用 `maxSkew` 與 `whenUnsatisfiable` 控制硬或軟。
+
+</details>
+
+## Taints and tolerations
+
+**症狀：** ML 團隊遷移到專用的 `ml` node pool（6 台，帶 taint `team=ml:NoSchedule`，label `team=ml`）。他們的訓練 Pod 加了 nodeSelector 與 toleration，但全部 Pending。
+
+**相關架構：** Taint 讓 node **排斥**不容忍它的 Pod；toleration 只是**允許** Pod 被排到帶 taint 的 node，**不會吸引** Pod 過去（吸引要靠 nodeSelector / node affinity）。Toleration 要符合 taint 的 key、value（`operator: Equal` 時）與 effect；空的 effect 代表符合所有 effect。
+
+<details class="k-reveal">
+<summary>提示：初步調查策略</summary>
+
+- 訊息中有 `untolerated taint(s)`：列出目標 node 的 taint，逐欄位和 Pod 的 toleration 比較（key、operator、value、effect）。
+- v1.37 的訊息不會列出是哪個 taint，所以要自己比對。
+- 同時確認 nodeSelector 確實選中目標 pool：訊息中其他 node 的原因應該是 selector 不符。
+
+</details>
+
+<details class="k-reveal">
+<summary>假設與區分證據</summary>
+
+| 假設                           | 區分證據                                                            |
+| ------------------------------ | ------------------------------------------------------------------- |
+| Toleration 欄位和 taint 不符   | 逐欄位比較時 effect、value 或 key 有差異                            |
+| Node 上還有其他 taint          | 目標 node 有多個 taint（例如 GPU、`not-ready`），Pod 只容忍其中一個 |
+| nodeSelector 沒有選中目標 node | 目標 node 被記錄的原因是 selector 不符，而不是 taint                |
+
+</details>
+
+<details class="k-reveal">
+<summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
+
+```text title="模擬 (simulated)"
+$ kubectl describe pod -n ml train-0 | grep FailedScheduling
+Warning  FailedScheduling  default-scheduler  0/40 nodes are available: 6 node(s) had untolerated taint(s), 34 node(s) didn't match Pod's node affinity/selector. preemption: 0/40 nodes are available: 40 Preemption is not helpful for scheduling.
+
+$ kubectl get node ml-01 -o jsonpath='{.spec.taints}{"\n"}'
+[{"effect":"NoSchedule","key":"team","value":"ml"}]
+
+$ kubectl get pod -n ml train-0 -o jsonpath='{.spec.tolerations[?(@.key=="team")]}{"\n"}'
+{"effect":"NoExecute","key":"team","operator":"Equal","value":"ml"}
+```
+
+</details>
+
+<details class="k-reveal">
+<summary>根因</summary>
+
+Toleration 的 `effect` 寫成 `NoExecute`，而 node 的 taint 是 `NoSchedule`。Effect 不同就不符合，所以 6 台 `ml` node 都以 untolerated taint 拒絕；其他 34 台 node 不符合 nodeSelector。這是從另一個 pool 的設定複製過來時留下的錯誤。
+
+</details>
+
+<details class="k-reveal">
+<summary>緩解 · 恢復驗證 · 預防</summary>
+
+**緩解：** 把 toleration 的 `effect` 改成 `NoSchedule`，或省略 `effect` 以符合所有 effect。
+
+**恢復驗證：**
+
+- 訓練 Pod 被排到 `ml` node 並啟動；沒有 Pod 被排到 `ml` pool 以外。
+- 其他團隊的 Pod 仍然不會被排到 `ml` node（taint 仍在發揮作用）。
+
+**預防：**
+
+- 專用 pool 提供標準的 Pod template 片段（nodeSelector + toleration 一起），避免手寫。
+- 用 policy（例如 ValidatingAdmissionPolicy）檢查特定 namespace 的 Pod 有正確的 toleration 與 selector。
+
+</details>
+
+<details class="k-reveal">
+<summary>面試追問</summary>
+
+- **只加 toleration、不加 nodeSelector 會怎樣？** Pod 可以被排到 `ml` node，也可以被排到任何沒有 taint 的 node；專用 pool 需要 taint（擋住別人）加上 affinity（吸引自己）。
+- **`NoSchedule`、`PreferNoSchedule`、`NoExecute` 差在哪？** `NoSchedule` 只影響新的排程；`PreferNoSchedule` 是軟性的；`NoExecute` 還會驅逐已在執行且不容忍的 Pod，並可以用 `tolerationSeconds` 延遲驅逐。
+- **Node 故障時 Kubernetes 自己加的 taint 是什麼？** `node.kubernetes.io/not-ready` 與 `node.kubernetes.io/unreachable`（`NoExecute`）；Pod 預設容忍 300 秒。
+
+</details>
+
+## Topology constraints
+
+**症狀：** 一個 web 服務設定了以 zone 為單位、`maxSkew: 1`、`whenUnsatisfiable: DoNotSchedule` 的 topology spread constraint。從 2 個 replica 擴展到 6 個時，只有 2 個在 Running，其他 4 個 Pending，即使 zone a 和 zone b 都還有大量空間。
+
+**相關架構：** PodTopologySpread 計算每個 domain（此例為 zone）中符合 `labelSelector` 的 Pod 數，要求放置後 `最多 − 最少 ≤ maxSkew`。**哪些 node 算進 domain** 由兩個欄位決定：`nodeAffinityPolicy`（未設定時等同 `Honor`，只算符合 Pod nodeAffinity/nodeSelector 的 node）與 `nodeTaintsPolicy`（未設定時等同 `Ignore`，**帶 taint 的 node 也算**）。兩者都在 v1.33 GA。
+
+<details class="k-reveal">
+<summary>提示：初步調查策略</summary>
+
+- 訊息中有 `didn't match pod topology spread constraints`：列出 scheduler 認為有哪些 domain，以及每個 domain 現在有幾個符合 selector 的 Pod。
+- 檢查是否有一個 domain 有 node，但 Pod **實際上不能**放進去（taint、資源）。
+- 確認 `nodeAffinityPolicy` 與 `nodeTaintsPolicy` 的值（通常是未設定，也就是預設）。
+
+</details>
+
+<details class="k-reveal">
+<summary>假設與區分證據</summary>
+
+| 假設                                     | 區分證據                                                                         |
+| ---------------------------------------- | -------------------------------------------------------------------------------- |
+| 存在一個無法使用但仍被計入的 domain      | 某個 zone 只有帶 taint 的 node；`nodeTaintsPolicy` 未設定；該 zone 的 Pod 數為 0 |
+| 某個 zone 容量真的不足                   | 該 zone 的 node 都是 `Insufficient`；擴展該 zone 後 Pod 可排程                   |
+| `labelSelector` 選中其他 workload 的 Pod | 某個 domain 的計數包含不屬於這個 Deployment 的 Pod                               |
+| `minDomains` 要求的 domain 數超過現有    | 設定了 `minDomains`，符合條件的 domain 數少於它                                  |
+
+</details>
+
+<details class="k-reveal">
+<summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
+
+```text title="模擬 (simulated)"
+$ kubectl describe pod -n web web-6c4f-9qzt | grep FailedScheduling
+Warning  FailedScheduling  default-scheduler  0/24 nodes are available: 2 node(s) had untolerated taint(s), 22 node(s) didn't match pod topology spread constraints. preemption: ...
+
+$ kubectl get nodes -L topology.kubernetes.io/zone --no-headers | awk '{print $NF}' | sort | uniq -c
+  11 zone-a
+  11 zone-b
+   2 zone-c
+
+$ kubectl get nodes -l topology.kubernetes.io/zone=zone-c -o jsonpath='{range .items[*]}{.metadata.name} {.spec.taints}{"\n"}{end}'
+gpu-c-01 [{"effect":"NoSchedule","key":"nvidia.com/gpu","value":"present"}]
+gpu-c-02 [{"effect":"NoSchedule","key":"nvidia.com/gpu","value":"present"}]
+
+# 目前 web Pod 分佈：zone-a 1、zone-b 1、zone-c 0
+```
+
+</details>
+
+<details class="k-reveal">
+<summary>根因</summary>
+
+Zone c 只有兩台帶 GPU taint 的 node。因為 `nodeTaintsPolicy` 未設定（等同 `Ignore`），scheduler 仍把 zone c 計為一個 domain，它的 Pod 數是 0。目前分佈是 a=1、b=1、c=0：
+
+- 放到 zone a 或 b 會變成 2 − 0 = 2，超過 `maxSkew: 1`。
+- 放到 zone c 會被 taint 擋下。
+
+於是每個新 Pod 都無處可去。前 2 個 replica 能放上去，是因為放置時 skew 還沒超過 1。
+
+</details>
+
+<details class="k-reveal">
+<summary>緩解 · 恢復驗證 · 預防</summary>
+
+**緩解：**
+
+1. 在 constraint 中設定 `nodeTaintsPolicy: Honor`，讓 Pod 不容忍的 node 不算進 domain。
+2. 或用 nodeAffinity 明確排除 GPU node（配合 `nodeAffinityPolicy: Honor`，也就是預設值）。
+3. 若「無法完美分散時仍要放」是可以接受的，改成 `whenUnsatisfiable: ScheduleAnyway`。
+
+**恢復驗證：**
+
+- 6 個 replica 全部 Running，在 zone a 與 b 之間平均（3 + 3）。
+- 模擬一個 zone 失效：剩下的 zone 能否容納所有 replica？
+
+**預防：**
+
+- Topology spread 的範本預設 `nodeTaintsPolicy: Honor`。
+- 新增特殊用途的 node（GPU、storage）到新的 zone 時，檢查既有 spread constraint 的 domain 計算。
+
+</details>
+
+<details class="k-reveal">
+<summary>面試追問</summary>
+
+- **為什麼 `nodeTaintsPolicy` 的預設是 `Ignore`？** 為了相容欄位加入之前的行為；改變預設會改變既有 workload 的排程結果。
+- **`DoNotSchedule` 和 `ScheduleAnyway` 怎麼選？** 前者在無法滿足時讓 Pod Pending，適合「分散比可用性重要」；後者把 skew 當成 scoring，適合大多數服務。
+- **Topology spread 會在 Pod 執行後重新平衡嗎？** 不會，它只在排程時生效；需要重新平衡時要靠 descheduler 之類的工具。
+
+</details>
+
+## HPA unexpected behavior
+
+**症狀：** 晚上的流量尖峰中，`checkout` 的 CPU 使用率明顯升高，但 HPA 完全沒有擴展，維持在 4 個 replica，延遲大幅上升。上週同樣的尖峰時它有正常擴展到 12 個。
+
+**相關架構：** HPA controller 每 15 秒計算一次：`desired = ceil(current × currentMetric / target)`，與目標差距在 tolerance（預設 0.1）內時不動作。Resource 類型的 CPU utilization 是 Pod 中**所有容器**的使用量總和除以 requests 總和；**只要有一個容器沒有設定該資源的 request，utilization 就無法定義**，HPA 不會依這個 metric 動作。Scale down 預設有 300 秒 stabilization window；scale up 預設沒有。
+
+<details class="k-reveal">
+<summary>提示：初步調查策略</summary>
+
+- 第一步看 HPA 的 **status conditions**：`AbleToScale`、`ScalingActive`、`ScalingLimited`，以及 events。它們會直接說 HPA 為什麼不動。
+- 確認 metric 是否取得得到（metrics-server / custom metrics API）。
+- 比較上週與這週的 Pod spec：多了什麼容器？requests 有沒有變？
+- 若 HPA 有在算但結果不如預期，手動用公式驗算一次。
+
+</details>
+
+<details class="k-reveal">
+<summary>假設與區分證據</summary>
+
+| 假設                                       | 區分證據                                                                                    |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------- |
+| 某個容器缺少 CPU request                   | `ScalingActive=False`，reason `FailedGetResourceMetric`，訊息提到 `missing request for cpu` |
+| metrics-server 不可用                      | `ScalingActive=False`；訊息是無法從 resource metrics API 取得 metric                        |
+| 已達 `maxReplicas`                         | `ScalingLimited=True`，reason `TooManyReplicas`                                             |
+| 計算結果在 tolerance 內                    | `ScalingActive=True`，手動驗算比例在 0.9 到 1.1 之間                                        |
+| Requests 被調高，使 utilization 看起來變低 | Utilization 低但絕對使用量高；requests 最近被提高                                           |
+
+</details>
+
+<details class="k-reveal">
+<summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
+
+```text title="模擬 (simulated)"
+$ kubectl describe hpa checkout | sed -n '/Conditions/,$p'
+Conditions:
+  Type            Status  Reason                   Message
+  AbleToScale     True    SucceededGetScale        the HPA controller was able to get the target's current scale
+  ScalingActive   False   FailedGetResourceMetric  the HPA was unable to compute the replica count: failed to get cpu utilization: missing request for cpu in container log-shipper of Pod checkout-7b9d-2kfx
+Events:
+  Warning  FailedGetResourceMetric  horizontal-pod-autoscaler  failed to get cpu utilization: missing request for cpu in container log-shipper of Pod checkout-7b9d-2kfx
+
+$ kubectl get pod checkout-7b9d-2kfx -o jsonpath='{range .spec.containers[*]}{.name} {.resources.requests}{"\n"}{end}'
+checkout {"cpu":"500m","memory":"512Mi"}
+log-shipper
+# log-shipper sidecar 在 3 天前由 mutating webhook 注入，沒有設定 requests
+```
+
+</details>
+
+<details class="k-reveal">
+<summary>根因</summary>
+
+平台團隊 3 天前透過 mutating webhook 為所有 Pod 注入 `log-shipper` sidecar，但 sidecar 沒有 CPU request。HPA 的 Resource 型 CPU utilization 要求 Pod 中每個容器都有 CPU request，否則無法計算，`ScalingActive` 變成 `False`，HPA 停在目前的 replica 數。平時流量低沒人注意；尖峰時才顯現。
+
+</details>
+
+<details class="k-reveal">
+<summary>緩解 · 恢復驗證 · 預防</summary>
+
+**緩解：**
+
+1. 立即：手動 scale up `checkout`（HPA 不會把它縮回去，因為它無法計算）。
+2. 為 sidecar 加上 CPU request（修改 webhook 注入的範本），並 rollout。
+3. 若只想依主容器的 CPU 擴展，改用 `ContainerResource` metric 類型指定容器（v1.30 GA）。
+
+**恢復驗證：**
+
+- `ScalingActive=True`、reason `ValidMetricFound`；HPA 依負載調整 replica。
+- 用負載測試確認擴展行為符合預期。
+
+**預防：**
+
+- 告警：HPA 的 `ScalingActive=False` 持續超過幾分鐘。
+- 注入 sidecar 的 webhook 必須同時設定 requests；用 LimitRange 為 namespace 設定預設 requests 作為保底。
+
+</details>
+
+<details class="k-reveal">
+<summary>面試追問</summary>
+
+- **為什麼 HPA 縮容這麼慢？** 預設 scale down 的 stabilization window 是 300 秒：HPA 取過去 5 分鐘內建議值的最大值，避免抖動。Scale up 預設沒有 window，每 15 秒最多增加 100% 或 4 個 Pod（取較大者）。
+- **HPA 與 VPA 同時用 CPU 會怎樣？** 互相干擾：VPA 改 requests 會改變 HPA 看到的 utilization。通常 HPA 用 custom metric，或 VPA 只管 memory。
+- **Pod 剛啟動時的 CPU 尖峰會讓 HPA 過度擴展嗎？** HPA 有保護：Pod 啟動後的 `--horizontal-pod-autoscaler-cpu-initialization-period`（預設 5 分鐘）內，除非 Pod 已 Ready 且樣本完全取自 Ready 期間，否則忽略它的 CPU 樣本；`--horizontal-pod-autoscaler-initial-readiness-delay`（預設 30 秒）內未 Ready 的 Pod 被視為仍在初始化。
+- **HPA 的 tolerance 可以調整嗎？** v1.37 中 `HPAConfigurableTolerance` 已 GA，可以在 HPA 的 `behavior` 中為 scale up 與 scale down 分別設定 tolerance。
+
+</details>

@@ -1,0 +1,33 @@
+---
+title: Troubleshooting Decision Tree
+description: Pick a symptom — Pod Pending, CrashLoopBackOff, Node NotReady, DNS failure, Service unavailable, PVC Pending, API Server latency or GPU unavailable — and choose investigation steps. Each observation narrows the possible root causes, and wrong or low-value steps explain the incorrect assumption behind them.
+sidebar:
+  order: 6
+  label: Troubleshooting Tree
+---
+
+import TroubleshootingTree from '../../../components/labs/TroubleshootingTree.astro';
+
+面試中的 troubleshooting 題考的不是答案，而是**調查順序**：每一步都應該排除一部分候選原因。選一個症狀，選擇你下一步要查什麼。
+
+- **✓ 好的下一步**：能大幅縮小範圍，前進到下一步。
+- **△ 資訊量低**：不一定錯，但現在做得到的資訊很少，或還沒有證據支持。
+- **✗ 錯誤的假設**：與已知證據矛盾，或會破壞證據。
+
+:::caution[模擬 (simulated)]
+每棵樹都是一個具體事件，所有 log、event 與指令輸出都是**模擬**的。真實事件的分支更多；這裡的重點是練習「用證據排除候選」的思考方式。
+:::
+
+<TroubleshootingTree />
+
+## 通用原則
+
+- **先分層**：control plane（API、scheduler、controllers）→ node（kubelet、runtime）→ 網路（CNI、Service、DNS）→ 應用程式。
+- **先看 Kubernetes 已經告訴你的**：`describe` 的 events 與 conditions，通常比 log 更快排除候選。
+- **用對照組**：能解析 `kubernetes.default` 嗎？其他 namespace 正常嗎？其他 node 正常嗎？
+- **不要破壞證據**：刪除 Pod、重啟元件之前，先保存 `--previous` log 與 events。
+
+## 相關內容
+
+- [Ch16 Troubleshooting and Incident Response](/k8s-handbook/chapters/16-troubleshooting/)
+- [Control Plane Failure Simulator](/k8s-handbook/labs/failure-simulator/)

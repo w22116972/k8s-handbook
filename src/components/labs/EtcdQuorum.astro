@@ -1,0 +1,205 @@
+---
+// Educational quorum model — NOT a Raft implementation (no logs, terms, timers or message passing).
+const sizes = [1, 3, 4, 5, 6, 7];
+---
+
+<div class="klab keq not-content" aria-label="etcd Quorum Simulator">
+  <div class="klab-controls">
+    <label>
+      成員數
+      <select class="keq-size">
+        {sizes.map((n) => (
+          <option value={n} selected={n === 3}>
+            {n}
+          </option>
+        ))}
+      </select>
+    </label>
+    <button type="button" class="keq-mode" aria-pressed="false">
+      Partition 模式
+    </button>
+    <button type="button" class="keq-reset">
+      重設
+    </button>
+  </div>
+  <p class="klab-note keq-hint"></p>
+  <div class="klab-nodes keq-members" role="group" aria-label="etcd members"></div>
+  <div class="klab-out" aria-live="polite"></div>
+  <noscript>
+    <p>此互動元件需要 JavaScript。</p>
+  </noscript>
+</div>
+
+<script>
+  import { h, p, ul } from '../../scripts/dom';
+
+  type Side = 'A' | 'B';
+
+  for (const root of document.querySelectorAll<HTMLElement>('.keq')) {
+    const sizeSel = root.querySelector<HTMLSelectElement>('.keq-size')!;
+    const modeBtn = root.querySelector<HTMLButtonElement>('.keq-mode')!;
+    const membersEl = root.querySelector<HTMLElement>('.keq-members')!;
+    const out = root.querySelector<HTMLElement>('.klab-out')!;
+    const hint = root.querySelector<HTMLElement>('.keq-hint')!;
+
+    let n = 3;
+    let partition = false;
+    let down = new Set<number>();
+    let side = new Map<number, Side>();
+    let leader: number | null = 1;
+    let elections = 0;
+
+    const reset = () => {
+      n = Number(sizeSel.value);
+      down = new Set();
+      side = new Map(Array.from({ length: n }, (_, i) => [i + 1, 'A' as Side]));
+      leader = 1;
+      elections = 0;
+    };
+
+    const ids = () => Array.from({ length: n }, (_, i) => i + 1);
+
+    const render = () => {
+      const q = Math.floor(n / 2) + 1;
+      const alive = ids().filter((i) => !down.has(i));
+      const groups: Record<Side, number[]> = {
+        A: alive.filter((i) => !partition || side.get(i) === 'A'),
+        B: partition ? alive.filter((i) => side.get(i) === 'B') : [],
+      };
+      const majority: Side | null = groups.A.length >= q ? 'A' : groups.B.length >= q ? 'B' : null;
+
+      // Leader: kept if alive and inside the majority group; otherwise the majority elects a new one.
+      const prev = leader;
+      if (majority && leader !== null && groups[majority].includes(leader)) {
+        // unchanged
+      } else if (majority) {
+        leader = Math.min(...groups[majority]);
+      } else {
+        leader = null;
+      }
+      if (leader !== null && leader !== prev) elections++;
+
+      hint.textContent = partition
+        ? 'Partition 模式：點擊成員把它移到另一側（虛線框 = B 側）。兩側之間無法通訊。'
+        : '點擊成員讓它失效或恢復。紫色外框 = leader。';
+      modeBtn.setAttribute('aria-pressed', String(partition));
+
+      membersEl.replaceChildren(
+        ...ids().map((i) =>
+          h(
+            'button',
+            {
+              type: 'button',
+              class: 'klab-member',
+              'data-id': String(i),
+              'data-down': String(down.has(i)),
+              'data-leader': String(leader === i),
+              'data-side': partition ? side.get(i) : undefined,
+              'aria-label': `member ${i}${down.has(i) ? ' down' : ''}${leader === i ? ' leader' : ''}${partition ? ` side ${side.get(i)}` : ''}`,
+            },
+            `m${i}`,
+            h('br'),
+            down.has(i) ? 'down' : leader === i ? 'leader' : partition ? `side ${side.get(i)}` : 'follower',
+          ),
+        ),
+      );
+
+      const tolerance = n - q;
+      const remaining = majority ? groups[majority].length - q : -1;
+
+      const sideCard = (s: Side) => {
+        const g = groups[s];
+        const isMaj = majority === s;
+        const hasLeader = isMaj && leader !== null;
+        const lines = [
+          `可達成員：${g.length ? g.map((i) => `m${i}`).join(', ') : '（無）'}（需要 ${q}）`,
+          hasLeader
+            ? `Leader：m${leader}`
+            : g.length
+              ? '沒有 leader：無法形成多數，舊 leader 若在這側會因 CheckQuorum 下台'
+              : '—',
+          `寫入：${isMaj ? '可用（多數成員確認後 commit）' : '不可用：proposal 無法 commit，client 逾時'}`,
+          `Linearizable read：${isMaj ? '可用（ReadIndex 需要 leader 與多數確認）' : '不可用'}`,
+          `Serializable read：${g.length ? '可用但**可能是舊資料**（成員直接讀本機狀態）' : '不可用'}`,
+        ];
+        return h(
+          'div',
+          { class: `klab-card ${isMaj ? 'ok' : g.length ? 'bad' : 'warn'}` },
+          h(
+            'strong',
+            null,
+            partition ? `${s} 側${isMaj ? '（多數）' : '（少數）'}` : isMaj ? '叢集可用' : '失去 quorum',
+          ),
+          ul(lines),
+        );
+      };
+
+      const explain: string[] = [];
+      explain.push(`Quorum = ⌊${n}/2⌋ + 1 = ${q}；這個大小最多容忍 ${tolerance} 個成員失效。`);
+      if (n % 2 === 0)
+        explain.push(
+          `偶數成員沒有好處：${n} 個成員的容錯能力與 ${n - 1} 個相同，卻多了一個可能失效的成員，寫入也要多等一個確認。`,
+        );
+      if (majority && remaining === 0) explain.push('剩餘容錯能力為 0：再失去任何一個多數側成員就失去 quorum。');
+      if (partition && groups.A.length && groups.B.length && !majority)
+        explain.push(
+          '兩側都沒有多數：整個叢集停止寫入。這比 split-brain 好——Raft 寧可不可用，也不允許兩個 leader 同時 commit。',
+        );
+      if (partition && majority && groups[majority === 'A' ? 'B' : 'A'].length)
+        explain.push('Split-brain 被避免：只有多數側能選出 leader 並 commit；少數側即使還有成員存活也無法寫入。');
+      if (elections > 0 && leader !== null && leader !== prev)
+        explain.push(
+          `發生重新選舉：m${leader} 成為新 leader。真實 etcd 中這需要至少一個 election timeout（預設 1000ms），期間寫入暫停。`,
+        );
+      explain.push(
+        'kube-apiserver 的 quorum read 是 linearizable read：只連到少數側成員的 API Server 會讀寫都失敗。`--etcd-servers` 應列出所有成員。',
+      );
+
+      const recovery: string[] = majority
+        ? ['叢集可用：修復或替換失效成員（`member remove` + `member add`），恢復容錯能力。']
+        : [
+            '優先讓失效成員回來，或修復網路，讓多數自然恢復。',
+            '多數成員永久遺失：從 snapshot 還原（`etcdutl snapshot restore`）建立新叢集，接受遺失 snapshot 之後的寫入。',
+            '不要在無法確認狀態時把少數側強制變成新叢集，否則網路恢復後會有兩份分歧的資料。',
+          ];
+
+      out.replaceChildren(
+        h('div', { class: 'klab-grid' }, sideCard('A'), partition ? sideCard('B') : null),
+        h('h4', null, '說明'),
+        ul(explain),
+        h('h4', null, '復原考量'),
+        ul(recovery),
+        p(
+          '這是教學用的 quorum 模型，不是 Raft 實作：沒有 log、term、timer 或訊息傳遞；leader 選擇規則（多數側中編號最小者）只是為了示範。',
+          'klab-note',
+        ),
+      );
+    };
+
+    root.addEventListener('click', (e) => {
+      const t = e.target as HTMLElement;
+      const m = t.closest<HTMLButtonElement>('.klab-member');
+      if (m) {
+        const id = Number(m.dataset.id);
+        if (partition) side.set(id, side.get(id) === 'A' ? 'B' : 'A');
+        else if (down.has(id)) down.delete(id);
+        else down.add(id);
+        render();
+      } else if (t.closest('.keq-mode')) {
+        partition = !partition;
+        if (!partition) ids().forEach((i) => side.set(i, 'A'));
+        render();
+      } else if (t.closest('.keq-reset')) {
+        partition = false;
+        reset();
+        render();
+      }
+    });
+    sizeSel.addEventListener('change', () => {
+      reset();
+      render();
+    });
+    reset();
+    render();
+  }
+</script>

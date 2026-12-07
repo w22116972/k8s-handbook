@@ -1,0 +1,46 @@
+---
+title: Pod Lifecycle Explorer
+description: Step through what happens between kubectl apply and a Ready Pod — API submission, persistence in etcd, controller reconciliation, scheduling, kubelet observation, sandbox creation, CNI setup, image pull, container startup and readiness — with the responsible component, protocol and failure modes at each step.
+sidebar:
+  order: 2
+  label: Pod Lifecycle
+---
+
+import PodLifecycle from '../../../components/labs/PodLifecycle.astro';
+
+「`kubectl apply` 之後發生什麼事？」是最經典的 Kubernetes 面試題。這個 explorer 追蹤一個 Deployment 的一個 replica，從送出請求到開始接收流量，標出每一步**誰負責、透過什麼通訊、失敗時長什麼樣子**。
+
+:::caution[簡化模型]
+真實流程中多個步驟會交錯：每個 container 在建立前各自拉 image；init containers 在 app containers 之前依序執行；volume 準備在 sandbox 之前。這裡為了教學把它們排成線性的 10 步。
+:::
+
+<PodLifecycle />
+
+## 觀察重點
+
+- **每一個元件都只和 API Server 溝通**：controller 寫入 Pod，scheduler 寫入 `spec.nodeName`，kubelet watch 到後才開始動作。沒有任何元件直接呼叫另一個元件。
+- **`kubectl apply` 在 step 2 就回傳了**：之後的一切都是非同步的 reconciliation。
+- **Pod 的 admission 發生在 step 3**：Deployment 被接受不代表 Pod 會被接受；Pod 被拒絕的錯誤出現在 ReplicaSet 的 events 上。
+- **Running 不等於 Ready，Ready 才會收到流量**（step 10）。
+
+## 練習
+
+<details class="k-reveal">
+<summary>Q1：Deployment 建立成功，但完全沒有 Pods，也沒有 ReplicaSet。卡在哪一步？</summary>
+
+Step 3。Deployment controller 沒有建立 ReplicaSet，最可能是 kube-controller-manager 不可用。若 ReplicaSet 存在但沒有 Pods，看 ReplicaSet 的 `FailedCreate` event（quota、PodSecurity、webhook 拒絕）。
+
+</details>
+
+<details class="k-reveal">
+<summary>Q2：Pod 卡在 ContainerCreating。可能是哪幾步？</summary>
+
+Step 5（volume attach / mount）、6（sandbox）、7（CNI）、8（image pull 時狀態會是 `ContainerCreating` 直到出錯變成 `ErrImagePull`）。`kubectl describe pod` 的 events 會指出是 `FailedMount`、`FailedCreatePodSandBox` 還是 pull 相關。
+
+</details>
+
+## 相關內容
+
+- [Ch01 kubectl apply 序列圖](/k8s-handbook/chapters/01-architecture/#what-happens-after-kubectl-apply)
+- [Ch06 CRI and the Pod sandbox](/k8s-handbook/chapters/06-kubelet/#cri-and-the-pod-sandbox)
+- [Packet Flow Explorer](/k8s-handbook/labs/packet-flow/)

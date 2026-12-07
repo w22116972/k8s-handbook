@@ -1,0 +1,584 @@
+---
+title: 14 · Scalability and Performance
+description: Large-cluster bottlenecks, API pressure, watch and list overhead, API server memory, etcd database growth and disk latency, scheduler throughput, controller work queue saturation, admission webhook latency, node heartbeat and Lease traffic, large rollouts and resource churn, Kubemark and ClusterLoader2, scalability metrics and SLOs, and capacity planning methodology.
+---
+
+import Question from '../../../components/Question.astro';
+import { Steps } from '@astrojs/starlight/components';
+
+## Learning Objectives
+
+前面各章各自提到效能（[Ch.02](/k8s-handbook/chapters/02-api-server/) 的 APF 與 watch cache、[Ch.03](/k8s-handbook/chapters/03-etcd/) 的 fsync、[Ch.05](/k8s-handbook/chapters/05-controllers/) 的 work queue）。這章把它們放在同一個問題下：**叢集變大時，哪裡先撐不住？為什麼？怎麼量測？** 面試會考：
+
+- Kubernetes 的規模不是單一數字：nodes、Pods、Services、objects、**變更速率（churn）** 各有不同的瓶頸。
+- API pressure 的來源：LIST 與 watch 的成本、API server 記憶體、APF 如何保護控制平面。
+- etcd 的兩個上限：DB 大小（space quota）與磁碟延遲。
+- Scheduler 吞吐量的機制：`percentageOfNodesToScore`、parallelism、client QPS、queueing hints。
+- Controller work queue 飽和、admission webhook 延遲、node heartbeat 流量。
+- 大規模 rollout 與 resource churn 的放大效應。
+- Kubemark 與 ClusterLoader2 能測什麼、不能測什麼：**模擬的控制平面規模 ≠ 真實的資料平面效能**。
+- 以 SLO 為中心的容量規劃方法。
+
+## Mental Model
+
+> **控制平面的成本 ≈ 物件數量 × 變更速率 × 觀察者數量。** 一個 Pod 變更，會被寫入 etcd 一次，然後經 watch 推送給每一個在 watch 它的 client。叢集變大時，三個乘數同時成長，所以成本是超線性的。
+
+| 維度              | 主要壓力在哪裡                                           | 典型症狀                                                    |
+| ----------------- | -------------------------------------------------------- | ----------------------------------------------------------- |
+| Objects 數量      | etcd DB 大小、API server watch cache 記憶體、LIST 成本   | API server memory 高、LIST 延遲、etcd 接近 quota            |
+| 變更速率（churn） | etcd 寫入與 fsync、watch 事件扇出、controllers 的 queue  | etcd 延遲、watch 事件延遲、work queue depth 上升            |
+| 觀察者數量        | 每個事件被複製到 N 個 watchers                           | API server CPU / 網路高；kubelets、DaemonSets 都是 watchers |
+| Nodes 數量        | Lease 寫入、node status、DaemonSet Pods、kube-proxy 規則 | 穩定的背景寫入負載；每個 Service 變更扇出到每個 node        |
+| 單一物件大小      | etcd request 上限、序列化成本                            | 大 ConfigMap / CRD / Endpoints 讓每次更新都很貴             |
+
+依 upstream 文件，Kubernetes v1.37 支援最多 **5,000 nodes**，且同時符合：每 node 不超過 **110 Pods**、總 Pods 不超過 **150,000**、總 containers 不超過 **300,000**（`setup/best-practices/cluster-large.md`）。這些是**經過測試的範圍**，不是硬性上限；更重要的是它們假設合理的 churn 與 client 行為。
+
+## Architecture
+
+```mermaid
+flowchart LR
+  accTitle: Where load enters and amplifies in the control plane
+  accDescr: Clients such as kubectl, CI pipelines, GitOps controllers, operators and monitoring exporters send requests to kube-apiserver. API Priority and Fairness classifies them into priority levels and queues them. Admission webhooks add latency on the write path. Writes go to etcd, which persists them with fsync. Each committed change returns to the API server's watch cache and is fanned out as watch events to every watcher: kubelets on every node, kube-proxy on every node, the scheduler, controller manager work queues, and add-on controllers. Lease renewals from every node add a steady stream of small writes.
+  clients["kubectl, CI, GitOps,<br/>operators, exporters"]:::ext -->|"LIST / GET / writes"| apf["APF<br/>priority levels + queues"]:::cp
+  apf --> adm["Admission<br/>(webhooks on writes)"]:::cp
+  adm --> etcd[("etcd<br/>Raft + fsync")]:::store
+  etcd -. "watch" .-> cache["Watch cache<br/>(API server memory)"]:::cp
+  cache -. "fan-out × N watchers" .-> kubelets["kubelets + kube-proxy<br/>× every node"]:::node
+  cache -. "fan-out" .-> ctrl["scheduler, KCM<br/>work queues"]:::cp
+  cache -. "fan-out" .-> addons["add-on controllers"]:::ext
+  kubelets -->|"Lease every 10s<br/>× every node"| apf
+  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
+  classDef store fill:#ede9fe,stroke:#7c3aed,color:#0f172a
+  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
+  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
+```
+
+讀這張圖時注意兩個放大點：
+
+1. **寫入路徑**：每個寫入都經過 APF、admission（可能呼叫 webhooks）、etcd 的 Raft 複製與 fsync。最慢的一段決定延遲。
+2. **扇出路徑**：每個已提交的變更被送給每個相關的 watcher。一個 Service 的 EndpointSlice 更新，會被**每個 node 的 kube-proxy** 收到；5,000 nodes 就是 5,000 份。
+
+## Internal Mechanism
+
+### Large-cluster bottlenecks
+
+依規模成長的順序，瓶頸通常出現在：
+
+| 順序 | 瓶頸                     | 為什麼先出現                                                                                    |
+| ---- | ------------------------ | ----------------------------------------------------------------------------------------------- |
+| 1    | **Clients 的行為**       | 一個每 30 秒做一次全叢集 LIST 的 exporter，在 50 nodes 時無感，在 5,000 nodes 時壓垮 API server |
+| 2    | API server 記憶體與 CPU  | Watch cache 保存所有物件；大 LIST 的 response 要在記憶體中組出                                  |
+| 3    | etcd 磁碟延遲            | 寫入量隨 churn 成長；每個寫入都要 fsync                                                         |
+| 4    | etcd DB 大小             | Objects、歷史 revisions、大物件；碰到 quota 就變唯讀                                            |
+| 5    | 單一 controller 的吞吐量 | Scheduler、KCM 的某個 controller、某個 operator 處理不過來                                      |
+| 6    | 資料平面擴散             | 每個 Service 變更要同步到每個 node 的 kube-proxy；大量 Services 讓 iptables 規則數暴增          |
+
+實務經驗：**第 1 項是最常見的根因**。大多數「API server 很慢」的事故，最後都追到某個 client 的低效率 LIST 或 watch 用法（[API server latency](/k8s-handbook/troubleshooting/control-plane/#api-server-latency)）。
+
+### Kubernetes API pressure
+
+API server 用兩層機制保護自己：
+
+- **Inflight 上限**：`--max-requests-inflight`（預設 400，非 mutating）與 `--max-mutating-requests-inflight`（預設 200）定義總並行量；啟用 APF 時，這兩個值的總和成為 APF 的總 seats（`staging/src/k8s.io/apiserver/pkg/server/config.go`）。
+- **API Priority and Fairness**：把請求依 FlowSchema 分類到 priority levels，每個 level 有自己的 seats 份額與 queues；同一 level 內再以 flow（例如 user + namespace）做公平排隊。一個 client 的暴量只會塞滿自己的 queue，而不會餓死 leader election 或 node heartbeats（詳細機制見 [Ch.02 API Priority and Fairness](/k8s-handbook/chapters/02-api-server/#api-priority-and-fairness)）。
+
+**Seats 不是請求數**：APF 依請求的預估成本分配 seats。一個 LIST 可能占用多個 seats（依預估回傳的物件數量估算；v1.34 起 `SizeBasedListCostEstimate` beta 預設啟用，改用物件大小估算），watch 的初始化也有成本。所以少量昂貴的 LIST 就能占滿一個 priority level。
+
+關鍵 metrics（`staging/src/k8s.io/apiserver/pkg/util/flowcontrol/metrics/metrics.go`，前綴 `apiserver_flowcontrol_`）：
+
+| Metric                                                  | 意義                                                                  |
+| ------------------------------------------------------- | --------------------------------------------------------------------- |
+| `apiserver_flowcontrol_rejected_requests_total`         | 被 APF 拒絕（回 429）的請求，依 priority level / flow schema / reason |
+| `apiserver_flowcontrol_current_inqueue_requests`        | 正在排隊的請求數                                                      |
+| `apiserver_flowcontrol_request_wait_duration_seconds`   | 在 queue 中等待的時間                                                 |
+| `apiserver_flowcontrol_current_executing_seats`         | 正在使用的 seats                                                      |
+| `apiserver_flowcontrol_priority_level_seat_utilization` | 各 level 的 seat 使用率                                               |
+
+### Watch and List overhead
+
+**為什麼 LIST 貴**：
+
+- 一次全叢集 `LIST pods` 在 150,000 Pods 時要序列化數百 MB 的資料，API server 在送出前要在記憶體中持有它。
+- **一致性 LIST**（未指定 `resourceVersion`）在過去一律打 etcd；`ConsistentListFromCache`（已 GA）讓 API server 在確認 watch cache 已追上 etcd 當前 revision 後，從 cache 回應（[Ch.02 resourceVersion semantics](/k8s-handbook/chapters/02-api-server/#resourceversion-semantics-for-reads)）。
+- **分頁**（`limit` / `continue`）降低單次 response 大小；`ListFromCacheSnapshot`（v1.34 beta 預設啟用）讓 cache 為分頁 LIST 保留快照，使後續頁面也能從 cache 服務。
+- **Label / field selectors 不會讓 LIST 變便宜很多**：API server 仍要掃描該資源的所有物件再過濾（watch cache 只對少數欄位建立索引；哪些欄位有索引依資源而定，pod registry 的原始碼不在本 repo 的 sparse checkout 中，**未驗證**）。
+
+**為什麼 watch 相對便宜但仍有上限**：
+
+- 一個 watch 的穩態成本是「每個相關事件送一次」，遠低於反覆 LIST。這就是 informer 模式的價值：**一次 LIST + 持續 watch**，而不是輪詢（[Ch.05 Shared Informers](/k8s-handbook/chapters/05-controllers/#shared-informers)）。
+- 但每個 watcher 都會收到事件的一份副本。DaemonSet 型的 agent（每個 node 一個）若 watch 全叢集的 Pods，扇出量 = 事件數 × node 數。**每個 node 上的 agent 應只 watch 與自己 node 相關的物件**（`fieldSelector=spec.nodeName=<node>`），kubelet 就是這樣做的。
+- **Relist 風暴**：API server 重啟或 watch cache 重新初始化時，所有 informers 同時重新 LIST。Streaming list（`WatchList`，API server 端 v1.34 起 beta 預設啟用）以 `sendInitialEvents=true` 的 watch 取代初始 LIST，把初始狀態以事件串流送出，避免一次組出巨大 response。
+
+### API server memory consumption
+
+API server 的記憶體大致由這些組成：
+
+| 來源             | 成長因素                                                       |
+| ---------------- | -------------------------------------------------------------- |
+| Watch cache      | 每種資源的所有物件 + 一段事件歷史；與 objects 數量與大小成正比 |
+| 進行中的 LIST    | 大 response 的序列化 buffer；並行的大 LIST 會造成記憶體尖峰    |
+| Watchers         | 每個 watch 的緩衝；watchers 數量 × 事件速率                    |
+| Admission / 轉換 | CRD conversion webhooks、大物件的 decode / encode              |
+
+常見事故模式：多個 clients 同時對大型資源做無分頁的一致性 LIST → API server 記憶體尖峰 → OOMKilled → 重啟後所有 informers relist → 記憶體再次尖峰。打斷這個循環的方式：找出並修正昂貴的 client（audit log 中的 `verb=list` 與 `userAgent`）、用 APF 把它隔離到低優先 level、啟用 streaming list 與分頁。
+
+### etcd database growth
+
+etcd 的 DB 大小有 space quota：預設 `--quota-backend-bytes` 2 GiB，建議不超過 8 GiB；超過時觸發 `NOSPACE` alarm，叢集實質唯讀（[Ch.03 Compaction vs defragmentation](/k8s-handbook/chapters/03-etcd/#compaction-vs-defragmentation)）。
+
+DB 成長的來源：
+
+- **大量小物件**：Events（每個狀態變化都可能產生；kube-apiserver 以 `--event-ttl` 預設 **1 小時**讓它們過期）、大量 Secrets / ConfigMaps（例如 Helm 每個 release revision 存一個 Secret）。
+- **大物件**：大型 CRD instances、把設定檔塞進 ConfigMap、超大 Endpoints（已由 EndpointSlice 取代）。etcd 對單一請求有大小上限（預設約 1.5 MiB），大物件也讓每次更新都很貴。
+- **歷史 revisions**：MVCC 保留舊版本直到 compaction；API server 預設每 5 分鐘觸發 compaction。高 churn 的物件在兩次 compaction 之間累積大量 revisions。
+- **碎片**：compaction 不會縮小檔案，需要 defrag 才會把空間還給檔案系統。
+
+觀察：`etcd_mvcc_db_total_size_in_bytes`（檔案大小）與 `etcd_mvcc_db_total_size_in_use_in_bytes`（實際使用），以及各資源的物件數量（`apiserver_resource_objects`（舊名 `apiserver_storage_objects` 已 deprecated））。
+
+:::caution[託管服務也有這個上限]
+託管 Kubernetes 不讓你碰 etcd，但 DB 大小與物件數量的限制依然存在。大量的 Events、Helm release Secrets 或大型 CRDs 一樣會讓託管叢集的控制平面變慢，而你只能從 API server metrics 看到它。
+:::
+
+### etcd disk latency
+
+每個寫入在 leader 與 followers 上都要寫 WAL 並 **fsync**，然後 commit 到 bbolt backend。磁碟延遲直接決定寫入延遲（[Ch.03](/k8s-handbook/chapters/03-etcd/)）。
+
+| Metric                                          | 健康參考（etcd 社群常用的經驗值） |
+| ----------------------------------------------- | --------------------------------- |
+| `etcd_disk_wal_fsync_duration_seconds` p99      | < 10ms                            |
+| `etcd_disk_backend_commit_duration_seconds` p99 | < 25ms                            |
+| `etcd_server_leader_changes_seen_total`         | 不應持續增加                      |
+
+經驗值來自 etcd 社群的硬體建議，本 repo 未鏡像 etcd 的效能文件（**未驗證**）。延遲升高的常見原因：共享磁碟或 burst credits 用盡（[etcd disk latency](/k8s-handbook/troubleshooting/control-plane/#etcd-disk-latency)）、同一主機上的其他 I/O（stacked 拓撲時的 API server log、備份）、defrag 期間。延遲持續過高會造成 leader 選舉、API 寫入逾時、controllers 的 Lease 續約失敗。
+
+### Scheduler throughput
+
+Scheduler 一次排一個 Pod（scheduling cycle 是循序的），binding 則是非同步的（[Ch.04 Binding cycle](/k8s-handbook/chapters/04-scheduler/#binding-cycle)）。吞吐量取決於每個 scheduling cycle 的時間與 binding 的 API 寫入速度。
+
+**`percentageOfNodesToScore`：不需要評估每一個 node**
+
+Scheduler 在 Filter 階段找到「足夠多」的可行 nodes 後就停止搜尋，只對這些 nodes 打分（`pkg/scheduler/schedule_one.go` 的 `numFeasibleNodesToFind`）：
+
+```text
+若 nodes < 100：評估全部
+否則（percentageOfNodesToScore 未設定，預設 0 = 自適應）：
+  percentage = max(50 − nodes / 125, 5)
+  numNodes   = max(nodes × percentage / 100, 100)
+```
+
+| Nodes | 自適應百分比         | 找到多少可行 nodes 後停止 |
+| ----- | -------------------- | ------------------------- |
+| 100   | 50 − 0 = 50%         | 100（最小值）             |
+| 1,000 | 50 − 8 = 42%         | 420                       |
+| 5,000 | 50 − 40 = 10%        | 500                       |
+| 6,000 | max(50 − 48, 5) = 5% | 300                       |
+
+取捨：評估的 nodes 越少，延遲越低，但選到的不一定是全域最佳的 node。搜尋會從上次停下的位置繼續（round-robin 起點），讓所有 nodes 都有機會被評估。
+
+**其他吞吐量因素**：
+
+| 因素                   | 預設 / 行為                                                                                                                                                          |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `parallelism`          | 16：Filter 與 Score 對多個 nodes 平行執行的 goroutines 數（`pkg/scheduler/apis/config/v1/defaults.go`）                                                              |
+| Client QPS / Burst     | Scheduler 自己的預設 **50 / 100**（比一般元件高），binding 與狀態更新受它限制；大量 Pods 時可能成為瓶頸                                                              |
+| 昂貴的 plugins         | Inter-pod affinity / anti-affinity 要檢查現有 Pods 的拓撲，成本隨 Pods 數量成長；topology spread 也類似                                                              |
+| Queueing hints         | Pods 只在「可能讓它變得可排程」的事件發生時才被重新放回 activeQ，避免無效的重試（[Ch.04 Scheduling queues](/k8s-handbook/chapters/04-scheduler/#scheduling-queues)） |
+| Async preemption       | `SchedulerAsyncPreemption`（v1.33 beta 預設啟用）：preemption 的 API 呼叫不阻塞 scheduling cycle                                                                     |
+| Opportunistic batching | `OpportunisticBatching`（v1.35 beta 預設啟用）：相同排程需求的 Pods 可以重用前一個 Pod 的計算結果                                                                    |
+
+**量測**（`pkg/scheduler/metrics/metrics.go`，前綴 `scheduler_`）：
+
+| Metric                                          | 意義                                                         |
+| ----------------------------------------------- | ------------------------------------------------------------ |
+| `scheduler_schedule_attempts_total`             | 依結果（scheduled / unschedulable / error）分類的嘗試次數    |
+| `scheduler_scheduling_attempt_duration_seconds` | 一次 scheduling attempt 的時間                               |
+| `scheduler_pod_scheduling_sli_duration_seconds` | 從 Pod 進入佇列到被排程的 SLI                                |
+| `scheduler_pending_pods`                        | 各佇列（active / backoff / unschedulable / gated）的 Pods 數 |
+| `scheduler_plugin_execution_duration_seconds`   | 各 plugin 的耗時，用來找出昂貴的 plugin                      |
+
+**大量 Pods 同時建立時**（例如 batch job 一次建 10,000 個 Pods）：scheduler 的佇列迅速變長，瓶頸通常是 binding 的 API 寫入（QPS）與昂貴 plugins，而不是 Filter 本身。
+
+### Controller work queue saturation
+
+每個 controller 有自己的 work queue 與 worker 數（[Ch.05 Work queues](/k8s-handbook/chapters/05-controllers/#work-queues)）。KCM 的預設值例如：Deployment 與 ReplicaSet controllers 各 **5** 個 workers（`--concurrent-deployment-syncs`、`--concurrent-replicaset-syncs`），garbage collector **20** 個；KCM 對 API server 的 client 預設 **QPS 20 / Burst 30**。
+
+飽和的機制：
+
+- **輸入速率 > 處理速率**：大量物件同時變更（大規模 rollout、namespace 刪除）時，queue depth 上升。Queue 會合併同一個 key 的重複事件，所以 depth 反映的是「有多少不同物件待處理」。
+- **處理變慢**：每次 reconcile 要呼叫 API（受 client QPS 限制）或外部系統；API server 慢時，所有 controllers 一起變慢。
+- **錯誤重試**：rate-limited requeue 讓失敗的 key 以指數退避重試；大量失敗會讓 queue 一直有東西。
+
+徵兆：`workqueue_depth` 持續上升、`workqueue_queue_duration_seconds`（在 queue 中等待的時間）變長、`workqueue_longest_running_processor_seconds` 很大（某個 worker 卡住）。使用者看到的是「我改了 Deployment，但很久之後才開始 rollout」或「namespace 刪除卡住」。
+
+調整 worker 數與 client QPS 會提高吞吐量，但也提高對 API server 的壓力；**先確認 API server 不是瓶頸，再加 workers。**
+
+### Admission webhook latency
+
+每個符合規則的寫入請求都要**同步**呼叫 webhooks（mutating 依序、validating 平行），webhook 的延遲直接加到請求延遲上，而且在**所有符合規則的寫入**都要付出：
+
+- 一個 50ms 的 webhook 套用在所有 Pods 上，大規模 rollout 時每個 Pod 建立（以及每次狀態更新，若規則也匹配 `UPDATE`）都要多 50ms。
+- `timeoutSeconds` 預設 10 秒、`failurePolicy` 預設 `Fail`：webhook 慢或不可用時，請求等待到逾時後失敗（[Admission webhook timeout](/k8s-handbook/troubleshooting/control-plane/#admission-webhook-timeout)）。
+- 縮小範圍是最有效的優化：`namespaceSelector`、`objectSelector`、`matchConditions`（CEL）讓不相關的請求根本不呼叫 webhook；只匹配需要的 operations 與 subresources（避免匹配 `pods/status`）。
+- 能用 **ValidatingAdmissionPolicy**（CEL，在 API server 內執行）取代的驗證邏輯，就不需要網路呼叫。
+
+量測（`staging/src/k8s.io/apiserver/pkg/admission/metrics/metrics.go`）：`apiserver_admission_webhook_admission_duration_seconds`、`apiserver_admission_webhook_rejection_count`、`apiserver_admission_webhook_request_total`。
+
+### Node heartbeat and Lease traffic
+
+Node 數量帶來穩定的背景寫入（[Ch.06 Node status and Node leases](/k8s-handbook/chapters/06-kubelet/#node-status-and-node-leases)）：
+
+```text
+Lease 續約：每 node 每 10 秒 1 次
+  5,000 nodes → 500 writes/s（小物件）
+Node status：只在變化時，或至少每 5 分鐘 1 次
+  5,000 nodes → 至少 ≈ 17 writes/s（大物件），狀態變化時更多
+```
+
+在 Lease 機制（KEP-589）之前，kubelet 每 10 秒更新整個 Node 物件（含 images、conditions 等），5,000 nodes 就是每秒 500 次大物件寫入與 watch 扇出。拆成小的 Lease + 低頻的 status，是讓 5,000 nodes 可行的關鍵之一。
+
+其他隨 node 數成長的負載：
+
+- **DaemonSets**：每個 DaemonSet 在每個 node 上一個 Pod；10 個 DaemonSets × 5,000 nodes = 50,000 Pods，全部都是 watchers。
+- **kube-proxy / CNI agents**：每個 node 都 watch Services 與 EndpointSlices；每次 endpoint 變更扇出到所有 nodes（EndpointSlice 把這個成本切小，[Ch.09](/k8s-handbook/chapters/09-service-networking/#endpointslices)）。
+- **kubelet 的 client QPS**：kubelet 預設 `--kube-api-qps` 50 / `--kube-api-burst` 100（不含 events 與 node heartbeat）。大量 nodes 同時重啟（例如整批升級）時，所有 kubelets 同時 LIST / 註冊。
+
+### Large-scale workload rollouts and resource churn
+
+一次大規模 rollout 對控制平面的放大：
+
+```text
+更新 1 個 Deployment（1,000 replicas，maxSurge 25%）
+→ Deployment controller 建 ReplicaSet、調整 replicas（數十次寫入）
+→ ReplicaSet controller 建 / 刪 Pods：2,000 次 Pod 建立與刪除
+→ 每個 Pod：scheduler binding、kubelet 多次 status 更新、EndpointSlice 更新、Events
+→ 每次 EndpointSlice 更新扇出到每個 node 的 kube-proxy
+→ 數萬次 etcd 寫入 + 數百萬個 watch 事件
+```
+
+Churn 的來源與控制：
+
+| 來源                            | 為什麼昂貴                                             | 控制方式                                                    |
+| ------------------------------- | ------------------------------------------------------ | ----------------------------------------------------------- |
+| 大規模 rollout                  | 每個 Pod 的整個生命週期都產生寫入與扇出                | 合理的 `maxSurge` / `maxUnavailable`；錯開多個大型 rollouts |
+| CrashLoopBackOff 的 Pods        | 每次重啟都更新 status、產生 Events                     | 修正根因；監控重啟率                                        |
+| 頻繁更新的 status / annotations | 例如 controller 每次 reconcile 都寫 status（即使沒變） | Controllers 只在實際變化時寫入                              |
+| 短命的 Jobs                     | 大量 Pod 建立 / 刪除                                   | `ttlSecondsAfterFinished` 清理；批次化                      |
+| Events                          | 每個狀態變化都可能產生                                 | Event TTL；controllers 避免產生大量重複 events              |
+| GitOps 大量同步                 | 數千個物件同時 apply                                   | 分批、server-side apply、避免無變化的寫入                   |
+
+### Kubemark and ClusterLoader2
+
+Kubernetes 的規模測試工具都在 `kubernetes/perf-tests` 與主 repo 中，本 repo 未鏡像其原始碼，以下描述來自專案文件（**未驗證**）：
+
+| 工具               | 是什麼                                                                                                    | 能測什麼                                                                        | **不能**測什麼                                             |
+| ------------------ | --------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| **Kubemark**       | 「Hollow nodes」：假的 kubelet 與 kube-proxy，向**真實的控制平面**註冊並回報狀態，但不真的執行 containers | 控制平面在大量 nodes / Pods 下的行為：API latency、etcd、scheduler、controllers | 資料平面：container 啟動、網路、儲存、真實的 kernel 行為   |
+| **ClusterLoader2** | 宣告式的負載測試框架：以設定檔描述要建立的物件與節奏，並在測試中收集 measurements                         | 依 SLO 衡量 API 延遲、Pod startup latency 等；可對真實叢集或 Kubemark 叢集執行  | 本身不決定叢集是真實或模擬；結果的意義取決於跑在哪種叢集上 |
+
+:::caution[模擬的控制平面規模 ≠ 真實的資料平面效能]
+Kubemark 證明的是「控制平面能處理 5,000 個 nodes 的 API 負載」，**不是**「5,000 個 nodes 的叢集網路、DNS、儲存都能正常運作」。Hollow kubelet 不 pull image、不建 sandbox、不呼叫 CNI；hollow kube-proxy 不寫 iptables 規則。真實叢集還要面對：CNI IP 分配速度、雲端 API 速率限制、image registry 頻寬、conntrack 與 iptables 規則數量、DNS QPS。資料平面的規模必須在真實 nodes 上測試。
+:::
+
+### Scalability metrics and SLOs
+
+Kubernetes 的 scalability SIG 以 **SLI / SLO** 定義「叢集在這個規模下是否健康」，而不是只看「元件有沒有掛」。以下 SLO 數值來自 SIG Scalability 的文件（本 repo 未鏡像，**未驗證**），概念重點是：
+
+| SLI                        | 概念                                                                                                    |
+| -------------------------- | ------------------------------------------------------------------------------------------------------- |
+| Mutating API call latency  | 單一物件寫入的 p99 延遲（SLO 約 1 秒）                                                                  |
+| Read-only API call latency | 單一物件 GET 與 LIST 的 p99 延遲；LIST 依範圍（namespace / cluster）有不同的門檻                        |
+| Pod startup latency        | 從 Pod 建立到所有 containers 啟動並被 watch 觀察到的 p99（**不含 image pull** 等可變因素），SLO 約 5 秒 |
+
+對應的 metrics：`apiserver_request_duration_seconds`（依 verb、resource、scope）、`scheduler_pod_scheduling_sli_duration_seconds`、kubelet 的 Pod 啟動 metrics。用它們建立 dashboard 與告警，比監控「CPU 使用率」更能反映使用者感受到的控制平面健康度。
+
+### Capacity planning methodology
+
+<Steps>
+
+1. **定義 SLO**：控制平面的 API 延遲、Pod startup latency、資料平面的 DNS 與 Service 延遲。沒有 SLO 就無法定義「容量足夠」。
+2. **盤點維度**：nodes、Pods、Services、EndpointSlices、CRDs 與 instances、Secrets / ConfigMaps、**每秒的變更數**、watchers 數量（DaemonSets × nodes + operators）。
+3. **找出主要的 clients**：audit logs 依 `userAgent` 與 verb 統計；APF metrics 依 flow schema 統計。通常少數 clients 占大部分成本。
+4. **建立基線並外推**：記錄目前規模下的資源使用（API server CPU / memory、etcd DB 大小與 fsync 延遲、scheduler 佇列）與 SLI；以預期成長外推，找出第一個會碰到上限的維度。
+5. **負載測試**：用 ClusterLoader2 對預備環境做壓測。控制平面用 Kubemark 或真實叢集；資料平面**必須**用真實 nodes。
+6. **設計 headroom 與分割點**：決定何時擴充控制平面（託管服務通常自動處理部分）、何時拆分叢集。
+
+</Steps>
+
+**何時拆叢集而不是繼續變大**：單一叢集的 blast radius 已經不可接受、churn 讓控制平面持續接近上限、不同租戶的負載互相干擾、或 upgrade 需要金絲雀策略時（[Ch.13 Multi-cluster management](/k8s-handbook/chapters/13-reliability-lifecycle/#multi-cluster-management)）。
+
+## Component Interactions
+
+| 互動                          | 介面                        | 規模放大時的表現                                                     |
+| ----------------------------- | --------------------------- | -------------------------------------------------------------------- |
+| Clients → API server          | HTTPS（APF）                | 昂貴的 LIST 占滿 seats → 同 priority level 的請求排隊或收到 429      |
+| API server → etcd             | gRPC                        | 寫入延遲 = Raft 複製 + fsync；etcd 慢時所有寫入與 Lease 續約一起變慢 |
+| etcd → watch cache → watchers | Watch                       | 事件扇出 × watchers；watchers 消費太慢會被終止並 relist              |
+| API server → webhooks         | HTTPS                       | Webhook 延遲加到每個符合的寫入；大量寫入時放大                       |
+| Scheduler → API server        | HTTPS（QPS 50 / Burst 100） | Binding 速度上限；大量 Pods 時佇列變長                               |
+| KCM controllers → API server  | HTTPS（QPS 20 / Burst 30）  | Work queue depth 上升、reconcile 延遲                                |
+| kubelets → API server         | HTTPS（Lease + status）     | 穩定背景負載；大量 nodes 同時重啟時的註冊與 LIST 尖峰                |
+
+## Design Trade-offs
+
+| 選擇                   | 選項 A                          | 選項 B                           | 取捨                                                                                           |
+| ---------------------- | ------------------------------- | -------------------------------- | ---------------------------------------------------------------------------------------------- |
+| 叢集規模               | 少數大叢集                      | 多個小叢集                       | 大叢集資源利用率高；但 churn 與 blast radius 隨之增加                                          |
+| Scheduler 品質 vs 速度 | 較高 `percentageOfNodesToScore` | 預設自適應                       | 評估更多 nodes 選得更好，但每次 cycle 更慢                                                     |
+| Controller 吞吐量      | 更多 workers / 更高 QPS         | 預設值                           | 處理更快，但加重 API server 負擔；API server 是共享資源                                        |
+| 一致性 vs 成本         | 一致性 LIST                     | `resourceVersion=0` / cache      | 一致性讀保證最新，但較貴；cache 讀便宜但可能略舊（ConsistentListFromCache 縮小了這個差距）     |
+| Webhook vs in-process  | Admission webhook               | ValidatingAdmissionPolicy（CEL） | Webhook 彈性大但增加延遲與故障點；CEL 在 API server 內執行，快且沒有網路依賴，但表達能力較有限 |
+| Event 保留             | 較長 TTL                        | 預設 1h                          | 長 TTL 方便除錯，但增加 etcd 物件數與寫入                                                      |
+| 規模測試               | Kubemark                        | 真實 nodes                       | Kubemark 便宜、可測大規模控制平面；只有真實 nodes 能驗證資料平面                               |
+
+## Failure Modes
+
+| 故障                         | 機制                                                 | 症狀                                                               | Troubleshooting                                                                                     |
+| ---------------------------- | ---------------------------------------------------- | ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------- |
+| 昂貴的 client                | 頻繁的全叢集 LIST、未分頁、未使用 informer           | API 延遲升高、APF queue 增加、429                                  | [API server latency](/k8s-handbook/troubleshooting/control-plane/#api-server-latency)               |
+| API server OOM / relist 風暴 | 大 LIST 的記憶體尖峰 → 重啟 → 所有 informers relist  | API server 反覆重啟                                                | [API server unavailable](/k8s-handbook/troubleshooting/control-plane/#api-server-unavailable)       |
+| etcd DB 接近 quota           | Events、大物件、歷史 revisions、未 defrag            | `NOSPACE` alarm → 叢集唯讀                                         | [Ch.03 Troubleshooting](/k8s-handbook/chapters/03-etcd/#troubleshooting)                            |
+| etcd 磁碟延遲                | 共享磁碟、burst credits 用盡                         | 寫入逾時、leader 變動、controllers Lease 失敗                      | [etcd disk latency](/k8s-handbook/troubleshooting/control-plane/#etcd-disk-latency)                 |
+| Scheduler 吞吐量不足         | 大量 Pods、昂貴的 affinity plugins、client QPS       | `scheduler_pending_pods` 持續偏高、Pods 長時間 Pending（但可排程） | 看 `scheduler_plugin_execution_duration_seconds`                                                    |
+| Work queue 飽和              | 輸入速率 > 處理速率                                  | Rollout 或 namespace 刪除延遲                                      | [Ch.05 Troubleshooting](/k8s-handbook/chapters/05-controllers/#troubleshooting)                     |
+| Webhook 延遲放大             | 每個符合的寫入都同步呼叫                             | 大規模 rollout 時寫入延遲飆高或逾時                                | [Admission webhook timeout](/k8s-handbook/troubleshooting/control-plane/#admission-webhook-timeout) |
+| 資料平面擴散延遲             | 每個 Service 變更扇出到所有 nodes；iptables 規則數量 | 新 endpoint 生效慢、kube-proxy sync 時間長                         | [Ch.09 kube-proxy](/k8s-handbook/chapters/09-service-networking/#kube-proxy-architecture)           |
+
+## Troubleshooting
+
+### Finding the source of API pressure
+
+<Steps>
+
+1. **確認哪種請求慢**：`apiserver_request_duration_seconds` 依 `verb`、`resource`、`scope` 分組。只有 LIST 慢 → 昂貴的讀取；寫入也慢 → etcd 或 webhooks。
+2. **APF 視角**：`apiserver_flowcontrol_current_inqueue_requests` 與 `rejected_requests_total` 依 `priority_level` 與 `flow_schema` 分組，找出擁塞的 level。
+3. **找出 client**：audit logs 依 `userAgent`、`user.username`、`verb`、`objectRef.resource` 統計。重點是「LIST 次數 × 每次回傳的物件數」。
+4. **寫入路徑**：`apiserver_admission_webhook_admission_duration_seconds` 找慢的 webhook；etcd 的 fsync / commit 延遲。
+5. **記憶體**：API server 的 memory 與 `apiserver_resource_objects`（舊名 `apiserver_storage_objects` 已 deprecated）（各資源的物件數）；是否有某種資源（Events、某個 CRD）異常多。
+6. **處置**：修正 client（改用 informer、分頁、縮小範圍）；用 FlowSchema 把它隔離到低優先 level；縮小 webhook 範圍；清理多餘物件。
+
+</Steps>
+
+```text
+# 模擬 (simulated) — 依 userAgent 統計最近 10 分鐘的 LIST（從 audit log 彙整）
+COUNT  VERB  RESOURCE      SCOPE    USER_AGENT
+ 1,182 list  pods          cluster  metrics-exporter/2.3.1
+   240 list  pods          cluster  argocd-application-controller/v2.x
+    96 list  configmaps    cluster  metrics-exporter/2.3.1
+    12 list  nodes         cluster  kubectl/v1.37.3
+```
+
+讀法：一個 exporter 每 10 分鐘做了 1,182 次全叢集 `LIST pods`（約每 0.5 秒一次）。在 100,000 Pods 的叢集中，每次都要序列化全部 Pods。修正方向是讓它改用 informer（一次 LIST + watch），或至少用 `resourceVersion=0` 從 cache 讀取並加上分頁；同時用 FlowSchema 把它的請求放到低優先 level，避免影響其他 clients。
+
+## Interview Questions
+
+<Question id="scale-001">
+<Fragment slot="answer">
+
+There isn't one number — cost is roughly objects times change rate times watchers. Upstream supports up to 5,000 nodes, 110 Pods per node, 150,000 Pods and 300,000 containers in 1.37, but those are tested envelopes that assume reasonable churn and well-behaved clients. In practice the first thing to break is usually a client: an exporter or operator doing cluster-wide LISTs every few seconds is invisible at fifty nodes and crushing at five thousand. Next comes API server memory, because the watch cache holds every object and large LIST responses are built in memory. Then etcd: write latency from fsync as churn grows, and database size against the space quota, which makes the cluster read-only when exceeded. Then single controllers like the scheduler or a slow operator. And on the data plane, every Service change fans out to every node's kube-proxy.
+
+</Fragment>
+
+先破題「**不是一個數字**」，再依「最常先壞的順序」講：clients → API server memory → etcd → controllers → 資料平面扇出。
+
+**Visual:** [Mental Model](#mental-model)、[Large-cluster bottlenecks](#large-cluster-bottlenecks)
+
+**Follow-ups:** 為什麼 5,000 nodes 的上限需要合理 churn 的前提？· 託管服務能讓你超過這個規模嗎？· 你如何量測自己叢集離上限多遠？
+
+**Common mistakes:** 只講 node 數量；忽略 clients 的行為。
+
+**Sources:** [Considerations for large clusters](https://kubernetes.io/docs/setup/best-practices/cluster-large/)
+
+</Question>
+
+<Question id="scale-002">
+<Fragment slot="answer">
+
+A LIST has to gather and serialize every matching object in one response, held in API server memory; a cluster-wide Pod list in a big cluster is hundreds of megabytes. Label selectors don't help much, because the server still scans all objects of that type. Consistent lists used to always hit etcd; now the watch cache serves them once it's confirmed current, and pagination plus cache snapshots let paged lists come from cache too. A watch costs one event per relevant change after the initial state, which is why informers do one LIST and then watch instead of polling. But every watcher gets its own copy of every event, so a DaemonSet that watches all Pods multiplies events by node count — per-node agents should filter by node name like the kubelet does. When the API server restarts, every informer relists at once; streaming lists, on by default since 1.34, send the initial state as watch events instead of one huge response.
+
+</Fragment>
+
+對比 **LIST 的一次性成本** 與 **watch 的扇出成本**，再講 relist 風暴與 streaming list。
+
+**Visual:** [Watch and List overhead](#watch-and-list-overhead)
+
+**Follow-ups:** `resourceVersion=0` 與不指定有什麼差別？· 為什麼 DaemonSet agent 要用 fieldSelector？· WatchList 如何降低記憶體尖峰？
+
+**Common mistakes:** 以為 label selector 讓 LIST 在伺服器端變便宜；以為 watch 沒有成本。
+
+**Sources:** [API Concepts — efficient detection of changes](https://kubernetes.io/docs/reference/using-api/api-concepts/) · [Ch.02 List and Watch semantics](/k8s-handbook/chapters/02-api-server/#list-and-watch-semantics) · `staging/src/k8s.io/apiserver/pkg/features/kube_features.go`（`WatchList`、`ListFromCacheSnapshot`）
+
+</Question>
+
+<Question id="scale-003">
+<Fragment slot="answer">
+
+The scheduler doesn't evaluate every node. Once it has found enough feasible nodes it stops filtering and only scores those. With the default adaptive setting, below 100 nodes it checks all of them; above that the percentage is 50 minus the node count divided by 125, with a floor of 5 percent and never fewer than 100 nodes — so about 10 percent, or 500 nodes, at 5,000. The next search starts where the last one stopped, so all nodes get considered over time. Filtering and scoring run across 16 goroutines by default. The scheduler's own client has a QPS of 50 and burst of 100, which caps binding throughput when thousands of Pods arrive at once. Expensive plugins like inter-pod affinity and topology spread scale with the number of existing Pods. Queueing hints avoid pointless retries, and async preemption and opportunistic batching reduce work per cycle. To diagnose, I look at pending Pods, attempt duration and per-plugin execution time.
+
+</Fragment>
+
+能寫出 `max(50 − nodes/125, 5)` 與最小 100 nodes 的人很少；再補 parallelism、client QPS、昂貴 plugins。
+
+**Visual:** [Scheduler throughput](#scheduler-throughput)
+
+**Follow-ups:** 為什麼不評估所有 nodes？代價是什麼？· 一次建立 10,000 個 Pods 時瓶頸在哪？· Inter-pod anti-affinity 為什麼昂貴？
+
+**Common mistakes:** 說 scheduler 會評估所有 nodes；說 scheduler 平行排多個 Pods（scheduling cycle 是循序的）。
+
+**Sources:** `pkg/scheduler/schedule_one.go`（`numFeasibleNodesToFind`）· `pkg/scheduler/apis/config/v1/defaults.go`（parallelism、QPS / Burst）· `pkg/scheduler/metrics/metrics.go` · [Scheduler Performance Tuning](https://kubernetes.io/docs/concepts/scheduling-eviction/scheduler-perf-tuning/)
+
+</Question>
+
+<Question id="scale-004">
+<Fragment slot="answer">
+
+etcd has a space quota — two gibibytes by default, with eight as the usual recommended ceiling — and exceeding it raises a NOSPACE alarm that blocks writes, effectively making the cluster read-only. Growth comes from many small objects like Events and Helm release Secrets, large objects like big CRD instances or config stuffed into ConfigMaps, history from churn between compactions, and fragmentation, since compaction frees pages but doesn't shrink the file until you defragment. Separately, every write is fsynced to the WAL on a quorum of members, so disk latency sets write latency. When fsync p99 climbs, writes slow down, leaders change, and controllers fail to renew their Leases and restart. I watch database size against in-use size, objects per resource, WAL fsync and backend commit latency, and leader changes. Fixes are dedicated low-latency disks, cleaning up object sprawl, scheduled defragmentation, and shorter event retention.
+
+</Fragment>
+
+兩個獨立上限：**容量（quota）** 與 **延遲（fsync）**，各自的成因、症狀與 metrics。
+
+**Visual:** [etcd database growth](#etcd-database-growth)、[etcd disk latency](#etcd-disk-latency)
+
+**Follow-ups:** Compaction 與 defrag 的差別？· 託管服務上怎麼發現這個問題？· 為什麼 etcd 不適合存大物件？
+
+**Common mistakes:** 以為 compaction 會縮小檔案；以為託管服務沒有 etcd 上限。
+
+**Sources:** [Ch.03 Compaction vs defragmentation](/k8s-handbook/chapters/03-etcd/#compaction-vs-defragmentation) · [Operating etcd clusters for Kubernetes](https://kubernetes.io/docs/tasks/administer-cluster/configure-upgrade-etcd/) · kube-apiserver `--event-ttl`（預設 1h）
+
+</Question>
+
+<Question id="scale-005">
+<Fragment slot="answer">
+
+Every controller has a work queue and a fixed number of workers — for example five each for the Deployment and ReplicaSet controllers and twenty for the garbage collector in kube-controller-manager — plus a client rate limit, 20 QPS with a burst of 30 by default for the controller manager. Saturation happens when keys arrive faster than workers finish them: a large rollout, a namespace with thousands of objects being deleted, or reconciles that slow down because the API server or an external system is slow, plus failing keys that keep getting requeued with backoff. The queue deduplicates keys, so depth means distinct objects waiting. Symptoms are rising queue depth, longer time-in-queue, and a large longest-running-processor value if a worker is stuck; users see rollouts start late or namespace deletion hang. Raising workers or QPS helps only if the API server has headroom, because it's shared.
+
+</Fragment>
+
+講出 **depth 代表「不同物件數」**（因為合併）與 **先確認 API server 不是瓶頸** 兩點。
+
+**Visual:** [Controller work queue saturation](#controller-work-queue-saturation)
+
+**Follow-ups:** 為什麼 queue 要合併重複的 key？· 怎麼判斷是 controller 慢還是 API server 慢？· Operator 的 reconcile 呼叫外部 API 時要注意什麼？
+
+**Common mistakes:** 直接加大 workers；以為 depth 等於事件數。
+
+**Sources:** [Ch.05 Work queues](/k8s-handbook/chapters/05-controllers/#work-queues) · `pkg/controller/deployment/config/v1alpha1/defaults.go` · `pkg/controller/replicaset/config/v1alpha1/defaults.go` · `pkg/controller/garbagecollector/config/v1alpha1/defaults.go`
+
+</Question>
+
+<Question id="scale-006">
+<Fragment slot="answer">
+
+Webhooks are synchronous on every matching write, so their latency adds straight to request latency, and at scale it multiplies. A 50-millisecond webhook that matches all Pod creates and updates adds 50 milliseconds to every one of the thousands of writes in a large rollout. Defaults make failures painful: a ten-second timeout and failure policy Fail, so a slow or unreachable webhook makes writes hang and then fail. The most effective fix is scope: namespace and object selectors, CEL match conditions, and matching only the operations and subresources you need — not pods/status. Validation that can be expressed in CEL can move into a ValidatingAdmissionPolicy, which runs inside the API server with no network hop. Then make the webhook fast and highly available, with replicas, a PDB and a short timeout. I measure it with the admission webhook duration and rejection metrics, broken down by webhook name.
+
+</Fragment>
+
+核心觀念：**同步 × 每個符合的寫入 × 規模**。最有效的優化是縮小範圍，而不是讓 webhook 更快。
+
+**Visual:** [Admission webhook latency](#admission-webhook-latency)
+
+**Follow-ups:** `failurePolicy: Ignore` 的風險？· 為什麼不要匹配 `pods/status`？· Mutating webhooks 為什麼是依序執行？
+
+**Common mistakes:** 只想到讓 webhook 更快；忽略 `UPDATE` 與 subresources 的匹配。
+
+**Sources:** [Dynamic Admission Control](https://kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/) · [Admission Webhook Good Practices](https://kubernetes.io/docs/concepts/cluster-administration/admission-webhooks-good-practices/) · `staging/src/k8s.io/apiserver/pkg/admission/metrics/metrics.go`
+
+</Question>
+
+<Question id="scale-007">
+<Fragment slot="answer">
+
+Every node renews a small Lease every 10 seconds, so 5,000 nodes means 500 small writes per second as a steady baseline. Node status — a large object with images and conditions — is only written when something changes, or at least every five minutes, which is about 17 writes per second at that size. Before Leases, kubelets rewrote the whole Node object every 10 seconds, which meant 500 large writes per second plus fanning them out to every watcher; splitting the heartbeat out was one of the changes that made 5,000 nodes feasible. Beyond heartbeats, node count multiplies other things: each DaemonSet adds a Pod per node, every one of them a watcher; kube-proxy and CNI agents on each node watch Services and EndpointSlices, so every endpoint change goes to every node; and when many nodes restart together, like during an upgrade, their kubelets all register and list at once.
+
+</Fragment>
+
+用數字說明（**500 writes/s 的小物件 vs 原本的大物件**），再延伸到 DaemonSets 與 kube-proxy 的扇出。
+
+**Visual:** [Node heartbeat and Lease traffic](#node-heartbeat-and-lease-traffic)
+
+**Follow-ups:** 為什麼 Node status 要保留低頻更新？· EndpointSlice 如何降低 kube-proxy 的扇出成本？· 大量 nodes 同時重啟時如何保護控制平面？
+
+**Common mistakes:** 說 kubelet 每 10 秒更新整個 Node 物件（那是 Lease 之前的行為）。
+
+**Sources:** [Ch.06 Node status and Node leases](/k8s-handbook/chapters/06-kubelet/#node-status-and-node-leases) · KEP-589 Efficient node heartbeats · [kubelet flags](https://kubernetes.io/docs/reference/command-line-tools-reference/kubelet/)
+
+</Question>
+
+<Question id="scale-008">
+<Fragment slot="answer">
+
+Kubemark runs hollow nodes: fake kubelets and kube-proxies that register with a real control plane and report status but never run containers. So it tells you how the API server, etcd, scheduler and controllers behave with thousands of nodes and Pods — cheaply, without that many machines. ClusterLoader2 is the load-testing framework: you describe the objects to create and the pace declaratively, and it collects measurements like API call latency and Pod startup latency against SLOs. It can run against a real cluster or a Kubemark cluster. The key distinction is that simulated control plane scale isn't real data plane performance. Hollow nodes don't pull images, create sandboxes, call the CNI, or write iptables rules, so Kubemark says nothing about IP allocation speed, cloud API rate limits, registry bandwidth, conntrack, DNS load or storage. Those need real nodes.
+
+</Fragment>
+
+一定要講出 **「模擬的控制平面規模 ≠ 真實的資料平面效能」** 這句話，並舉出 hollow node 不做的事。
+
+**Visual:** [Kubemark and ClusterLoader2](#kubemark-and-clusterloader2)
+
+**Follow-ups:** 你會怎麼測試資料平面的規模？· ClusterLoader2 的 measurements 有哪些？· 為什麼 Pod startup SLO 不含 image pull？
+
+**Common mistakes:** 把 Kubemark 的結果當成整個叢集的規模證明。
+
+**Sources:** [kubernetes/perf-tests](https://github.com/kubernetes/perf-tests)（未鏡像）· Kubemark 文件（未鏡像）
+
+</Question>
+
+<Question id="scale-009">
+<Fragment slot="answer">
+
+I start from SLOs, because "enough capacity" only means something against a target: API call latency for writes, reads and lists, Pod startup latency, and data-plane targets like DNS and Service latency. Then I inventory the dimensions that drive cost: nodes, Pods, Services and EndpointSlices, CRDs and their instances, Secrets and ConfigMaps, changes per second, and the number of watchers, which is DaemonSets times nodes plus operators. I find the heavy clients from audit logs and APF metrics, since a few usually dominate. I baseline API server CPU and memory, etcd size and fsync latency, scheduler queues and the SLIs, and extrapolate with expected growth to find which dimension hits a limit first. I validate with ClusterLoader2 in staging — Kubemark or real clusters for the control plane, real nodes for the data plane. And I decide in advance when to split into another cluster instead of growing this one.
+
+</Fragment>
+
+結構：**SLO → 維度 → 主要 clients → 基線與外推 → 壓測 → 拆分點**。
+
+**Visual:** [Capacity planning methodology](#capacity-planning-methodology)
+
+**Follow-ups:** 什麼時候該拆叢集？· 怎麼從 audit log 找出昂貴的 client？· 託管服務的控制平面容量你能影響什麼？
+
+**Common mistakes:** 只看 CPU / memory 使用率；沒有 SLO。
+
+**Sources:** [Considerations for large clusters](https://kubernetes.io/docs/setup/best-practices/cluster-large/) · SIG Scalability SLO 文件（未鏡像）
+
+</Question>
+
+<Question id="scale-010">
+<Fragment slot="answer">
+
+A rollout of a thousand replicas isn't one change — it's thousands of Pod creates and deletes, each with a scheduler binding, several kubelet status updates, EndpointSlice updates and Events. Each EndpointSlice update fans out to every node's kube-proxy, and any admission webhooks run on every write. That's tens of thousands of etcd writes and millions of watch events from one kubectl apply. Other churn sources behave the same way: crash-looping Pods updating status and emitting events on every restart, controllers that write status on every reconcile even when nothing changed, short-lived Jobs, and GitOps syncing thousands of objects at once. Controls: sensible maxSurge and maxUnavailable, staggering large rollouts, fixing crash loops, controllers that write only on real change, TTLs on finished Jobs and Events, batched syncs, and server-side apply so unchanged objects don't produce writes.
+
+</Fragment>
+
+把「一個 Deployment 更新」展開成**寫入與扇出的總量**，就能自然說明為什麼 churn 比物件數量更重要。
+
+**Visual:** [Large-scale workload rollouts and resource churn](#large-scale-workload-rollouts-and-resource-churn)
+
+**Follow-ups:** 怎麼量測叢集的 churn？· 為什麼 controller 不該每次都寫 status？· 大量 Jobs 的叢集要注意什麼？
+
+**Common mistakes:** 只考慮靜態的物件數量；忽略 EndpointSlice 的扇出。
+
+**Sources:** [Ch.09 EndpointSlices](/k8s-handbook/chapters/09-service-networking/#endpointslices) · [Ch.05 Status conditions and observedGeneration](/k8s-handbook/chapters/05-controllers/#status-conditions-and-observedgeneration)
+
+</Question>
+
+## Common Misconceptions
+
+| 錯誤說法                                | 正確理解                                                         |
+| --------------------------------------- | ---------------------------------------------------------------- |
+| Kubernetes 的規模就是 node 數量         | 物件數 × churn × watchers；clients 的行為往往是第一個瓶頸        |
+| 5,000 nodes 是硬性上限                  | 是經過測試的範圍，且假設合理的 churn 與 client 行為              |
+| Label selector 讓 LIST 在伺服器端很便宜 | 伺服器仍需掃描所有物件再過濾（少數索引欄位例外）                 |
+| Watch 沒有成本                          | 每個事件複製給每個 watcher；DaemonSet agent 的扇出隨 node 數成長 |
+| Scheduler 評估所有 nodes                | 找到足夠的可行 nodes 就停止（自適應百分比，最少 100）            |
+| 加 controller workers 一定更快          | API server 是共享瓶頸；先確認它有餘裕                            |
+| Compaction 會縮小 etcd 檔案             | 需要 defrag 才會還給檔案系統                                     |
+| 託管服務沒有 etcd 上限                  | 上限依然存在，只是你看不到 etcd                                  |
+| Kubemark 的結果證明整個叢集能擴展       | 只證明控制平面；資料平面需要真實 nodes                           |
+| Webhook 只影響建立請求                  | 依規則也可能匹配 UPDATE 與 subresources，影響所有符合的寫入      |
+
+## References
+
+- Docs: [Considerations for large clusters](https://kubernetes.io/docs/setup/best-practices/cluster-large/) · [API Priority and Fairness](https://kubernetes.io/docs/concepts/cluster-administration/flow-control/) · [API Concepts](https://kubernetes.io/docs/reference/using-api/api-concepts/) · [Scheduler Performance Tuning](https://kubernetes.io/docs/concepts/scheduling-eviction/scheduler-perf-tuning/) · [Dynamic Admission Control](https://kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/) · [Admission Webhook Good Practices](https://kubernetes.io/docs/concepts/cluster-administration/admission-webhooks-good-practices/) · [Operating etcd clusters for Kubernetes](https://kubernetes.io/docs/tasks/administer-cluster/configure-upgrade-etcd/) · kube-apiserver / kube-controller-manager / kubelet command-line references（`--event-ttl`、`--kube-api-qps`、`--kube-api-burst`）
+- Source (v1.37.3): `pkg/scheduler/schedule_one.go`（`numFeasibleNodesToFind`、`minFeasibleNodesToFind`）· `pkg/scheduler/apis/config/v1/defaults.go`（parallelism 16、QPS 50 / Burst 100）· `pkg/scheduler/metrics/metrics.go` · `staging/src/k8s.io/apiserver/pkg/server/config.go`（inflight 400 / 200）· `staging/src/k8s.io/apiserver/pkg/util/flowcontrol/metrics/metrics.go` · `staging/src/k8s.io/apiserver/pkg/admission/metrics/metrics.go` · `staging/src/k8s.io/apiserver/pkg/features/kube_features.go`（`WatchList`、`ListFromCacheSnapshot`、`SizeBasedListCostEstimate`）· `pkg/features/kube_features.go`（`SchedulerAsyncPreemption`、`OpportunisticBatching`）· `pkg/controller/*/config/v1alpha1/defaults.go`（concurrent syncs）
+- KEPs: KEP-589 Efficient node heartbeats · KEP-1040 API Priority and Fairness · KEP-2340 Consistent reads from cache · KEP-3157 WatchList
+- External（未在本 repo `sources/` 中鏡像，未驗證）: [kubernetes/perf-tests](https://github.com/kubernetes/perf-tests)（Kubemark、ClusterLoader2）· SIG Scalability SLIs / SLOs 文件 · etcd hardware and tuning guides

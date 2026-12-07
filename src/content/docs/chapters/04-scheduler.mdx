@@ -1,0 +1,378 @@
+---
+title: 04 · Scheduler Internals
+description: Scheduling queues, scheduling and binding cycles, Scheduler Framework plugins, affinity, taints, topology spread, preemption, volume topology, bottlenecks and Pending Pod troubleshooting.
+---
+
+import Question from '../../../components/Question.astro';
+import { Steps } from '@astrojs/starlight/components';
+
+## Learning Objectives
+
+- 能清楚說出 scheduler **只做一件事**：為 `spec.nodeName` 為空的 Pod 選一個 node，然後寫入 Binding。
+- 理解 queue、scheduling cycle、binding cycle 的分工，以及為什麼 binding 可以非同步。
+- 能用 Filter / Score 的語言解釋「為什麼 Pod Pending」並從 Event 訊息反推原因。
+- 了解 preemption、volume topology 與大規模下的吞吐限制。
+
+## Mental Model
+
+> Scheduler 是一個**以 cache 模擬 cluster 狀態的決策引擎**：從 queue 取出一個 Pod，過濾（Filter）出可行的 node，評分（Score）選出最好的，先在 cache 中「假設」（assume）Pod 已在該 node，然後非同步地寫入 Binding。
+
+- **決策是 per-Pod、序列化的**（一次一個 Pod 的 scheduling cycle），因此不會有兩個 Pod 同時搶到同一份資源的競爭。
+- Scheduler 依據的是 **requests**，不是實際使用量。
+- Scheduler **不保證**長期最佳化：一旦綁定，它不會移動 Pod（那是 descheduler 或 autoscaler 的工作）。
+
+## Architecture
+
+```mermaid
+flowchart LR
+  accTitle: Scheduler Framework and queues
+  accDescr: Pods enter the scheduling queue through PreEnqueue. The active queue is ordered by QueueSort. The scheduling cycle runs PreFilter, Filter, PostFilter for preemption, PreScore, Score, NormalizeScore, Reserve and Permit serially. The binding cycle runs asynchronously with PreBind, Bind and PostBind. Failed Pods go to backoff or unschedulable queues and are re-activated by cluster events.
+  api[(kube-apiserver<br/>watch Pods / Nodes)]:::cp --> pe[PreEnqueue<br/>scheduling gates]:::cp
+  pe --> aq[activeQ<br/>QueueSort: priority]:::cp
+  subgraph SC[Scheduling cycle - serial]
+    pf[PreFilter] --> f[Filter<br/>parallel over nodes]
+    f --> post[PostFilter<br/>preemption]
+    f --> ps[PreScore] --> s[Score + NormalizeScore]
+    s --> rsv[Reserve<br/>assume in cache] --> pm[Permit<br/>approve / wait / reject]
+  end
+  aq --> pf
+  subgraph BC[Binding cycle - async goroutine]
+    pb[PreBind<br/>e.g. bind PVCs] --> b[Bind<br/>POST pods/binding] --> pob[PostBind]
+  end
+  pm --> pb
+  b --> api
+  f -- no feasible node --> uq[unschedulablePods]:::fail
+  uq -- cluster event + QueueingHint --> bq[backoffQ 1s→10s]:::cp
+  bq --> aq
+  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
+  classDef fail fill:#fee2e2,stroke:#dc2626,color:#0f172a
+```
+
+**圖解重點：**
+
+- **Scheduling cycle 序列化**、**Binding cycle 並行**：選完 node 後，scheduler 在 cache 中 assume，立即處理下一個 Pod；binding（可能包含等待 PVC 綁定）在背景 goroutine 進行。
+- Binding 失敗時，Unreserve 會撤銷 cache 中的 assume，Pod 回到 queue。
+- 進入 unschedulable 的 Pod 不會被不停重試；只有**相關的 cluster event**（例如新 node 加入、Pod 刪除釋放資源）配合 plugin 的 **QueueingHint** 判斷「可能變得可排程」時才會移回。
+
+## Internal Mechanism
+
+### Scheduling queues
+
+| Queue               | 內容                                                  | 何時離開                                                                   |
+| ------------------- | ----------------------------------------------------- | -------------------------------------------------------------------------- |
+| `activeQ`           | 等待排程的 Pod，依 QueueSort（預設 PrioritySort）排序 | 被取出進入 scheduling cycle                                                |
+| `backoffQ`          | 剛失敗的 Pod，指數退避（預設 1s 起，上限 10s）        | 退避時間到 → activeQ                                                       |
+| `unschedulablePods` | 確定無法排程、正在等待環境變化的 Pod                  | 相關 cluster event 且 QueueingHint 回傳 Queue；或停留超過 5 分鐘被強制移回 |
+
+- **PreEnqueue**：例如 `SchedulingGates` plugin — Pod 有 `spec.schedulingGates` 時根本不進 activeQ（用於外部 controller 先準備資源、quota 或 gang scheduling）。
+- **QueueingHints**（已 GA）：每個 plugin 宣告自己關心的事件與判斷函式，避免「任何變化都把所有 Pending Pod 重新丟回 activeQ」造成的無效重試風暴。
+
+### Scheduling cycle step by step
+
+<Steps>
+
+1. **PreFilter**：預先計算 Pod 層級資訊（例如 requests 總和、affinity term），也可提前拒絕（例如 PVC 不存在）。
+
+2. **Filter**：對 node **平行**檢查可行性。預設 plugin：`NodeUnschedulable`、`NodeName`、`TaintToleration`、`NodeAffinity`、`NodePorts`、`NodeResourcesFit`、`VolumeRestrictions`、`NodeVolumeLimits`、`VolumeBinding`、`VolumeZone`、`PodTopologySpread`、`InterPodAffinity`（以及 DRA 相關 plugin）。
+   在大 cluster 中，找到足夠數量的可行 node 就停止（`percentageOfNodesToScore`：預設自適應 `50 - N/125` %，最低 5%，且至少 100 個 node）。
+
+3. **PostFilter**：只有在**沒有任何可行 node** 時執行。預設是 `DefaultPreemption`。
+
+4. **PreScore / Score / NormalizeScore**：每個 score plugin 給 0–100 分，乘上權重後加總。v1.37 預設權重：`TaintToleration` 3、`NodeAffinity` 2、`PodTopologySpread` 2、`InterPodAffinity` 2、`NodeResourcesFit` 1、`NodeResourcesBalancedAllocation` 1、`ImageLocality` 1。同分時隨機選擇。
+
+5. **Reserve**：在 scheduler cache 中保留資源（assume）；plugin（例如 VolumeBinding）在此保留 PV 選擇。失敗時呼叫 Unreserve。
+
+6. **Permit**：可回傳 approve / deny / wait（帶 timeout）。用於 gang scheduling 等需要「等一組 Pod 都可排程才一起放行」的情境。
+
+</Steps>
+
+:::note[v1.37 的 workload-aware scheduling]
+v1.37 的 framework 介面中出現了以 Pod group 為單位的 extension point（`PlacementGenerate`、`PlacementScore`、`PodGroupPostFilter`），對應 `GenericWorkload`（v1.37 beta、預設關閉）等 workload-aware / gang scheduling 功能。這些仍在演進中，面試時了解「Kubernetes 正在把 gang scheduling 帶進預設 scheduler」即可，不必背細節。
+:::
+
+### Binding cycle
+
+- **PreBind**：例如 `VolumeBinding` 在此真正寫入 PVC/PV 綁定並**等待**動態 provisioning 完成；DRA 在此寫入 ResourceClaim allocation。
+- **Bind**：`DefaultBinder` 對 `pods/binding` subresource 發 POST，API Server 設定 `spec.nodeName`。
+- **PostBind**：清理或通知。
+
+### Scheduling constraints compared
+
+| 機制                         | 誰宣告              | 語意                                        | Hard / Soft                                               | 常見陷阱                                             |
+| ---------------------------- | ------------------- | ------------------------------------------- | --------------------------------------------------------- | ---------------------------------------------------- |
+| `nodeSelector`               | Pod                 | Node 必須有這些 label                       | Hard                                                      | label 打錯 → 永遠 Pending                            |
+| Node affinity                | Pod                 | 以表達式吸引到某些 node                     | `required…` / `preferred…`（`IgnoredDuringExecution`）    | 改 node label 不會驅逐已在跑的 Pod                   |
+| Taints / tolerations         | Node 排斥；Pod 容忍 | Node 拒絕沒有對應 toleration 的 Pod         | `NoSchedule` / `PreferNoSchedule` / `NoExecute`（會驅逐） | Toleration **不會吸引** Pod 到該 node                |
+| Pod affinity / anti-affinity | Pod                 | 相對於**其他 Pod** 的位置（依 topologyKey） | required / preferred                                      | 計算成本高；required anti-affinity 在大 cluster 很貴 |
+| Topology spread constraints  | Pod                 | 在 topology domain 間的分布偏差 ≤ `maxSkew` | `whenUnsatisfiable: DoNotSchedule` / `ScheduleAnyway`     | 只在排程當下計算；之後不會 rebalance                 |
+
+**組合範例**：GPU node 加 taint `nvidia.com/gpu=present:NoSchedule` 防止一般 Pod 佔用；GPU workload 同時加 toleration（允許）與 node affinity（吸引）。只加 toleration 不保證落在 GPU node。
+
+### Resource requests and NodeResourcesFit
+
+- Filter 比較 `node.status.allocatable` − 已排程 Pod 的 **requests 總和** ≥ 新 Pod 的 requests（init containers 取最大值，sidecar 與 Pod overhead 會納入計算）。
+- **實際 CPU 使用率完全不參與 Filter。** Node 可能 CPU 使用率 10% 卻因 requests 已滿而拒絕新 Pod；反之亦然。
+- Score 策略（`NodeResourcesFit` 的 `scoringStrategy`）：`LeastAllocated`（預設，分散）、`MostAllocated`（集中，利於縮容）、`RequestedToCapacityRatio`。
+
+### Preemption
+
+```mermaid
+sequenceDiagram
+  accTitle: Preemption flow
+  accDescr: A high-priority Pod fails Filter on all nodes. The PostFilter preemption plugin finds a node where evicting lower-priority Pods would make it fit, sets nominatedNodeName on the preemptor, and deletes the victims through the API Server. The preemptor is retried and scheduled once resources are free.
+  participant S as kube-scheduler
+  participant A as kube-apiserver
+  participant K as kubelet
+  Note over S: Pod P (priority 1000) fails Filter on all nodes
+  S->>S: PostFilter: simulate removing lower-priority Pods per node,<br/>prefer fewest PDB violations, lowest priorities
+  S->>A: PATCH P.status.nominatedNodeName = node-3
+  S->>A: DELETE victim Pods (graceful)
+  A--)K: victims terminating (SIGTERM, grace period)
+  Note over S: P goes back to queue, node-3 reserved<br/>for nominated Pod during Filter
+  K->>A: victims gone
+  A--)S: Pod deleted events → P re-queued
+  S->>A: POST pods/binding (P → node-3, or another node if one freed up)
+```
+
+- **PDB 只是盡力而為**：preemption 會盡量選擇不違反 PDB 的 victims，但必要時仍會違反。
+- Victims 會經歷完整的 graceful termination；高優先 Pod 可能要等 grace period 才能啟動。
+- **nominatedNodeName 不是保證**：如果其他地方先有空間，Pod 可能被排到別的 node。
+- 非同步 preemption（`SchedulerAsyncPreemption`，v1.33 起 beta 預設啟用）讓刪除 victims 的 API 呼叫不阻塞 scheduling cycle。
+- `preemptionPolicy: Never` 的 PriorityClass：排在 queue 前面但不搶佔他人。
+
+### PVC topology
+
+```mermaid
+flowchart TB
+  accTitle: Scheduling with volume topology
+  accDescr: With Immediate binding, a volume may be provisioned in a zone before the Pod is scheduled, which can make the Pod unschedulable if other constraints require another zone. With WaitForFirstConsumer, the scheduler chooses a node considering all constraints, then the provisioner creates the volume in that node's zone.
+  subgraph I[volumeBindingMode: Immediate]
+    i1[PVC created] --> i2[PV provisioned in zone-a<br/>before any Pod exists]:::store
+    i2 --> i3[Pod needs zone-b<br/>for anti-affinity / GPU]:::cp
+    i3 --> i4[Pending: volume node affinity conflict]:::fail
+  end
+  subgraph W[volumeBindingMode: WaitForFirstConsumer]
+    w1[PVC Pending] --> w2[Scheduler Filter considers<br/>all constraints + topology]:::cp
+    w2 --> w3[Selected node in zone-b<br/>annotation selected-node]:::cp
+    w3 --> w4[Provisioner creates PV in zone-b]:::store
+  end
+  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
+  classDef store fill:#ede9fe,stroke:#7c3aed,color:#0f172a
+  classDef fail fill:#fee2e2,stroke:#dc2626,color:#0f172a
+```
+
+詳見 [第 11 章 Volume topology](/k8s-handbook/chapters/11-storage/#volume-topology-and-waitforfirstconsumer)。
+
+## Component Interactions
+
+- **Scheduler ↔ API Server**：watch Pods（未排程與已排程）、Nodes、PVC/PV、StorageClass、CSINode、ResourceSlice/ResourceClaim 等；寫入只有 Binding、Pod status（conditions、nominatedNodeName）、Events 與 preemption 的 DELETE。
+- **Scheduler ↔ kubelet**：**沒有直接通訊**。kubelet 經由 watch 得知 `spec.nodeName`；kubelet 端還會再做一次 admission（例如資源不足、node affinity 不符時以 `OutOfcpu`、`NodeAffinity` 等原因拒絕 Pod）。
+- **Scheduler ↔ Cluster Autoscaler / Karpenter**：autoscaler 觀察 `PodScheduled=False, reason=Unschedulable` 的 Pod，模擬 scheduler 邏輯決定要開什麼 node（詳見 [第 12 章](/k8s-handbook/chapters/12-resources-autoscaling/#scheduling-and-autoscaling-interactions)）。
+- **HA**：多個 scheduler replica 透過 Lease 做 leader election；只有 leader 排程。
+
+## Design Trade-offs
+
+| 決策                                      | 好處                         | 代價                                                     |
+| ----------------------------------------- | ---------------------------- | -------------------------------------------------------- |
+| 一次排一個 Pod（序列化 scheduling cycle） | 不需要分散式資源鎖；決策一致 | 吞吐受單一執行緒路徑限制；無法全域最佳化一組 Pod         |
+| Assume + 非同步 binding                   | 不等 API 往返即可繼續排程    | Binding 失敗需回滾；cache 與實際狀態短暫不一致           |
+| 依 requests 而非實際使用量                | 可預測、可保證               | 資源浪費或超賣；需要 VPA / 調整 requests                 |
+| 只評分部分 node                           | 大 cluster 下降低延遲        | 選擇不一定全域最佳                                       |
+| Plugin framework                          | 可擴充、可設定多個 profile   | 自訂 plugin 需重新編譯 scheduler；extender（HTTP）效能差 |
+
+## Failure Modes
+
+- **Scheduler 全掛**：新 Pod 永遠 Pending（沒有 `PodScheduled` condition 的 Unschedulable reason，Events 也沒有 scheduler 訊息）；已在跑的 Pod 完全不受影響。
+- **Leader election 失敗 / 抖動**：排程暫停或延遲；檢查 Lease `kube-system/kube-scheduler`。
+- **Scheduler cache 與 API 不一致**：極少見；通常重啟 scheduler 解決（cache 會重建）。
+- **Pod 被 kubelet 拒絕**：scheduler 認為可行但 kubelet admission 失敗（例如 node 實際 allocatable 改變、static Pod 佔用資源）→ Pod `Failed`（reason `OutOfcpu` 等），由 controller 重建。
+- **大量 Pending Pod**：queue 壓力 + autoscaler 反應時間 → 擴容延遲。
+
+## Troubleshooting
+
+**Pending Pod 的排查順序：**
+
+<Steps>
+
+1. `kubectl describe pod` 看 Events：`0/50 nodes are available: 20 Insufficient cpu, 25 node(s) had untolerated taint {dedicated: gpu}, 5 node(s) didn't match pod anti-affinity rules. preemption: ...`。**這個訊息就是每個 Filter plugin 的拒絕統計。**
+2. **沒有任何 scheduler Event？** → scheduler 可能沒在運作、或 Pod 指定了不存在的 `schedulerName`、或 Pod 有 `schedulingGates`。
+3. **Insufficient resource** → 比較 requests 與 node allocatable（`kubectl describe node` 的 Allocated resources），不是看 `kubectl top`。
+4. **Taint / affinity / topology** → 檢查 label 與 taint 是否如預期；topology spread 的 `maxSkew` 與現有分布。
+5. **Volume** → PVC 是否 Bound、PV 的 node affinity 與 zone、`WaitForFirstConsumer` 是否在等待。
+6. **Autoscaler** → Cluster Autoscaler / Karpenter 是否看到這個 Pod、是否因 nodepool 限制無法擴容。
+
+</Steps>
+
+互動練習：[Scheduling Decision Explorer](/k8s-handbook/labs/scheduling-explorer/)；情境題：[Pod Pending](/k8s-handbook/troubleshooting/scheduling-capacity/#pod-pending)。
+
+## Interview Questions
+
+<Question id="sched-001">
+<Fragment slot="answer">
+
+The scheduler watches for Pods with no nodeName and puts them in a priority-ordered queue. For each Pod it runs a scheduling cycle: PreFilter computes Pod-level state, Filter checks every candidate node in parallel for hard constraints like resources, taints, affinity and volumes, and then the remaining feasible nodes are scored by weighted plugins and the highest score wins. It reserves the resources in its own cache — assuming the Pod is there — and runs Permit. Then a binding cycle runs asynchronously: PreBind, for example to bind volumes, then Bind posts a Binding object to the API Server, which sets the Pod's nodeName. The scheduler moves on to the next Pod while binding happens; if binding fails, the reservation is undone and the Pod is retried.
+
+</Fragment>
+
+**Visual:** [Scheduler Framework diagram](#architecture)、[Scheduling cycle](#scheduling-cycle-step-by-step)
+
+**Follow-ups:** 為什麼 binding 要非同步？· assume 的風險是什麼？· 大 cluster 中所有 node 都會被評分嗎？
+
+**Common mistakes:** 說 scheduler 根據實際 CPU 使用率選 node；說 scheduler 通知 kubelet。
+
+**Sources:** [Scheduling Framework](https://kubernetes.io/docs/concepts/scheduling-eviction/scheduling-framework/) · [kube-scheduler](https://kubernetes.io/docs/concepts/scheduling-eviction/kube-scheduler/) · `pkg/scheduler/schedule_one.go`
+
+</Question>
+
+<Question id="sched-002">
+<Fragment slot="answer">
+
+PreEnqueue gates whether a Pod may enter the active queue, for example scheduling gates. QueueSort orders the queue. PreFilter precomputes state and can reject early; Filter rejects nodes that can't run the Pod; PostFilter runs only when no node fits and is where preemption happens. PreScore and Score rank feasible nodes, and NormalizeScore maps scores to a common range before weights are applied. Reserve claims resources in the scheduler's cache, with Unreserve to roll back. Permit can approve, deny or make the Pod wait, which enables gang scheduling. PreBind does work before binding, such as provisioning volumes; Bind writes the Binding; PostBind is informational. Each extension point can host multiple plugins, configured per scheduler profile.
+
+</Fragment>
+
+**Visual:** [Scheduler Framework diagram](#architecture)
+
+**Follow-ups:** 自訂 scheduling 需求要寫 plugin、extender 還是第二個 scheduler？· QueueingHint 屬於哪個 extension point？（plugin 的 `EventsToRegister`）
+
+**Common mistakes:** 把 PostFilter 想成「Filter 之後一定執行」。
+
+**Sources:** [Scheduling Framework](https://kubernetes.io/docs/concepts/scheduling-eviction/scheduling-framework/) · `staging/src/k8s.io/kube-scheduler/framework/interface.go`
+
+</Question>
+
+<Question id="sched-003">
+<Fragment slot="answer">
+
+Because the scheduler compares requests, not usage: a node can look idle in `kubectl top` while its allocatable capacity is fully requested. Allocatable is also lower than capacity because of system and kube reserved and eviction thresholds. Beyond CPU and memory, the Pod can fail on other filters: a taint it doesn't tolerate, node affinity or selector mismatch, required anti-affinity or topology spread with DoNotSchedule, host port conflicts, the node's maximum Pod count or volume attach limits, a PV whose node affinity is in another zone, or extended resources like GPUs. Fragmentation matters too — the total free CPU may be large but no single node has enough. The scheduler's FailedScheduling event lists exactly which filters rejected how many nodes.
+
+</Fragment>
+
+**Visual:** [Constraints table](#scheduling-constraints-compared)、[Scheduling Decision Explorer](/k8s-handbook/labs/scheduling-explorer/)
+
+**Follow-ups:** 如何看 node 的 requests 佔用？· Pod 數上限（`maxPods`）與 IP 數量在 EKS 上的關係？（VPC CNI 每個 ENI 的 IP 數限制）
+
+**Common mistakes:** 只看 `kubectl top node`。
+
+**Sources:** [Resource Management for Pods](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/) · [Reserve Compute Resources](https://kubernetes.io/docs/tasks/administer-cluster/reserve-compute-resources/)
+
+</Question>
+
+<Question id="sched-004">
+<Fragment slot="answer">
+
+There are three structures. The active queue holds Pods ready to be scheduled, ordered by priority. When a Pod fails, it goes either to the backoff queue, with exponential backoff from one to ten seconds by default, or to the unschedulable pool if no node could fit it. Pods in the unschedulable pool aren't retried blindly; when a relevant cluster event happens, like a node being added or a Pod deleted, the plugins that rejected the Pod use queueing hints to decide whether that event might make it schedulable, and only then move it back through backoff to active. As a safety net, Pods stuck there longer than five minutes are moved back anyway.
+
+</Fragment>
+
+**Visual:** [Scheduling queues table](#scheduling-queues)
+
+**Follow-ups:** 為什麼不直接不停重試？· Scheduling gates 的用途？
+
+**Common mistakes:** 認為 Pending Pod 每秒都在被重新評估。
+
+**Sources:** KEP-4247 QueueingHint (`keps/sig-scheduling/4247-queueinghint`) · `pkg/scheduler/backend/queue/scheduling_queue.go`
+
+</Question>
+
+<Question id="sched-005">
+<Fragment slot="answer">
+
+Node affinity and nodeSelector attract a Pod to nodes with certain labels. Taints work the other way: the node repels Pods unless they tolerate the taint, and NoExecute also evicts running Pods — but a toleration only permits, it doesn't attract, so for dedicated nodes you combine a taint with node affinity. Pod affinity and anti-affinity place a Pod relative to other Pods within a topology domain such as a node or zone; they're expressive but expensive to compute at scale. Topology spread constraints limit the imbalance — maxSkew — of matching Pods across domains, which is usually a better way to spread replicas across zones than anti-affinity. All of them are evaluated only at scheduling time.
+
+</Fragment>
+
+**Visual:** [Constraints table](#scheduling-constraints-compared)
+
+**Follow-ups:** 為什麼大量 required pod anti-affinity 會拖慢 scheduler？· Topology spread 在 scale down 時會怎樣？（不保證，需要 descheduler）
+
+**Common mistakes:** 以為 toleration 會把 Pod 吸引到 tainted node。
+
+**Sources:** [Assigning Pods to Nodes](https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/) · [Taints and Tolerations](https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/) · [Topology Spread Constraints](https://kubernetes.io/docs/concepts/scheduling-eviction/topology-spread-constraints/)
+
+</Question>
+
+<Question id="sched-006">
+<Fragment slot="answer">
+
+When a Pod fits no node, the PostFilter preemption plugin looks for nodes where removing lower-priority Pods would make it fit. It simulates removing victims, prefers candidates that violate the fewest PodDisruptionBudgets and evict the lowest priorities, then sets the preemptor's nominatedNodeName and deletes the victims, which terminate gracefully. The preemptor is retried and usually lands on that node once resources are free. Limitations: PDBs are respected only on a best-effort basis; victims get their full grace period, so the preemptor waits; nominatedNodeName is not a guarantee; it can't preempt to satisfy constraints unrelated to the victims, and cross-node constraints like affinity to Pods being evicted complicate it. A PriorityClass with `preemptionPolicy: Never` gets queue priority without preempting.
+
+</Fragment>
+
+**Visual:** [Preemption sequence](#preemption)
+
+**Follow-ups:** Preemption 與 kubelet eviction 有何不同？· 如何避免 batch job 搶佔線上服務？
+
+**Common mistakes:** 認為 PDB 能完全阻止 preemption。
+
+**Sources:** [Pod Priority and Preemption](https://kubernetes.io/docs/concepts/scheduling-eviction/pod-priority-preemption/)
+
+</Question>
+
+<Question id="sched-007">
+<Fragment slot="answer">
+
+Zonal block storage like EBS can only attach to nodes in the volume's zone, expressed as node affinity on the PV. With Immediate binding, the volume is provisioned as soon as the PVC is created, before the scheduler knows where the Pod will go, so it may land in a zone where the Pod can't run because of other constraints — resources, GPUs, anti-affinity — leaving the Pod Pending with a volume node affinity conflict. WaitForFirstConsumer delays provisioning until a Pod uses the claim: the VolumeBinding plugin participates in Filter, the scheduler picks a node considering all constraints, records it as the selected node, and the provisioner creates the volume in that topology during PreBind.
+
+</Fragment>
+
+**Visual:** [PVC topology diagram](#pvc-topology)
+
+**Follow-ups:** StatefulSet Pod 重建時 PV 已在 zone-a，而 zone-a 沒有容量會怎樣？· Karpenter 如何考慮 volume topology？
+
+**Common mistakes:** 認為 scheduler 可以把 PV「搬」到其他 zone。
+
+**Sources:** [Storage Classes – volume binding mode](https://kubernetes.io/docs/concepts/storage/storage-classes/#volume-binding-mode)
+
+</Question>
+
+<Question id="sched-008">
+<Fragment slot="answer">
+
+The scheduling cycle is serial per Pod, so throughput depends on how quickly Filter and Score run per Pod and on API round trips. Expensive plugins — especially inter-Pod affinity and anti-affinity and topology spread — scale with the number of Pods and nodes. Binding requires API writes, and API Priority and Fairness or a slow API Server limits it. Mitigations: score only a percentage of nodes in large clusters, run Filter in parallel, keep binding asynchronous, use queueing hints to avoid useless retries, avoid heavy required anti-affinity in favor of topology spread, tune the scheduler's client QPS, and for very high churn use multiple profiles or specialized schedulers. Scalability tests like ClusterLoader2 measure scheduling throughput and latency SLOs.
+
+</Fragment>
+
+**Visual:** [Scheduler Framework diagram](#architecture)、[第 14 章 Scheduler throughput](/k8s-handbook/chapters/14-scalability/#scheduler-throughput)
+
+**Follow-ups:** 為什麼不把 scheduler 做成多個 active 實例並行排程？（需要解決資源衝突；目前用 leader election）
+
+**Common mistakes:** 認為增加 scheduler replica 能提升吞吐。
+
+**Sources:** [Scheduler performance tuning](https://kubernetes.io/docs/concepts/scheduling-eviction/scheduler-perf-tuning/)
+
+</Question>
+
+<Question id="sched-009">
+<Fragment slot="answer">
+
+No. The scheduler's only output is a Binding written to the API Server, which sets `spec.nodeName` on the Pod. Each kubelet keeps a watch on the API Server for Pods whose nodeName is its own node, so it observes the change and starts the Pod. This indirection is what lets the scheduler be replaced or restarted independently, and it's why a scheduler outage only affects new Pods. The kubelet still performs its own admission checks and can reject a Pod the scheduler placed, for example if resources changed.
+
+</Fragment>
+
+**Visual:** [第 1 章 kubectl apply 序列圖](/k8s-handbook/chapters/01-architecture/#what-happens-after-kubectl-apply)
+
+**Follow-ups:** 直接在 Pod spec 寫 `nodeName` 會跳過什麼？（跳過 scheduler，但 kubelet admission 仍會檢查）
+
+**Common mistakes:** 「scheduler 透過 gRPC 呼叫 kubelet」。
+
+**Sources:** [kube-scheduler](https://kubernetes.io/docs/concepts/scheduling-eviction/kube-scheduler/)
+
+</Question>
+
+## Common Misconceptions
+
+| 錯誤說法                                | 正確理解                                                          |
+| --------------------------------------- | ----------------------------------------------------------------- |
+| Scheduler 直接叫 kubelet 啟動 Pod       | 只寫 Binding；kubelet 自己 watch                                  |
+| Scheduler 依實際 CPU 使用率排程         | 依 requests 與 allocatable                                        |
+| Toleration 會把 Pod 吸引到 tainted node | 只是允許；吸引要靠 affinity / selector                            |
+| PDB 能阻止 preemption                   | 盡力而為                                                          |
+| Pod 一旦排程會在 node 不平衡時被移動    | Scheduler 不移動 Pod；需要 descheduler / autoscaler consolidation |
+| 加 scheduler replica 能提升吞吐         | 只有 leader 在排程                                                |
+
+## References
+
+- Docs: [Scheduling, Preemption and Eviction](https://kubernetes.io/docs/concepts/scheduling-eviction/) · [Scheduling Framework](https://kubernetes.io/docs/concepts/scheduling-eviction/scheduling-framework/) · [Scheduler Configuration](https://kubernetes.io/docs/reference/scheduling/config/)
+- Source (v1.37.3): `pkg/scheduler/schedule_one.go`（`numFeasibleNodesToFind`）、`pkg/scheduler/backend/queue/`、`pkg/scheduler/apis/config/v1/default_plugins.go`、`pkg/scheduler/framework/plugins/`
+- KEPs: KEP-624 Scheduling Framework · KEP-4247 QueueingHint · KEP-3521 Pod Scheduling Readiness

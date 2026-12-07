@@ -1,0 +1,512 @@
+---
+title: 10 · Cilium and eBPF
+description: The eBPF execution model, verifier, maps and kernel hooks (XDP, tc, socket and cgroup hooks), Cilium agent and operator architecture, eBPF Service load balancing and kube-proxy replacement, identity-based network policy, Hubble, packet drop investigation, and Cluster Mesh fundamentals.
+---
+
+import Question from '../../../components/Question.astro';
+import { Steps } from '@astrojs/starlight/components';
+
+## Learning Objectives
+
+[Ch.08](/k8s-handbook/chapters/08-networking/) 與 [Ch.09](/k8s-handbook/chapters/09-service-networking/) 的資料平面建立在 netfilter（iptables / nftables）與 conntrack 上。這章談另一種做法：**把封包處理邏輯以 eBPF 程式載入 kernel**。面試會考：
+
+- eBPF 的執行模型：bytecode → verifier → JIT → 掛在 hook 上，以及 verifier 為什麼是「安全性的來源」也是「程式複雜度的上限」。
+- XDP、tc、socket / cgroup hooks 各自在封包路徑的哪裡，適合做什麼。
+- BPF maps 是 user space 與 kernel、以及 eBPF 程式之間的**共享狀態**；它們有固定容量，滿了就是故障。
+- Cilium 的元件分工（agent、operator、CNI plugin、Hubble），哪些在封包路徑上、哪些不在。
+- eBPF Service load balancing 與 kube-proxy replacement：socket-LB 在 `connect()` 時就把 ClusterIP 換成 backend，因此不需要 per-packet DNAT。
+- Identity-based policy：為什麼 Cilium 不用「IP 白名單」，而是 label → numeric identity。
+- 用 Hubble 與 drop reason 調查封包遺失；Cluster Mesh 的基本架構與信任模型。
+
+本章不是 Cilium 安裝教學；Helm 參數只在解釋機制時出現。
+
+## Mental Model
+
+> **eBPF = 在 kernel 的固定 hook 點上，執行經過 verifier 檢查、JIT 編譯的小程式；程式之間與 user space 之間只透過 maps 交換狀態。** Cilium 的 agent 是一個 controller：它 watch Kubernetes API，把 Pods、Services、NetworkPolicies「編譯」成 eBPF 程式與 map 內容；封包路徑上**只有 kernel**，agent 不在其中。
+
+| 傳統資料平面（[Ch.08](/k8s-handbook/chapters/08-networking/)、[Ch.09](/k8s-handbook/chapters/09-service-networking/)） | eBPF 資料平面（Cilium）                                                    |
+| ---------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| netfilter hooks + iptables / nftables 規則                                                                             | tc / XDP / socket hooks 上的 eBPF 程式                                     |
+| Service = DNAT 規則 + kernel conntrack                                                                                 | Service = LB map 查表；socket-LB 在 `connect()` 時改寫目的地               |
+| NetworkPolicy = 以 IP 為單位的 filter 規則                                                                             | 以 **security identity**（由 labels 推導的數字）為單位的 policy map        |
+| 規則更新 = 改寫 chain / set                                                                                            | 更新 map entry；程式本身只在設定改變時重新產生                             |
+| 觀測 = conntrack、iptables counters、tcpdump                                                                           | Hubble flow logs（含 identity、verdict、drop reason）、`cilium-dbg` 查 map |
+
+:::caution[簡化模型]
+「eBPF 取代 iptables」是簡化說法。Cilium 在部分設定下仍會使用 iptables（例如非 BPF masquerade、與某些 CNI chaining 模式）；kube-proxy replacement 也有 kernel 版本與功能需求。精確說法是：**Cilium 可以讓 Service 與 policy 的熱路徑不經過 netfilter。**
+:::
+
+## Architecture
+
+```mermaid
+flowchart LR
+  accTitle: Cilium components and how they reach the datapath
+  accDescr: kube-apiserver stores Pods, Services, EndpointSlices, NetworkPolicies and Cilium CRDs such as CiliumIdentity and CiliumEndpoint. The Cilium operator runs once per cluster and watches the API for cluster-wide duties like IPAM and identity garbage collection. The Cilium agent runs on every node and watches the API, then compiles and loads eBPF programs and writes BPF maps in the node's kernel. The CNI plugin, invoked by the container runtime when a Pod is created, calls the local agent's API. The Hubble server is embedded in the agent and reads datapath events; Hubble Relay aggregates all nodes' Hubble servers for the CLI and UI.
+  api["kube-apiserver<br/>Pods, Services, EndpointSlices,<br/>NetworkPolicy, Cilium CRDs"]:::cp
+  op["cilium-operator<br/>one per cluster"]:::cp -. "watch / write" .-> api
+  agent["cilium-agent<br/>every node"]:::node -. "watch" .-> api
+  agent -->|"write CiliumEndpoint,<br/>CiliumIdentity"| api
+  cni["cilium-cni<br/>(called by containerd)"]:::node -->|"local API<br/>Unix socket"| agent
+  agent -->|"compile + load programs,<br/>update maps"| kernel["Linux kernel<br/>eBPF programs + BPF maps"]:::net
+  hubble["Hubble server<br/>(inside agent)"]:::node -. "perf ring events" .-> kernel
+  relay["hubble-relay"]:::ext -->|gRPC| hubble
+  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
+  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
+  classDef net fill:#ffedd5,stroke:#ea580c,color:#0f172a
+  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
+```
+
+| 元件                      | 位置               | 職責                                                                                          | 在封包路徑上？                     |
+| ------------------------- | ------------------ | --------------------------------------------------------------------------------------------- | ---------------------------------- |
+| `cilium-agent`            | DaemonSet，每 node | Watch API、分配/解析 identity、產生並載入 eBPF 程式、維護 maps、內嵌 Hubble server、DNS proxy | **否**（但它決定 kernel 內的狀態） |
+| `cilium-operator`         | Deployment         | 叢集層級工作：IPAM（依模式）、identity / CRD 的垃圾回收等                                     | 否                                 |
+| `cilium-cni`              | 每 node 的 binary  | Runtime 建立 Pod sandbox 時被呼叫，透過本機 API 請 agent 建立 endpoint                        | 否（只在 Pod 建立/刪除時）         |
+| eBPF 程式 + maps          | 每 node 的 kernel  | 實際轉送、LB、policy、NAT、conntrack                                                          | **是**                             |
+| Envoy（L7 policy 時）     | 每 node            | L7 policy、部分 service mesh 功能                                                             | 只對被導向 proxy 的流量            |
+| `hubble-relay` / UI / CLI | Deployment / 本機  | 彙整各 node 的 flows                                                                          | 否                                 |
+
+依 Cilium 文件，**operator 不在任何轉送或 policy 決策的關鍵路徑上**，短暫不可用時叢集通常仍可運作；但依設定可能造成新 Pod 等不到 IP（operator 負責 IPAM 時）或 kvstore heartbeat 無法更新（kvstore 模式）（`overview/component-overview.rst`）。
+
+## Internal Mechanism
+
+### eBPF execution model
+
+<Steps>
+
+1. **撰寫與編譯**：程式以受限的 C 撰寫，用 clang/LLVM 編成 eBPF bytecode。Cilium agent 會依 node 的設定（IP、介面、啟用的功能）在 node 上**重新編譯或參數化**它的 datapath 程式（`bpf/bpf_lxc.c`、`bpf/bpf_host.c`）。
+2. **載入**：透過 `bpf()` syscall 交給 kernel，需要特權（`CAP_BPF` / `CAP_NET_ADMIN` / `CAP_SYS_ADMIN`，依程式類型）。
+3. **Verifier**：kernel 在載入時對程式做靜態分析，拒絕可能不安全的程式。
+4. **JIT**：通過檢查的 bytecode 被編譯成原生 CPU 指令（`overview/component-overview.rst`：「An in-kernel verifier ensures that eBPF programs are safe to run and a JIT compiler converts the bytecode to CPU architecture specific instructions」）。
+5. **Attach**：程式掛到某個 hook（網卡的 XDP、介面的 tc ingress/egress、cgroup 的 socket hooks…），之後每個事件（封包、syscall）都同步執行它。
+6. **狀態**：程式本身沒有跨呼叫的變數，持久狀態全部放在 **BPF maps**；user space（agent）也透過 `bpf()` syscall 讀寫同一份 map。
+
+</Steps>
+
+**Verifier 檢查什麼**（kernel 行為，本 repo 未鏡像 kernel 原始碼，屬一般知識）：
+
+- 程式必定終止：迴圈必須有可證明的上界；總指令與分析的狀態數有上限。
+- 記憶體安全：每次存取封包或 map 值之前，必須先證明在邊界內（例如先比較 `data + len <= data_end`）。
+- 只能呼叫該程式類型允許的 **helper functions**；不能呼叫任意 kernel 函式。
+- Stack 大小有限（512 bytes）。
+
+**為什麼重要**：verifier 讓「在 kernel 裡執行使用者提供的程式」不需要 kernel module 的信任等級；代價是複雜邏輯必須拆成多個程式，用 **tail calls** 串接。Cilium 的 datapath 就是一組透過 tail call 與 map 連接的程式。新 kernel 放寬了 verifier 限制、增加 helpers，因此 Cilium 會**探測 kernel 功能**並自動使用可用的新功能（`overview/component-overview.rst`）。
+
+### Kernel hooks used for networking
+
+```mermaid
+flowchart LR
+  accTitle: Where eBPF hooks sit on a Pod's packet path
+  accDescr: An inbound packet arrives at the physical NIC, where an XDP program can run in the driver before any socket buffer is allocated. Then the tc ingress hook on the physical device runs with full packet metadata. The packet is routed or redirected to the host side of the Pod's veth, where tc programs deliver it into the Pod's network namespace. In the other direction, an application's connect or sendmsg call first hits the cgroup socket hook, where socket-LB can rewrite a Service address to a backend before any packet exists. The packet then leaves the Pod and hits the tc ingress hook on the host side of the veth, where Cilium applies egress policy and load balancing, and finally the tc egress hook on the physical device.
+  nic["NIC driver<br/>XDP hook"]:::net --> tcin["tc ingress<br/>physical device"]:::net
+  tcin --> route["routing /<br/>bpf_redirect"]:::net
+  route --> lxc["tc on host-side veth<br/>(to Pod)"]:::net
+  lxc --> pod["Pod netns<br/>application"]:::node
+  pod -->|"connect / sendmsg"| sock["cgroup socket hooks<br/>socket-LB"]:::net
+  sock --> egress["tc ingress on host-side veth<br/>(from Pod: bpf_lxc)"]:::net
+  egress --> tcout["tc egress<br/>physical device"]:::net
+  classDef net fill:#ffedd5,stroke:#ea580c,color:#0f172a
+  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
+```
+
+| Hook                    | 位置                                             | 能看到什麼                  | Cilium 的用途                                                                |
+| ----------------------- | ------------------------------------------------ | --------------------------- | ---------------------------------------------------------------------------- |
+| **XDP**                 | 網卡 driver 收包的最早點，在配置 `sk_buff` 之前  | 原始封包，metadata 很少     | Prefilter（丟棄非法流量、DDoS）、NodePort / LoadBalancer 的 XDP acceleration |
+| **tc ingress / egress** | 介面上，stack 做完初步處理後、L3 之前（ingress） | 完整 `sk_buff` metadata     | Endpoint policy、Service LB、redirect 到其他介面；Pod 的主要 datapath        |
+| **cgroup socket hooks** | `connect()`、`sendmsg()`、`recvmsg()` 等 syscall | Socket 位址，**尚未有封包** | Socket-LB：把 Service VIP 換成 backend 位址                                  |
+| **sock_ops / sk_msg**   | TCP 狀態轉換與每次 send                          | Socket、message             | 同 node socket 間的加速 redirect（socket layer enforcement）                 |
+
+依 Cilium 文件，tc ingress hook 掛在 Pod veth 的 **host 端**時，就能監控並執行**所有離開 container 的流量**的 policy；搭配其他介面上的程式，就能涵蓋所有進出 node 的流量（`network/ebpf/intro.rst`）。注意方向：Pod 送出的封包，在 host 端 veth 上是 **ingress**。
+
+### BPF maps
+
+Maps 是 key/value 的 kernel 資料結構（hash、array、LRU hash、LPM trie、per-CPU 變體、ring buffer…）。Cilium 用它們存放：
+
+| Map（節錄）           | 內容                                            | 預設上限（`network/ebpf/maps.rst`）            |
+| --------------------- | ----------------------------------------------- | ---------------------------------------------- |
+| Connection Tracking   | Cilium 自己的 conntrack（不用 kernel 的）       | 512k TCP / 256k 其他（node 層級）              |
+| NAT                   | BPF masquerade / NodePort SNAT 的對應           | 512k                                           |
+| IP cache              | IP / CIDR → security identity                   | 512k                                           |
+| Endpoints             | 本機 endpoints 與 host IPs                      | 64k                                            |
+| Service Load Balancer | ClusterIP / NodePort 的 frontend entries        | 64k（約 3k 個 Services，依 backends 與 ports） |
+| Service Backends      | 所有 Services 的不重複 backends                 | 64k                                            |
+| Policy                | 每個 endpoint 允許的 identity + port + protocol | 16k（**per endpoint**）                        |
+
+**關鍵性質**：所有 maps 都有**建立時就固定的容量**，插入超過上限會失敗（文件原文：「Insertion beyond the limit will fail and thus limits the scalability of the datapath」）。
+
+- `--bpf-map-dynamic-size-ratio` 讓 CT、NAT 等大型 maps 依 node 記憶體比例決定大小，最小 131072 entries。小記憶體 node 因此容易先碰到 CT / NAT 上限（[Cilium datapath failure](/k8s-handbook/troubleshooting/networking/#cilium-datapath-failure)）。
+- Service LB map 大小 ≈ `Services × 平均 endpoints × 平均 port 數`。這個 map 建立後再調大並重啟 agent，**會造成連線中斷**（map 要重新填入），所以要在安裝前估算。
+- `cilium_bpf_map_pressure` metric 回報 map 使用率；`cilium-dbg bpf ct list global`、`cilium-dbg map list` 可直接檢查內容。
+
+### Cilium datapath for a Pod
+
+Agent 為每個本機 endpoint（Pod）產生並掛載程式：
+
+- **`bpf_lxc`**（Pod 的 veth host 端）：處理 Pod 送出（`from-container`）與送入 Pod 的流量，做 identity 查詢、policy、Service LB、conntrack。
+- **`bpf_host`**（`cilium_host` 與實體介面）：處理進出 node 的流量、NodePort、host firewall。
+- **`cilium_vxlan` / `cilium_geneve`**（tunnel 模式）：封裝與解封裝。
+
+Policy 或 endpoint 設定改變時，agent 會 **regenerate** 該 endpoint 的程式與 maps。大多數變更（新 Pod、新 identity、Service backend 變化）只改 **map 內容**，不需要重新編譯程式。
+
+### eBPF Service load balancing and kube-proxy replacement
+
+Cilium 的 Service 實作有兩層：
+
+| 層            | Hook                                     | 時機                      | 效果                                                                    |
+| ------------- | ---------------------------------------- | ------------------------- | ----------------------------------------------------------------------- |
+| **Socket-LB** | cgroup `connect` / `sendmsg` / `recvmsg` | Pod 內 process 建立連線時 | 直接把 socket 連到 backend 位址；之後的封包**不需要任何 NAT**           |
+| **tc LB**     | tc（veth / 實體介面）                    | 每個封包                  | 對無法走 socket-LB 的流量做 per-packet DNAT，並用 Cilium 的 BPF CT 記錄 |
+
+依 Cilium 文件，socket-level load balancer 在 `connect`（TCP、connected UDP）、`sendmsg`（UDP）或 `recvmsg`（UDP）時檢查目的 IP 是否為 Service IP，選出 backend；**應用以為自己連到 Service 位址，但 kernel socket 實際上連到 backend，因此不需要下層的 NAT**（`network/kubernetes/kubeproxy-free.rst`）。
+
+這帶來幾個面試常問的後果：
+
+- **沒有 per-packet DNAT、沒有 kernel conntrack entry**：同 node 與跨 node 的 Pod → Service 流量不吃 netfilter 的 conntrack table（[Conntrack saturation](/k8s-handbook/troubleshooting/networking/#conntrack-saturation) 的一種結構性解法）。
+- **Backend 被刪除時的 socket**：socket 已經直接連到 backend，所以 backend 消失後應用可能繼續送。Cilium agent 會**強制終止**連到已刪除 backend 的 socket（需要 `CONFIG_INET_DIAG_DESTROY` 等 kernel 選項），讓應用重連並重新選 backend。
+- **在 Pod 內 `tcpdump` 看不到 ClusterIP**：封包的目的地一開始就是 backend IP。用 socket-LB 時這是正常現象，不是 bug。
+- **需要 bypass 的情境**：某些 service mesh sidecar 或自訂 redirection 依賴看到原始 Service IP，可在 Pod namespace 關閉 socket-LB，退回 tc LB（`Socket LoadBalancer Bypass in Pod Namespace`）。
+
+**kube-proxy replacement**（`kubeProxyReplacement=true`）讓 Cilium 實作 ClusterIP、NodePort、LoadBalancer、externalIPs、hostPort、`externalTrafficPolicy` 等全部 Service 行為，可以不部署 kube-proxy。文件中的重點：
+
+- 它**依賴 socket-LB**；設成 `true` 時 kernel 缺少需要的功能會讓 agent 直接退出，而不是靜默降級。
+- Helm 預設 `kubeProxyReplacement=false`，此時只啟用叢集內 ClusterIP 的 per-packet LB，kube-proxy 仍需負責其他 Service 類型。
+- 外部流量的模式：**SNAT**（預設，回程經過入口 node）、**DSR**（backend 直接回給 client，保留 client IP，需要在封包中帶 Service 資訊）、**Hybrid**（TCP 用 DSR、UDP 用 SNAT）。
+- Backend 選擇：預設 `random`；`maglev` consistent hashing 只套用在**南北向（外部）流量**，讓不同入口 node 對同一連線選同一 backend，代價是額外記憶體。
+
+:::note[為什麼 kubelet 要正確設定 `--node-ip`]
+Cilium 文件特別提醒：多網卡 node 上若 kubelet 的 `--node-ip` 不正確，kube-proxy replacement 可能無法正確運作，因為 NodePort 等功能依賴 `InternalIP` 對應到 node 上同名的裝置。
+:::
+
+### Identity-based network policy
+
+傳統以 IP 為單位的 policy 有規模問題：每次一個 `role=frontend` Pod 啟動或結束，**所有**跑著 `role=backend` Pod 的 node 都要更新「允許的來源 IP 列表」；而且新 frontend Pod 必須等所有 node 更新完成才能連線，否則會被誤擋（`security/network/identity.rst`）。
+
+Cilium 的做法：
+
+<Steps>
+
+1. **Identity = labels 的集合**：agent 取出 Pod 中與安全相關的 labels（含 namespace），對應到一個叢集唯一的數字 identity。相同 labels 的 Pods **共用**同一個 identity。預設以 `CiliumIdentity` CRD 儲存（也可用 kvstore）。
+2. **IP → identity**：每個 node 的 **ipcache** map 存放「哪個 IP 屬於哪個 identity」（含其他 node 上的 Pods）。
+3. **Policy → policy map**：agent 把 NetworkPolicy / CiliumNetworkPolicy 編譯成每個 endpoint 的 policy map：允許的 `(identity, port, protocol)`。
+4. **傳遞來源 identity**：tunnel 模式下，來源 identity 放在封裝 header 中送到對方 node，省去對方再查一次（`network/concepts/routing.rst`：「Identity context」）；native routing 則由接收端依來源 IP 查 ipcache。
+5. **執行**：封包抵達時，`bpf_lxc` 以 `(來源 identity, 目的 port, protocol)` 查 policy map，決定 allow / drop / 導向 L7 proxy。
+
+</Steps>
+
+**為什麼可擴展**：第 100 個 frontend Pod 啟動時，它拿到**既有的** identity，只需在 ipcache 加一筆 IP → identity；所有 backend node 上的 policy map **完全不用改**。
+
+其他重點：
+
+- **預設行為**：沒有任何 policy 選中某 endpoint 時全部允許；一旦有 policy 選中它，該方向就變成 default deny（`security/network/policyenforcement.rst`），與 Kubernetes NetworkPolicy 語意一致（[Ch.08 NetworkPolicy](/k8s-handbook/chapters/08-networking/)）。
+- **Stateful**：允許 `A → B` 的連線，回程自動允許；B 不會因此可以主動連 A。
+- **Reserved identities**：不屬於 Pod 的流量也有 identity，例如 `reserved:host`（本機）、`reserved:remote-node`（其他 node）、`reserved:world`（叢集外）。CIDR 規則會產生 local-scope 的 CIDR identity（`bpf/lib/identity.h`）。
+- **L7 policy**：HTTP / gRPC / Kafka 規則需要把流量導向 node 上的 Envoy proxy；DNS-based egress policy（`toFQDNs`）依賴 agent 內的 DNS proxy 觀察解析結果。
+- **Identity 數量是成本**：每組不同的 labels 都是一個新 identity。把高基數 labels（例如每次部署都不同的 hash）納入 identity 會造成 identity 爆量，增加 ipcache 與 policy map 壓力；Cilium 允許設定哪些 labels 參與 identity。
+
+### Hubble
+
+Hubble server 內嵌在 agent 中，從 datapath 的事件取得每個 flow 的資訊，提供 gRPC API 與 Prometheus metrics；`hubble-relay` 連到所有 node 的 Hubble server，提供叢集層級的視圖（`overview/component-overview.rst`）。
+
+一筆 flow 包含：來源/目的的 Pod、namespace、labels 與 **identity**，L4 資訊，**verdict**（`FORWARDED`、`DROPPED`…），drop 時的 **drop reason**，以及啟用 L7 visibility 時的 HTTP / DNS / Kafka 細節。
+
+```text
+# 模擬 (simulated) — hubble observe --namespace shop --verdict DROPPED
+Dec  7 10:12:03.112: shop/web-6c9f7d-2kq9x:51544 (ID:21877) <> shop/db-0:5432 (ID:8812) Policy denied DROPPED (TCP Flags: SYN)
+Dec  7 10:12:04.118: shop/web-6c9f7d-2kq9x:51544 (ID:21877) <> shop/db-0:5432 (ID:8812) Policy denied DROPPED (TCP Flags: SYN)
+```
+
+讀法：來源 identity 21877 到目的 identity 8812 的 port 5432 沒有被任何 policy 允許，SYN 被丟棄（重送間隔約 1 秒，對應 TCP SYN retransmit）。這比「連線 timeout」直接得多：它告訴你**是 policy、哪兩個 identity、哪個 port**。
+
+:::note[Hubble 的邊界]
+Hubble 看到的是 Cilium datapath 處理過的流量。在 Cilium 之前就被丟棄的封包（例如雲端 security group、實體網路）或在 Cilium 之後被 iptables 丟棄的封包，Hubble 看不到；這時要回到 [Ch.08 的逐段排查](/k8s-handbook/chapters/08-networking/#troubleshooting)。
+:::
+
+### Cluster Mesh fundamentals
+
+Cluster Mesh 把 Cilium 的 networking 延伸到多個叢集：跨叢集 Pod-to-Pod 連線（扁平 IP 空間）、cluster-aware policy、跨叢集 service discovery 與 load balancing（`network/clustermesh/intro.rst`）。
+
+| 面向           | 機制                                                                                                                                                                                                              |
+| -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 控制平面       | 每個叢集一組 `clustermesh-apiserver` Pods：內嵌 `etcd`（存放對外暴露的本叢集狀態，啟動時從 kube-apiserver 重建，不需持久儲存）、`apiserver`（同步本叢集狀態到該 etcd）、`kvstoremesh`（把其他叢集的狀態同步進來） |
+| 資料平面       | Pod-to-Pod 流量在 node 之間**直接轉送**，不經過額外 proxy 或 gateway                                                                                                                                              |
+| 前提           | 每個叢集要有唯一的名稱與 **cluster ID（1–255）**；Pod CIDR 不能重疊；node 之間要能互通。預設最多 255 個叢集，可設為 511（代價是每叢集可用的 identity 數變少）                                                     |
+| Global Service | Service 加上 `service.cilium.io/global: "true"`，各叢集同名同 namespace 的 Service backends 會合併；`service.cilium.io/shared: "false"` 讓本叢集不分享 backends                                                   |
+| 信任模型       | 所有連線的叢集形成**單一信任域**；一個被入侵的叢集控制平面可以把惡意資訊傳播到其他叢集，因此只連接互信且安全等級相當的叢集                                                                                        |
+
+Cluster ID 被編進 identity（`bpf/lib/identity.h` 中 cluster ID 與 local identity 的位元組合），這也是為什麼**修改執行中叢集的 cluster ID 需要重啟所有 workloads**（`network/clustermesh/setup.rst`）。
+
+## Component Interactions
+
+| 互動                             | 介面                            | 失敗時的表現                                                                                                                            |
+| -------------------------------- | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| cilium-agent → kube-apiserver    | HTTPS watch                     | Watch 中斷：既有 datapath 繼續運作，但新 Pod / Service / policy 變更不會生效                                                            |
+| containerd → cilium-cni → agent  | CNI exec + Unix socket API      | Agent 不健康：新 Pod 卡在 `ContainerCreating`，sandbox 建立失敗（[CNI failure](/k8s-handbook/troubleshooting/networking/#cni-failure)） |
+| Agent → kernel                   | `bpf()` syscall、netlink        | 程式載入失敗（kernel 不支援、verifier 拒絕）：agent 無法 ready；map 滿：插入失敗、封包被丟棄                                            |
+| eBPF 程式 ↔ maps                 | Kernel 內部                     | Map 壓力：新連線被丟棄，Hubble / monitor 顯示對應 drop reason                                                                           |
+| Operator → API                   | HTTPS                           | 依 IPAM 模式：新 node / Pod 拿不到 CIDR 或 IP；identity GC 停止                                                                         |
+| Hubble relay → Hubble servers    | gRPC（mTLS）                    | 只影響可觀測性，不影響轉送                                                                                                              |
+| clustermesh-apiserver ↔ 其他叢集 | etcd over mTLS（LB / NodePort） | 失聯：遠端 backends / identities 停止更新；已知狀態繼續被使用                                                                           |
+
+**Agent 與 datapath 的解耦**：eBPF 程式與 maps 屬於 kernel，agent 重啟時它們不會消失，所以既有連線通常不受影響；agent 啟動後會從 kernel 讀回狀態再接手。但在 agent 不在的期間，**沒有人更新 maps**：新 Pod 無法建立網路，被刪除的 backend 不會移除。
+
+## Design Trade-offs
+
+| 選擇          | 選項 A                            | 選項 B                        | 取捨                                                                                                                 |
+| ------------- | --------------------------------- | ----------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| Service 實作  | kube-proxy（iptables / nftables） | Cilium kube-proxy replacement | eBPF 避免 per-packet NAT 與 kernel conntrack、支援 DSR / Maglev；代價是 kernel 需求、map 容量規劃、不同的 debug 工具 |
+| Policy 模型   | IP-based filter                   | Identity-based                | Identity 在 Pod churn 下更新成本低；代價是 identity 分配延遲與高基數 labels 的風險                                   |
+| Routing       | Tunnel（VXLAN / Geneve）          | Native routing                | Tunnel 不依賴底層網路、可攜帶 identity；native 沒有封裝開銷與 MTU 損失，但需要底層能路由 Pod CIDR                    |
+| Identity 儲存 | CRD（預設）                       | kvstore（etcd）               | CRD 不需額外元件；大規模叢集用 kvstore 可降低 kube-apiserver 負載，代價是多維運一個 etcd                             |
+| 外部流量      | SNAT                              | DSR / Hybrid                  | DSR 保留 client IP、回程少一跳；需要底層網路允許、雲端環境可能不支援 IP option 型 DSR                                |
+| Map 大小      | 固定上限                          | 依記憶體動態比例              | 動態比例適應不同 node 大小；小 node 的上限低、容易在高連線數下滿載                                                   |
+| L7 policy     | 不啟用                            | Envoy proxy                   | L7 可見度與控制；代價是額外延遲、資源與 proxy 本身的故障面                                                           |
+
+## Failure Modes
+
+| 故障                               | 機制                                                | 症狀                                                              | Troubleshooting                                                                              |
+| ---------------------------------- | --------------------------------------------------- | ----------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| Agent 不在 node 上（taint、crash） | 沒有 agent 建立 endpoint                            | 新 Pod `ContainerCreating`、`NetworkPluginNotReady`               | [CNI failure](/k8s-handbook/troubleshooting/networking/#cni-failure)                         |
+| CT / NAT map 壓力                  | 固定容量，插入失敗                                  | 新連線隨機失敗，既有連線正常；小記憶體 node 先出問題              | [Cilium datapath failure](/k8s-handbook/troubleshooting/networking/#cilium-datapath-failure) |
+| Service LB map 滿                  | Services × backends × ports 超過 `--bpf-lb-map-max` | 新 Service 無法連線、Service 更新無法 reconcile                   | 估算後調整（注意調整時的中斷）                                                               |
+| Policy 誤擋                        | Default deny 生效或 selector 不符                   | Hubble 顯示 `Policy denied DROPPED`                               | [NetworkPolicy blocking](/k8s-handbook/troubleshooting/networking/#networkpolicy-blocking)   |
+| Identity 爆量                      | 高基數 labels 參與 identity                         | Identity 數量快速成長、ipcache / policy map 壓力、policy 計算變慢 | 限制參與 identity 的 labels                                                                  |
+| Kernel 功能不足                    | 缺少 socket-LB 等需要的功能                         | `kubeProxyReplacement=true` 時 agent 啟動失敗                     | 檢查 kernel 版本與 config                                                                    |
+| Socket-LB 與 sidecar 衝突          | Sidecar 預期看到 Service IP                         | Mesh 路由錯誤                                                     | 在 Pod namespace bypass socket-LB                                                            |
+| Cluster Mesh 失聯                  | clustermesh-apiserver 不可達或憑證問題              | 遠端 Service backends 不更新                                      | 檢查 clustermesh 狀態與 mTLS                                                                 |
+
+## Troubleshooting
+
+### Packet drop investigation
+
+<Steps>
+
+1. **先確認是不是 Cilium 丟的**：`hubble observe --verdict DROPPED`（或對特定 Pod `--pod`）。有 drop → 看 drop reason；沒有任何紀錄 → 封包可能沒到 Cilium（security group、底層網路、MTU），或在 Cilium 之外被丟。
+2. **讀 drop reason**：reason 碼定義在 `bpf/lib/drop_reasons.h`，Hubble / monitor 顯示對應的文字。`DROP_POLICY` / `DROP_POLICY_DENY`（顯示為 `Policy denied`）→ policy；`DROP_CT_CREATE_FAILED` → CT map 無法建立 entry（map 壓力）；`DROP_NAT_NO_MAPPING` / `DROP_SNAT_NO_MAP_FOUND` → NAT map；`DROP_UNROUTABLE` → ipcache / routing 不一致；`DROP_NO_SERVICE` → Service map 中沒有對應 frontend。
+3. **Policy 問題**：比對兩端的 identity（`cilium-dbg endpoint list`、`cilium-dbg identity get <id>`），確認是哪個 policy 選中了目的 endpoint，以及它是否允許該 identity + port。
+4. **Map 問題**：`cilium_bpf_map_pressure` metric、`cilium-dbg bpf ct list global | wc -l` 對照上限；看是否集中在特定 node（記憶體較小）。
+5. **Service 問題**：`cilium-dbg service list` 確認 frontend → backends；用 socket-LB 時在 Pod 內抓到的目的地是 backend IP。
+6. **Agent 狀態**：`cilium-dbg status --verbose`（KubeProxyReplacement、Socket LB、controllers 失敗數），agent logs 中的 regeneration 錯誤。
+
+</Steps>
+
+```text
+# 模擬 (simulated) — cilium-dbg monitor --type drop（node 記憶體 4 GiB，CT map 接近上限）
+xx drop (CT: Map insertion failed) flow 0x8d1c2b ... to endpoint 0, ifindex 9, file bpf_lxc.c, , identity 21877->world: 10.244.3.17:40112 -> 52.84.10.20:443 tcp SYN
+xx drop (CT: Map insertion failed) flow 0x1e77f0 ... to endpoint 0, ifindex 9, file bpf_lxc.c, , identity 21877->world: 10.244.3.17:40114 -> 52.84.10.20:443 tcp SYN
+```
+
+讀法：drop 發生在 `bpf_lxc`（Pod 送出的方向），原因是 CT map 無法插入新 entry，所以只有**新連線**（SYN）失敗。對照 [Cilium datapath failure](/k8s-handbook/troubleshooting/networking/#cilium-datapath-failure) 的完整情境。
+
+## Interview Questions
+
+<Question id="ebpf-001">
+<Fragment slot="answer">
+
+An eBPF program is bytecode, usually compiled from restricted C with clang, that's loaded into the kernel with the bpf syscall. At load time the in-kernel verifier statically analyzes it: it must provably terminate, every memory access must be bounds-checked, and it may only call the helper functions allowed for its program type. If it passes, the JIT compiles it to native instructions, and it's attached to a hook — a NIC's XDP hook, an interface's tc hook, a cgroup socket hook, a tracepoint. From then on it runs synchronously on every event at that hook. Programs keep no state between runs; persistent state lives in BPF maps, which both other programs and user space can read and write. That's how an agent like Cilium controls the datapath: it loads programs once and then mostly updates maps.
+
+</Fragment>
+
+重點是 **verifier → JIT → hook → maps** 這條鏈，以及「程式沒有狀態，狀態在 maps」。追問常是 verifier 的限制如何影響程式設計（tail calls、拆程式）。
+
+**Visual:** [eBPF execution model](#ebpf-execution-model)
+
+**Follow-ups:** Verifier 為什麼能讓 eBPF 比 kernel module 安全？· 什麼是 tail call，為什麼需要？· Agent 重啟時 eBPF 程式會怎樣？
+
+**Common mistakes:** 說 eBPF 在 user space 執行；說 eBPF 程式可以呼叫任意 kernel 函式；忽略 maps 的角色。
+
+**Sources:** `sources/cilium/Documentation/overview/component-overview.rst`（eBPF、verifier、JIT）· `network/ebpf/intro.rst` · Linux kernel BPF documentation（未鏡像）
+
+</Question>
+
+<Question id="ebpf-002">
+<Fragment slot="answer">
+
+XDP runs in the NIC driver at the earliest point on receive, before the kernel allocates a socket buffer. It's the fastest hook but sees little metadata and only handles ingress, so it's used for prefiltering, DDoS protection and accelerating NodePort or LoadBalancer traffic. tc hooks run on an interface's ingress and egress after initial stack processing, with full packet metadata. That's where Cilium does most of its work — policy, Service load balancing, redirects. On a Pod, Cilium attaches to the host side of the veth, so traffic leaving the Pod is ingress there. Socket hooks run on syscalls like connect and sendmsg, before a packet even exists. Cilium uses them for socket-level load balancing: it rewrites a Service address to a backend when the socket connects, so no per-packet NAT is needed.
+
+</Fragment>
+
+用「**越早越快但資訊越少**」串起三種 hook。加分：說出 Pod 出去的流量在 host 端 veth 是 **ingress**。
+
+**Visual:** [Kernel hooks diagram](#kernel-hooks-used-for-networking)
+
+**Follow-ups:** 為什麼 policy 不放在 XDP？· Socket-LB 下 tcpdump 為什麼看不到 ClusterIP？· sock_ops / sk_msg 的用途？
+
+**Common mistakes:** 說 XDP 能處理 egress；把 tc 和 iptables 混為一談。
+
+**Sources:** `sources/cilium/Documentation/network/ebpf/intro.rst` · `network/kubernetes/kubeproxy-free.rst`（Socket LoadBalancer Bypass）
+
+</Question>
+
+<Question id="ebpf-003">
+<Fragment slot="answer">
+
+The agent runs on every node. It watches the Kubernetes API for Pods, Services, EndpointSlices and policies, allocates or resolves security identities, compiles and loads the eBPF programs, and keeps the BPF maps up to date. It also embeds the Hubble server and the DNS proxy. The CNI plugin is called by the container runtime when a Pod is created and asks the local agent to set up the endpoint. The operator runs once per cluster for cluster-wide work such as IPAM in some modes and garbage collection of identities. The key point is that none of them sits on the packet path: forwarding, load balancing and policy happen in the kernel. If the agent restarts, existing connections keep working because programs and maps stay in the kernel, but new Pods can't get networking and changes aren't applied until it's back. If the operator is down, forwarding continues, but new IP allocation may stall.
+
+</Fragment>
+
+答題框架：**誰在封包路徑上？只有 kernel。** 然後分別說 agent / operator 掛掉的影響。
+
+**Visual:** [Architecture](#architecture)
+
+**Follow-ups:** Agent 是怎麼知道新 Pod 的？（CNI 呼叫 + API watch）· Identity 存在哪裡？· Hubble relay 掛掉會影響流量嗎？
+
+**Common mistakes:** 說 operator 在轉送路徑上；說 agent 掛掉時所有流量中斷。
+
+**Sources:** `sources/cilium/Documentation/overview/component-overview.rst`
+
+</Question>
+
+<Question id="ebpf-004">
+<Fragment slot="answer">
+
+Cilium has two layers. Socket-LB uses cgroup hooks on connect, sendmsg and recvmsg: when an application connects to a Service IP, Cilium picks a backend and connects the socket directly to it. The application thinks it's talking to the Service, but every packet already carries the backend address, so there's no per-packet DNAT and no kernel conntrack entry. Traffic that can't use the socket hook — like traffic arriving from outside the node — is load-balanced per packet by tc programs using Cilium's own BPF conntrack. With kubeProxyReplacement set to true, Cilium implements every Service type, including NodePort, LoadBalancer and traffic policies, so kube-proxy isn't needed. It also adds DSR, which preserves the client IP, and Maglev hashing for external traffic. Trade-offs: kernel requirements, map sizing, and debugging tools that differ from iptables.
+
+</Fragment>
+
+關鍵句：**「socket 已經直接連到 backend，所以不需要 NAT」**。追問一定會問「backend 被刪掉時那條 socket 怎麼辦」。
+
+**Visual:** [eBPF Service load balancing](#ebpf-service-load-balancing-and-kube-proxy-replacement)
+
+**Follow-ups:** Backend 被刪除時 socket-LB 的連線怎麼處理？（agent 強制終止 socket）· DSR 與 SNAT 的差別？· 為什麼 Maglev 只用在南北向流量？
+
+**Common mistakes:** 說 Cilium 只是把 iptables 規則換成 eBPF 規則（忽略 socket-LB）；說 kube-proxy replacement 預設開啟（Helm 預設 `false`）。
+
+**Sources:** `sources/cilium/Documentation/network/kubernetes/kubeproxy-free.rst`（socket-LB、DSR、Maglev、Limitations）
+
+</Question>
+
+<Question id="ebpf-005">
+<Fragment slot="answer">
+
+IP-based policy means every node hosting a backend Pod must hold the list of allowed client IPs. Each time a frontend Pod starts or stops, every one of those nodes has to be updated, and the new Pod's traffic can be dropped until they are. Cilium separates security from addressing. It maps a Pod's security-relevant labels, including namespace, to a numeric identity shared by all Pods with the same labels. Each node keeps an IP-to-identity cache, and policies are compiled into per-endpoint maps of allowed identity, port and protocol. In tunnel mode the source identity rides in the encapsulation header; otherwise the receiver looks it up by source IP. So when the hundredth frontend Pod starts, it gets the existing identity and only the IP cache changes — no backend node's policy map changes. The risk is putting high-cardinality labels into identities, which causes identity explosion.
+
+</Fragment>
+
+用「第 100 個 Pod 啟動時要改什麼」來對比 IP-based 與 identity-based，是最清楚的說法。
+
+**Visual:** [Identity-based network policy](#identity-based-network-policy)
+
+**Follow-ups:** Reserved identities 是什麼？· 叢集外的 IP 怎麼表示？（`world`、CIDR identities）· Identity 爆量的成因與預防？
+
+**Common mistakes:** 說每個 Pod 一個 identity；說 identity 取代了 IP 路由。
+
+**Sources:** `sources/cilium/Documentation/security/network/identity.rst` · `security/network/policyenforcement.rst` · `network/concepts/routing.rst`（Identity context）· `bpf/lib/identity.h`
+
+</Question>
+
+<Question id="ebpf-006">
+<Fragment slot="answer">
+
+BPF maps are fixed-size kernel data structures created when the agent starts, and inserting beyond the limit fails. In Cilium, the connection tracking table, NAT table, IP cache, Service frontend and backend maps, and per-endpoint policy maps are all bounded. When the conntrack or NAT map fills, new connections are dropped with a map-insertion drop reason while established flows keep working, so the symptom is intermittent new-connection failures, often concentrated on small-memory nodes, because large maps can be sized as a ratio of node memory. A full Service map stops Service updates from reconciling. You find it with the map pressure metric, Hubble or cilium-dbg monitor drop reasons, and by counting entries against the limit. Fixes are raising the limits or ratio and lowering connection churn, but resizing the Service map after install disrupts connections, so you size it up front.
+
+</Fragment>
+
+這題考「eBPF 不是無限的」。強調 **只有新連線失敗**、**集中在小 node**、**Service map 調整會中斷** 三點。
+
+**Visual:** [BPF maps table](#bpf-maps)
+
+**Follow-ups:** Cilium CT 與 kernel conntrack 的關係？· 如何估算 Service LB map 大小？· Policy map 為什麼是 per endpoint？
+
+**Common mistakes:** 以為改用 Cilium 就沒有 conntrack 上限問題；以為 map 會自動擴容。
+
+**Sources:** `sources/cilium/Documentation/network/ebpf/maps.rst`
+
+</Question>
+
+<Question id="ebpf-007">
+<Fragment slot="answer">
+
+First I confirm whether Cilium dropped the packet at all with Hubble, filtering by Pod and verdict DROPPED. If there's a drop, the drop reason tells me where to go. Policy denied means I compare the source and destination identities and find which policy selects the destination and whether it allows that identity and port. A conntrack or NAT map insertion failure means map pressure, so I check the map pressure metric and entry counts per node. No service, or stale or unroutable addresses, point to Service map or IP cache state. If Hubble shows nothing, the packet probably never reached Cilium or was dropped outside it — a cloud security group, MTU, or the underlay — so I fall back to segment-by-segment checks with tcpdump on the veth and the node interface. Throughout, cilium-dbg status tells me whether the agent and its controllers are healthy.
+
+</Fragment>
+
+展現「**先確認是不是 Cilium 丟的，再依 drop reason 分流**」。Hubble 沒紀錄不代表沒問題，而是問題在 Cilium 之外。
+
+**Visual:** [Packet drop investigation](#packet-drop-investigation)
+
+**Follow-ups:** Hubble 看不到的 drop 有哪些？· 如何確認某個 Pod 的 identity？· `cilium-dbg monitor` 與 Hubble 的差別？
+
+**Common mistakes:** 一開始就重啟 cilium-agent；只看 Pod logs。
+
+**Sources:** `sources/cilium/Documentation/observability/hubble/hubble-cli.rst` · `bpf/lib/drop_reasons.h` · `network/ebpf/maps.rst`
+
+</Question>
+
+<Question id="ebpf-008">
+<Fragment slot="answer">
+
+Traditional networking routes Services and policy through netfilter: iptables or nftables rules, kernel conntrack for every NATed connection, and IP-based filter rules that change whenever Pods churn. eBPF networking attaches programs at tc, XDP and socket hooks and keeps state in maps. The practical differences: Service lookups are hash-map lookups instead of rule traversal, socket-LB removes per-packet NAT for Pod traffic, policy is keyed on identities so Pod churn mostly updates an IP cache, and observability like Hubble comes from the datapath with identity and drop reasons. The costs are real too: kernel version and config requirements, fixed-size maps you have to size, a different debugging toolset, and the fact that a bug in a datapath program affects every packet on the node. It's not "no iptables" by definition either — some configurations still use it.
+
+</Fragment>
+
+平衡地講：效能與可擴展性的好處，加上 kernel 需求、map 容量、debug 工具三個代價。
+
+**Visual:** [Mental Model table](#mental-model)
+
+**Follow-ups:** 什麼情況下你不會選 eBPF datapath？· nftables 模式的 kube-proxy 縮小了多少差距？· 在 managed Kubernetes 上採用 Cilium 要注意什麼？
+
+**Common mistakes:** 說 eBPF「完全不用 iptables」；只講效能不講代價。
+
+**Sources:** `sources/cilium/Documentation/network/ebpf/intro.rst` · `network/kubernetes/kubeproxy-free.rst` · [Ch.09 kube-proxy modes](/k8s-handbook/chapters/09-service-networking/#nftables-mode)
+
+</Question>
+
+<Question id="ebpf-009">
+<Fragment slot="answer">
+
+Hubble is Cilium's observability layer. A Hubble server embedded in each agent reads flow events from the datapath and exposes them over gRPC and as Prometheus metrics, and Hubble Relay aggregates all nodes for the CLI and UI. Each flow carries the source and destination Pods, namespaces, labels and security identities, the L4 details, the verdict — forwarded or dropped — and the drop reason, plus HTTP, DNS or Kafka details when L7 visibility is on. That makes a timeout explainable: instead of guessing, you see "policy denied, from this identity to that one on port 5432". Its limit is scope — it only sees traffic Cilium handled, so drops in a cloud security group, the underlay network, or iptables outside Cilium don't show up.
+
+</Fragment>
+
+強調 Hubble 的價值是 **identity + verdict + drop reason**，以及它的邊界。
+
+**Visual:** [Hubble](#hubble)
+
+**Follow-ups:** Hubble metrics 的 cardinality 怎麼控制？· L7 visibility 需要什麼？（流量經過 proxy）· Hubble relay 的高可用？
+
+**Common mistakes:** 以為 Hubble 能看到所有網路問題；以為 Hubble 需要 sidecar。
+
+**Sources:** `sources/cilium/Documentation/overview/component-overview.rst` · `observability/hubble/hubble-cli.rst`
+
+</Question>
+
+<Question id="ebpf-010">
+<Fragment slot="answer">
+
+Cluster Mesh connects multiple Cilium clusters into one network: Pod-to-Pod connectivity across clusters with no gateway in the path, cluster-aware policy, and global Services that load-balance across clusters. Each cluster runs clustermesh-apiserver Pods. An embedded etcd stores the local state exposed to remote clusters — rebuilt from kube-apiserver on startup, so it needs no persistent storage — and kvstoremesh pulls the other clusters' state in. Agents then program the datapath from local and remote state the same way. Requirements: every cluster needs a unique name and a cluster ID from 1 to 255, Pod CIDRs can't overlap, and nodes must reach each other. The cluster ID is encoded into identities, which is why changing it means restarting workloads. Security-wise, all meshed clusters form a single trust domain, so a compromised cluster can affect the others.
+
+</Fragment>
+
+結構：**控制平面（clustermesh-apiserver）→ 資料平面（直接轉送）→ 前提（ID、CIDR）→ 信任模型**。
+
+**Visual:** [Cluster Mesh fundamentals](#cluster-mesh-fundamentals)
+
+**Follow-ups:** Global Service 怎麼設定？怎麼偏好本地 backend？（service affinity）· 為什麼 Pod CIDR 不能重疊？· 一個叢集的控制平面掛掉會影響其他叢集嗎？
+
+**Common mistakes:** 說 Cluster Mesh 需要 gateway 轉送；忽略單一信任域的含義。
+
+**Sources:** `sources/cilium/Documentation/network/clustermesh/intro.rst` · `setup.rst` · `global-services.rst`
+
+</Question>
+
+## Common Misconceptions
+
+| 錯誤說法                         | 正確理解                                                                      |
+| -------------------------------- | ----------------------------------------------------------------------------- |
+| eBPF 程式跑在 user space         | 在 kernel 內執行，載入時經 verifier 檢查、JIT 編譯                            |
+| Cilium agent 在封包路徑上        | 封包只經過 kernel 的 eBPF 程式；agent 負責產生程式與更新 maps                 |
+| Cilium 完全不使用 iptables       | 依設定仍可能使用（非 BPF masquerade、chaining 模式等）                        |
+| eBPF 沒有 conntrack 上限         | Cilium 有自己的 BPF CT / NAT maps，容量固定，滿了就丟新連線                   |
+| Socket-LB 會做 DNAT              | 在 `connect()` 時就把 socket 連到 backend，之後的封包不需要 NAT               |
+| kube-proxy replacement 預設開啟  | Helm 預設 `kubeProxyReplacement=false`，只做叢集內 ClusterIP 的 per-packet LB |
+| 每個 Pod 有自己的 identity       | 相同安全 labels 的 Pods 共用 identity；這正是可擴展的原因                     |
+| Hubble 能看到所有封包遺失        | 只看到 Cilium datapath 處理過的流量                                           |
+| Operator 掛掉流量就中斷          | Operator 不在轉送路徑上；影響 IPAM、GC 等叢集層級工作                         |
+| Cluster Mesh 用 gateway 連接叢集 | Pod 流量在 node 間直接轉送；跨叢集狀態透過 clustermesh-apiserver 同步         |
+| 調大 Service LB map 不影響服務   | 建立後調整並重啟 agent 會造成連線中斷                                         |
+
+## References
+
+- Cilium docs（v1.20.5，`sources/cilium/Documentation/`）：`overview/component-overview.rst` · `network/ebpf/intro.rst` · `network/ebpf/maps.rst` · `network/kubernetes/kubeproxy-free.rst` · `network/concepts/routing.rst` · `security/network/identity.rst` · `security/network/policyenforcement.rst` · `security/policy/layer3.rst` · `observability/hubble/hubble-cli.rst` · `network/clustermesh/intro.rst` · `network/clustermesh/setup.rst` · `network/clustermesh/global-services.rst`
+- Cilium source（v1.20.5）：`bpf/bpf_lxc.c` · `bpf/bpf_host.c` · `bpf/lib/identity.h`（identity 與 cluster ID 編碼）· `bpf/lib/drop_reasons.h`（drop reason 碼）
+- Kubernetes：[Virtual IPs and Service Proxies](https://kubernetes.io/docs/reference/networking/virtual-ips/) · [Network Policies](https://kubernetes.io/docs/concepts/services-networking/network-policies/)
+- External（未在本 repo `sources/` 中鏡像）: [Linux kernel BPF documentation](https://docs.kernel.org/bpf/)（verifier、helpers、program types）· [ebpf.io](https://ebpf.io/what-is-ebpf/) · [Maglev paper](https://research.google/pubs/maglev-a-fast-and-reliable-software-network-load-balancer/)

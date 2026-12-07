@@ -1,0 +1,214 @@
+---
+import { simNodes } from '../../data/labs/scheduling';
+const zones = [...new Set(simNodes.map((n) => n.zone))];
+---
+
+<div class="klab kse not-content" aria-label="Scheduling Decision Explorer">
+  <h4>Pod spec</h4>
+  <div class="klab-controls">
+    <label>
+      CPU request <input type="number" name="cpu" value="1" min="0" step="0.5" />
+    </label>
+    <label>
+      Memory request (Gi) <input type="number" name="mem" value="4" min="0" step="1" />
+    </label>
+    <label>
+      <input type="checkbox" name="tolerateGpu" /> toleration <code>nvidia.com/gpu</code>
+    </label>
+  </div>
+  <div class="klab-controls">
+    <label>
+      Required zone
+      <select name="requiredZone">
+        <option value="">（不限）</option>
+        {zones.map((z) => (
+          <option value={z}>{z}</option>
+        ))}
+      </select>
+    </label>
+    <label>
+      Preferred zone
+      <select name="preferredZone">
+        <option value="">（無）</option>
+        {zones.map((z) => (
+          <option value={z}>{z}</option>
+        ))}
+      </select>
+    </label>
+    <label>
+      Topology spread（zone）
+      <select name="spread">
+        <option value="off">關閉</option>
+        <option value="DoNotSchedule">DoNotSchedule</option>
+        <option value="ScheduleAnyway">ScheduleAnyway</option>
+      </select>
+    </label>
+    <label>
+      maxSkew <input type="number" name="maxSkew" value="1" min="1" max="5" step="1" />
+    </label>
+  </div>
+
+  <h4>Nodes</h4>
+  <div class="kd-table-wrap">
+    <table class="kd-table kse-nodes">
+      <thead>
+        <tr>
+          <th scope="col">Node</th>
+          <th scope="col">Zone</th>
+          <th scope="col">Allocatable</th>
+          <th scope="col">已 requested</th>
+          <th scope="col">同 app Pods</th>
+          <th scope="col">Taints</th>
+          <th scope="col">Ready</th>
+          <th scope="col">Cordon</th>
+        </tr>
+      </thead>
+      <tbody>
+        {simNodes.map((n, i) => (
+          <tr>
+            <td>{n.name}</td>
+            <td>{n.zone}</td>
+            <td>
+              {n.cpu} CPU / {n.mem}Gi
+            </td>
+            <td>
+              {n.usedCpu} / {n.usedMem}Gi
+            </td>
+            <td>{n.appPods}</td>
+            <td>{n.taints.length ? n.taints.map((t) => <code>{`${t.key}:${t.effect}`}</code>) : '—'}</td>
+            <td>
+              <input type="checkbox" data-ready={i} checked aria-label={`${n.name} Ready`} />
+            </td>
+            <td>
+              <input type="checkbox" data-cordon={i} aria-label={`${n.name} cordoned`} />
+            </td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  </div>
+  <div class="klab-out" aria-live="polite"></div>
+  <noscript>
+    <p>此互動元件需要 JavaScript。</p>
+  </noscript>
+</div>
+
+<script>
+  import {
+    simNodes,
+    runFilters,
+    runScores,
+    fitErrorMessage,
+    type PodSpec,
+    type NodeState,
+  } from '../../data/labs/scheduling';
+  import { h, p, rich } from '../../scripts/dom';
+
+  for (const root of document.querySelectorAll<HTMLElement>('.kse')) {
+    const out = root.querySelector<HTMLElement>('.klab-out')!;
+    const val = (name: string) => root.querySelector<HTMLInputElement | HTMLSelectElement>(`[name="${name}"]`)!;
+
+    const read = (): { pod: PodSpec; states: NodeState[] } => ({
+      pod: {
+        cpu: Math.max(0, Number(val('cpu').value) || 0),
+        mem: Math.max(0, Number(val('mem').value) || 0),
+        tolerateGpu: (val('tolerateGpu') as HTMLInputElement).checked,
+        requiredZone: val('requiredZone').value,
+        preferredZone: val('preferredZone').value,
+        spread: val('spread').value as PodSpec['spread'],
+        maxSkew: Math.max(1, Number(val('maxSkew').value) || 1),
+      },
+      states: simNodes.map((_, i) => ({
+        ready: root.querySelector<HTMLInputElement>(`[data-ready="${i}"]`)!.checked,
+        cordoned: root.querySelector<HTMLInputElement>(`[data-cordon="${i}"]`)!.checked,
+      })),
+    });
+
+    const render = () => {
+      const { pod, states } = read();
+      const results = runFilters(simNodes, states, pod);
+      const scores = runScores(simNodes, results, pod);
+
+      const filterCards = results.map((r) =>
+        h(
+          'div',
+          { class: `klab-card ${r.plugin ? 'bad' : 'ok'}` },
+          h('strong', null, r.node),
+          p(r.plugin ? `✗ Filter：${r.plugin}` : '✓ Feasible'),
+          p(r.detail, 'klab-note'),
+        ),
+      );
+
+      const scoreTable = scores.length
+        ? h(
+            'div',
+            { class: 'kd-table-wrap' },
+            h(
+              'table',
+              { class: 'kd-table' },
+              h(
+                'thead',
+                null,
+                h(
+                  'tr',
+                  null,
+                  h('th', null, 'Node'),
+                  ...scores[0]!.parts.map((x) => h('th', null, `${x.plugin} ×${x.weight}`)),
+                  h('th', null, '總分'),
+                ),
+              ),
+              h(
+                'tbody',
+                null,
+                ...scores.map((s, k) =>
+                  h(
+                    'tr',
+                    k === 0 ? { class: 'kd-done' } : null,
+                    h('td', null, k === 0 ? `${s.node} ←` : s.node),
+                    ...s.parts.map((x) => h('td', null, String(Math.round(x.raw)))),
+                    h('td', null, String(Math.round(s.total))),
+                  ),
+                ),
+              ),
+            ),
+          )
+        : null;
+
+      const verdict = scores.length
+        ? p(
+            `結果：bind 到 **${scores[0]!.node}**（\`POST pods/binding\`）。同分時真實 scheduler 會在最高分的 nodes 中隨機挑一個。`,
+          )
+        : h(
+            'div',
+            null,
+            p(
+              '結果：沒有 feasible node，Pod 維持 `Pending`。Scheduler 會嘗試 preemption，並產生這樣的 event（模擬）：',
+            ),
+            h(
+              'pre',
+              null,
+              h('code', null, `Warning  FailedScheduling  default-scheduler  ${fitErrorMessage(results)} …`),
+            ),
+          );
+
+      out.replaceChildren(
+        h('h4', null, 'Filter（每個 node 在第一個失敗的 plugin 停止）'),
+        h('div', { class: 'klab-grid' }, ...filterCards),
+        h('h4', null, 'Score（只對 feasible nodes）'),
+        scoreTable ?? p('—'),
+        verdict,
+        h(
+          'p',
+          { class: 'klab-note' },
+          ...rich(
+            'Filter 順序與錯誤訊息依 v1.37.3 預設 profile；分數公式是簡化版本，權重沿用預設值，但不是真實 scheduler 的精確計算。省略了 InterPodAffinity、ImageLocality、volumes 與 ports。',
+          ),
+        ),
+      );
+    };
+
+    root.addEventListener('input', render);
+    root.addEventListener('change', render);
+    render();
+  }
+</script>

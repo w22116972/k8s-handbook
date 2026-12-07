@@ -1,0 +1,92 @@
+---
+import { failureComponents } from '../../data/labs/failures';
+---
+
+<div class="klab kfs not-content" aria-label="Control Plane Failure Simulator">
+  <div class="klab-controls" role="group" aria-label="Failed component">
+    {failureComponents.map((c, i) => (
+      <button type="button" data-comp={c.id} aria-pressed={i === 0 ? 'true' : 'false'} class={`klab-tier-${c.tier}`}>
+        {c.label}
+      </button>
+    ))}
+  </div>
+  <div class="klab-controls" role="group" aria-label="Failure scope">
+    <button type="button" data-scope="partial" aria-pressed="true">
+      單一 replica / 單一 node
+    </button>
+    <button type="button" data-scope="total" aria-pressed="false">
+      完全不可用
+    </button>
+  </div>
+  <div class="klab-out" aria-live="polite"></div>
+  <noscript>
+    <p>此互動元件需要 JavaScript。</p>
+  </noscript>
+</div>
+
+<script>
+  import { failureComponents, type FailureMode } from '../../data/labs/failures';
+  import { h, p, ul, rich, link } from '../../scripts/dom';
+
+  for (const root of document.querySelectorAll<HTMLElement>('.kfs')) {
+    let comp = failureComponents[0]!.id;
+    let scope: 'partial' | 'total' = 'partial';
+    const out = root.querySelector<HTMLElement>('.klab-out')!;
+
+    const card = (title: string, a: FailureMode['api']) =>
+      h('div', { class: `klab-card ${a.level}` }, h('strong', null, title), p(a.text));
+
+    const render = () => {
+      const c = failureComponents.find((x) => x.id === comp)!;
+      const m = c[scope];
+      root.querySelectorAll<HTMLButtonElement>('[data-comp]').forEach((b) => {
+        b.setAttribute('aria-pressed', String(b.dataset.comp === comp));
+      });
+      root.querySelectorAll<HTMLButtonElement>('[data-scope]').forEach((b) => {
+        b.setAttribute('aria-pressed', String(b.dataset.scope === scope));
+      });
+      out.replaceChildren(
+        h('h4', null, `${c.label} · ${m.label}`),
+        h(
+          'dl',
+          { class: 'klab-kv' },
+          h('dt', null, '受影響'),
+          h('dd', null, ...rich(m.affected.join('、'))),
+          h('dt', null, '既有 workloads'),
+          h('dd', null, ...rich(m.existing)),
+          h('dt', null, '新 workloads'),
+          h('dd', null, ...rich(m.newWork)),
+        ),
+        h(
+          'div',
+          { class: 'klab-grid' },
+          card('API 可用性', m.api),
+          card('排程', m.scheduling),
+          card('Reconciliation', m.reconcile),
+        ),
+        h('h4', null, '預期症狀'),
+        ul(m.symptoms),
+        h('h4', null, '診斷方式'),
+        ul(m.diagnosis),
+        h('h4', null, '復原考量'),
+        ul(m.recovery),
+        h(
+          'p',
+          { class: 'klab-note' },
+          '延伸閱讀：',
+          ...c.links.flatMap((l, i) => [i ? ' · ' : '', link(l.label, l.href)]),
+        ),
+      );
+    };
+
+    root.addEventListener('click', (e) => {
+      const b = (e.target as HTMLElement).closest<HTMLButtonElement>('button');
+      if (!b) return;
+      if (b.dataset.comp) comp = b.dataset.comp;
+      else if (b.dataset.scope === 'partial' || b.dataset.scope === 'total') scope = b.dataset.scope;
+      else return;
+      render();
+    });
+    render();
+  }
+</script>

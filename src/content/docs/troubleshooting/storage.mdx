@@ -1,0 +1,389 @@
+---
+title: 情境題 · Storage
+description: Four storage incident scenarios — PVC Pending, volume attachment failure after a node failure, slow volume mounts from fsGroup ownership changes, and storage I/O latency — with simulated evidence and progressive reveal.
+sidebar:
+  order: 5
+  label: Storage
+---
+
+Kubernetes 的 volume 要經過**四個由不同元件負責的步驟**才能被容器使用，每一步卡住的症狀都不同：
+
+| 步驟               | 負責元件                                                             | 卡住時的症狀                                  |
+| ------------------ | -------------------------------------------------------------------- | --------------------------------------------- |
+| 1 Provision / Bind | PV controller（kube-controller-manager）+ CSI external-provisioner   | PVC `Pending`                                 |
+| 2 Attach           | attach-detach controller + CSI external-attacher（VolumeAttachment） | Pod `ContainerCreating`，`FailedAttachVolume` |
+| 3 Mount            | kubelet volume manager + CSI node plugin（NodeStage / NodePublish）  | Pod `ContainerCreating`，`FailedMount`        |
+| 4 I/O              | 底層儲存系統                                                         | Pod Running，但延遲高                         |
+
+所有證據都是**模擬（simulated）**。背景知識見 [Ch.11 CSI architecture](/k8s-handbook/chapters/11-storage/#csi-architecture)、[Ch.04 PVC topology](/k8s-handbook/chapters/04-scheduler/#pvc-topology)、[Ch.06 Volume management](/k8s-handbook/chapters/06-kubelet/#volume-management)。
+
+```mermaid
+sequenceDiagram
+  accTitle: Volume lifecycle and where each scenario fails
+  accDescr: The PV controller and the CSI external provisioner create and bind a volume for a PVC, which fails as PVC Pending. After scheduling, the attach-detach controller creates a VolumeAttachment and the CSI attacher attaches the disk to the node, which fails as volume attachment failure. The kubelet then asks the CSI node plugin to stage and publish the volume into the Pod, which fails as volume mount failure. Finally the container does I/O against the storage backend, which can show storage I/O latency.
+  participant PV as PV controller + provisioner
+  participant AD as attach-detach + attacher
+  participant K as kubelet
+  participant N as CSI node plugin
+  participant S as storage backend
+  PV->>S: CreateVolume (gRPC to CSI controller)
+  Note over PV: PVC Pending if this fails
+  AD->>S: ControllerPublishVolume (attach to node)
+  Note over AD: FailedAttachVolume, waiting for detach
+  K->>N: NodeStageVolume, NodePublishVolume
+  Note over K,N: FailedMount, fsGroup chown
+  K-->>S: container I/O
+  Note over S: Storage I/O latency
+```
+
+Kubernetes 只協調 volume 的**生命週期**（建立、掛載、卸載）；I/O 路徑上沒有任何 Kubernetes 元件。所以前三個步驟的證據在 Kubernetes 的 event 與物件中，第四個步驟的證據在 node 與儲存系統上。
+
+## PVC Pending
+
+**症狀：** 一個新的 StatefulSet 的第一個 Pod 卡在 `Pending`，它的 PVC 也是 `Pending`。同一個 StorageClass 昨天還能正常建立 volume。
+
+**相關架構：** StorageClass 的 `volumeBindingMode` 決定什麼時候 provision：`Immediate` 在 PVC 建立時就 provision；`WaitForFirstConsumer` 等到使用它的 Pod 被排程後，依 Pod 所在的 node（zone）provision。CSI 的 external-provisioner sidecar watch PVC，呼叫 CSI controller 的 `CreateVolume`，並在 PVC 上記錄 `Provisioning`、`ProvisioningFailed` 等 event。見 [Ch.11 Volume topology and WaitForFirstConsumer](/k8s-handbook/chapters/11-storage/#volume-topology-and-waitforfirstconsumer)。
+
+<details class="k-reveal">
+<summary>提示：初步調查策略</summary>
+
+- PVC `Pending` **不一定是錯誤**：`WaitForFirstConsumer` 下，Pod 排程前 PVC 本來就是 Pending，event 是 `waiting for first consumer to be created before binding`。
+- 讀 **PVC 的 event**：它會告訴你 provisioning 進行到哪一步。
+- 如果 event 說在等 external provisioner，就去看 **CSI controller Pod** 的 provisioner sidecar log。
+- 「昨天正常、今天失敗」：問雲端權限、quota、CSI driver 版本有沒有改。
+
+</details>
+
+<details class="k-reveal">
+<summary>假設與區分證據</summary>
+
+| 假設                              | 區分證據                                                                                                                                 |
+| --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `WaitForFirstConsumer` 的正常等待 | PVC event 是 `waiting for first consumer`；Pod 本身因為別的原因 Pending（看 Pod 的 `FailedScheduling`）                                  |
+| 沒有 StorageClass / 沒有預設      | PVC 的 `storageClassName` 為空且 cluster 沒有預設；event 是 `no persistent volumes available for this claim and no storage class is set` |
+| CSI provisioner 失敗              | PVC event 有 `ProvisioningFailed`，訊息帶有後端錯誤（權限、quota、參數）                                                                 |
+| CSI controller 沒有在跑           | Event 只有 `Waiting for a volume to be created either by the external provisioner ...`，沒有 `Provisioning`                              |
+| Volume topology 衝突              | PVC 已綁定，但 Pod 的 `FailedScheduling` 是 `didn't match PersistentVolume's node affinity`                                              |
+
+</details>
+
+<details class="k-reveal">
+<summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
+
+```text title="模擬 (simulated)"
+$ kubectl describe pvc -n db data-pg-0 | sed -n '/Events/,$p'
+Events:
+  Type     Reason                Message
+  Normal   WaitForFirstConsumer  waiting for first consumer to be created before binding
+  Normal   ExternalProvisioning  Waiting for a volume to be created either by the external provisioner 'ebs.csi.aws.com' or manually by the system administrator. If volume creation is delayed, please verify that the provisioner is running and correctly registered.
+  Normal   Provisioning          External provisioner is provisioning volume for claim "db/data-pg-0"
+  Warning  ProvisioningFailed    failed to provision volume with StorageClass "gp3-encrypted": rpc error: code = Internal desc = Could not create volume "pvc-4b1e...": UnauthorizedOperation: not authorized to perform kms:GenerateDataKeyWithoutPlaintext
+
+$ kubectl get sc gp3-encrypted -o jsonpath='{.parameters}{"\n"}'
+{"encrypted":"true","kmsKeyId":"arn:...:key/7c1d...","type":"gp3"}
+# 昨天 security 團隊輪替了 KMS key policy，移除了 CSI controller 角色的權限
+```
+
+</details>
+
+<details class="k-reveal">
+<summary>根因</summary>
+
+這個 StorageClass 使用指定的 KMS key 加密 volume。Security 團隊更新 key policy 時移除了 CSI controller 所用 IAM 角色的權限。Pod 被排程後（`WaitForFirstConsumer` 的等待結束），external-provisioner 呼叫 `CreateVolume`，雲端 API 拒絕，PVC 留在 Pending，Pod 也因為 volume 尚未綁定而無法繼續。
+
+event 中的錯誤字串直接來自雲端 API，所以「讀完整的 event」就足以定位。
+
+</details>
+
+<details class="k-reveal">
+<summary>緩解 · 恢復驗證 · 預防</summary>
+
+**緩解：**
+
+1. 恢復 CSI controller 角色對該 KMS key 的必要權限。
+2. external-provisioner 會自動以 backoff 重試，不需要刪除 PVC。
+
+**恢復驗證：**
+
+- PVC `Bound`，對應的 PV 存在且 `spec.nodeAffinity` 指向 Pod 所在的 zone。
+- Pod 進入 `ContainerCreating` 並完成 attach 與 mount，最後 Running。
+
+**預防：**
+
+- 雲端權限變更（IAM、KMS policy）要列出依賴它的元件；在 staging 先驗證。
+- 告警：`ProvisioningFailed` event、PVC Pending 超過 N 分鐘（排除 `WaitForFirstConsumer` 的正常等待）。
+- 定期執行「建立 PVC → 掛載 → 刪除」的合成測試。
+
+</details>
+
+<details class="k-reveal">
+<summary>面試追問</summary>
+
+- **為什麼 zonal 儲存要用 `WaitForFirstConsumer`？** `Immediate` 可能在 Pod 無法使用的 zone 建立 volume（例如 Pod 有 zone affinity 或該 zone 沒有容量），之後 Pod 永遠排不上去；`WaitForFirstConsumer` 讓 scheduler 先選 node，再在那個 zone provision。
+- **PVC 綁定後可以換 zone 嗎？** 不行。PV 的 `nodeAffinity` 會限制之後所有使用它的 Pod 只能排到那個 zone；這也是 StatefulSet 在 zone 故障時無法自動移到其他 zone 的原因。
+- **StatefulSet 刪除後 PVC 會被刪嗎？** 預設不會（`persistentVolumeClaimRetentionPolicy` 預設 Retain），避免資料遺失。
+
+</details>
+
+## Volume attachment failure
+
+**症狀：** 一台 node 突然斷線。上面的 `reports` 服務（Deployment，1 個 replica，使用 RWO 的雲端 block volume）在約 5 分鐘後被重建到另一台 node，但新 Pod 卡在 `ContainerCreating` 又超過 6 分鐘，服務總共中斷了 11 分鐘以上。
+
+**相關架構：** RWO block volume 同時只能 attach 到一台 node。Attach 由 kube-controller-manager 的 attach-detach controller 決定，透過 VolumeAttachment 物件交給 CSI external-attacher 執行。Node 失聯時，kubelet 無法確認 unmount，controller 不會立即 detach；**當 Pod 刪除超過 6 分鐘仍未完成、且 node 在那個時刻不健康時，controller 會強制 detach**（可用 `disable-force-detach-on-timeout` 停用）。
+
+<details class="k-reveal">
+<summary>提示：初步調查策略</summary>
+
+- 把時間軸拆開：node 失聯 → `NotReady`（50 秒）→ Pod 驅逐（預設 300 秒）→ 新 Pod 排程 → attach。每一段各花了多少時間？
+- 讀新 Pod 的 event：`FailedAttachVolume` 且訊息以 `Waiting for detach` 開頭（v1.37；舊版本是 `Multi-Attach error`），代表 volume 還 attach 在舊 node 上。
+- 看 VolumeAttachment 物件：volume 現在 attach 到哪一台 node？
+- 確認 workload 類型：Deployment 和 StatefulSet 在這個情境下的行為不同。
+
+</details>
+
+<details class="k-reveal">
+<summary>假設與區分證據</summary>
+
+| 假設                                 | 區分證據                                                                                                     |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------ |
+| Volume 仍 attach 在故障 node 上      | 新 Pod event 有 `FailedAttachVolume`：`Waiting for detach`；VolumeAttachment 指向舊 node 且 `attached: true` |
+| CSI attacher 或 controller 異常      | VolumeAttachment 已指向新 node 但 `attached: false`，帶有 attach error；external-attacher log 有錯           |
+| 雲端每台 instance 的 volume 數量上限 | 新 node 已達可 attach 的 volume 上限；錯誤來自雲端 API                                                       |
+| Volume 與新 node 不同 zone           | 新 Pod 的 `FailedScheduling` 是 PV node affinity 不符（根本不會走到 attach）                                 |
+
+</details>
+
+<details class="k-reveal">
+<summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
+
+```text title="模擬 (simulated) — 時間軸"
+10:00:00  node-14 斷線（instance 狀態 impaired）
+10:00:52  node-14 Ready=Unknown，加上 unreachable taint
+10:05:52  reports-6d8f-old 被驅逐（toleration 300s 到期），進入 Terminating（kubelet 不可達，無法完成）
+10:05:53  ReplicaSet 建立 reports-6d8f-new，排程到 node-21
+10:05:55  reports-6d8f-new: Warning FailedAttachVolume  Waiting for detach for volume "pvc-91c2..." Volume is already exclusively attached to one node, waiting on detach before it can be attached to another node
+10:11:53  attach-detach controller 強制 detach（Pod 刪除已超過 6 分鐘，node 仍不健康）
+10:12:20  volume attach 到 node-21，mount 完成
+10:12:31  reports-6d8f-new Running
+```
+
+```text title="模擬 (simulated) — 10:08 時的 VolumeAttachment"
+$ kubectl get volumeattachment -o custom-columns=PV:.spec.source.persistentVolumeName,NODE:.spec.nodeName,ATTACHED:.status.attached | grep pvc-91c2
+pvc-91c2...   node-14   true
+```
+
+</details>
+
+<details class="k-reveal">
+<summary>根因</summary>
+
+這不是元件故障，而是**預設安全機制疊加的結果**：
+
+1. 300 秒的 unreachable toleration 讓 Pod 在 node 失聯 5 分鐘後才被驅逐。
+2. 舊 Pod 因為 kubelet 不可達而無法完成刪除；volume 仍 attach 在舊 node 上。Controller 不知道舊 node 是否還在寫入，所以不會立刻 detach。
+3. Pod 刪除超過 6 分鐘後，controller 才在 node 仍不健康的情況下強制 detach。
+
+這些延遲是為了避免兩台 node 同時寫入同一個 block volume 造成資料損毀。用 Deployment + RWO volume 跑單一 replica 的服務，就會承受這整段延遲。
+
+</details>
+
+<details class="k-reveal">
+<summary>緩解 · 恢復驗證 · 預防</summary>
+
+**緩解（事故中）：**
+
+1. 若**確認**舊 node 已經關機（從雲端 console 確認，不是猜測），對它加上 `node.kubernetes.io/out-of-service` taint：Pod 會被強制刪除，volume 立即 detach。
+2. 不要在無法確認舊 node 狀態時手動刪除 VolumeAttachment 或強制刪除 Pod，這正是安全機制要防止的情況。
+
+**恢復驗證：**
+
+- VolumeAttachment 指向新 node 且 `attached: true`；Pod Running 且資料完整。
+- 確認舊 node 回來時不會再掛載該 volume（它的 Pod 已被刪除）。
+
+**預防：**
+
+- 需要高可用的服務不要依賴單一 RWO volume：使用應用層複製（多 replica 各自有 volume）或共享儲存（RWX）。
+- 依服務的 RTO 調整 Pod 的 `tolerationSeconds`（縮短驅逐時間），理解它的代價：短暫的網路抖動也會觸發搬移。
+- 自動化 out-of-service 流程：只有在 node 被確認關機後才套用。
+
+</details>
+
+<details class="k-reveal">
+<summary>面試追問</summary>
+
+- **如果是 StatefulSet，會怎樣？** 更慢：StatefulSet 保證同一個序號的 Pod 最多只有一個，舊 Pod 沒有被確認刪除前，不會建立新的 Pod，所以會一直等下去，直到 node 回來或使用 out-of-service taint。
+- **強制 detach 有什麼風險？** 如果舊 node 其實還活著並在寫入，強制 detach 違反 CSI 規範的順序，可能造成資料損毀。這也是為什麼它可以被停用，改用 non-graceful node shutdown 流程。
+- **為什麼 Deployment 不等舊 Pod 刪除完成就建立新 Pod？** ReplicaSet 把正在終止的 Pod 視為非 active，立即補一個新的；這對無狀態服務是正確的，對 RWO volume 卻會造成 Multi-Attach。
+- **VolumeAttachment 物件的作用？** 它是 attach-detach controller（決定要 attach）與 CSI external-attacher（實際執行）之間的契約，也是查看 volume 目前 attach 在哪台 node 的權威來源。
+
+</details>
+
+## Volume mount failure
+
+**症狀：** 資料分析團隊為 `notebook` Pod 加上 `securityContext.fsGroup` 後，Pod 每次重建都卡在 `ContainerCreating` 15 到 25 分鐘。Volume 的 attach 很快就完成了。
+
+**相關架構：** Attach 完成後，kubelet 呼叫 CSI node plugin 的 `NodeStageVolume`（格式化、掛載到 node 的全域路徑）與 `NodePublishVolume`（bind mount 到 Pod 目錄）。若 Pod 設定了 `fsGroup` 且 volume 類型支援，kubelet 會在容器啟動前**遞迴修改 volume 中所有檔案的 group 與權限**。`fsGroupChangePolicy: OnRootMismatch` 只在根目錄的擁有者或權限不符時才遞迴修改。
+
+<details class="k-reveal">
+<summary>提示：初步調查策略</summary>
+
+- 先確認卡在哪一步：attach 完成了嗎（VolumeAttachment `attached: true`）？`FailedMount` event 的內容是什麼？
+- 時間和**檔案數量**成正比，而不是和容量成正比：遞迴操作的特徵。
+- 什麼改變了？`fsGroup`。
+- 在 node 上看 kubelet 在做什麼（kubelet log、node 上的 I/O）。
+
+</details>
+
+<details class="k-reveal">
+<summary>假設與區分證據</summary>
+
+| 假設                                   | 區分證據                                                                                     |
+| -------------------------------------- | -------------------------------------------------------------------------------------------- |
+| fsGroup 遞迴修改擁有者                 | 啟動時間與 volume 中的檔案數量成正比；剛加入 `fsGroup`；node 上 kubelet 的 metadata I/O 很高 |
+| 引用的 ConfigMap / Secret 不存在       | `FailedMount` event：`configmap "x" not found`；與 PVC 無關                                  |
+| CSI node plugin 沒有在這台 node 上執行 | `FailedMount` event 提到 driver 未註冊；該 node 上沒有 CSI node DaemonSet Pod                |
+| 檔案系統錯誤或 fsType 不符             | `MountVolume.MountDevice failed`，訊息來自 mount（例如 wrong fs type、bad superblock）       |
+| 前一個 Pod 尚未在舊 node 上 unmount    | Attach 本身失敗或等待 → 見 [Volume attachment failure](#volume-attachment-failure)           |
+
+</details>
+
+<details class="k-reveal">
+<summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
+
+```text title="模擬 (simulated)"
+$ kubectl get pod -n analytics notebook-0 -o jsonpath='{.spec.securityContext}{"\n"}'
+{"fsGroup":2000,"runAsUser":1000}
+
+$ kubectl describe pod -n analytics notebook-0 | sed -n '/Events/,$p'
+  Normal   SuccessfulAttachVolume  attachdetach-controller  AttachVolume.Attach succeeded for volume "pvc-a7e3..."
+  Warning  FailedMount             kubelet  Unable to attach or mount volumes: unmounted volumes=[data], unattached volumes=[], failed to process volumes=[]: timed out waiting for the condition
+  Warning  FailedMount             kubelet  Unable to attach or mount volumes: unmounted volumes=[data], unattached volumes=[], failed to process volumes=[]: timed out waiting for the condition
+  Normal   Started                 kubelet  Started container notebook          # 21 分鐘後
+
+node-09$ find /var/lib/kubelet/pods/<uid>/volumes/kubernetes.io~csi/pvc-a7e3.../mount -xdev | wc -l
+11840221
+```
+
+</details>
+
+<details class="k-reveal">
+<summary>根因</summary>
+
+這個 volume 存放了約 1200 萬個小檔案（資料集的切片）。加入 `fsGroup` 後，kubelet 在每次掛載時都遞迴修改所有檔案的 group 與權限（預設的 `fsGroupChangePolicy` 是 `Always`）。這個操作每次 Pod 重建都會重做，需要 15 到 25 分鐘，期間 kubelet 回報 mount 逾時並重試，容器無法啟動。
+
+`timed out waiting for the condition` 是 kubelet 等待 volume 就緒逾時的通用訊息，它說明的是「還沒好」，不是根因。
+
+</details>
+
+<details class="k-reveal">
+<summary>緩解 · 恢復驗證 · 預防</summary>
+
+**緩解：**
+
+1. 設定 `fsGroupChangePolicy: OnRootMismatch`：擁有者已經正確時跳過遞迴修改。第一次仍需完整修改一次，之後的重建會很快。
+2. 若 CSI driver 支援，讓 driver 在掛載時處理 fsGroup（例如透過掛載選項），避免 kubelet 的遞迴操作。
+3. 或不要使用 `fsGroup`，在建立資料時就以正確的 UID/GID 寫入。
+
+**恢復驗證：**
+
+- Pod 重建時間回到秒級；event 中不再有 `FailedMount`。
+- 容器內的程序能以預期的 group 讀寫 volume。
+
+**預防：**
+
+- 大型 volume 的 Pod 範本預設 `fsGroupChangePolicy: OnRootMismatch`。
+- 告警：Pod 在 `ContainerCreating` 超過 N 分鐘；依 event 原因分組。
+
+</details>
+
+<details class="k-reveal">
+<summary>面試追問</summary>
+
+- **`NodeStageVolume` 和 `NodePublishVolume` 為什麼分兩步？** Stage 對每台 node 的每個 volume 只做一次（格式化、掛載到全域路徑）；publish 對每個 Pod 做一次（bind mount 到 Pod 目錄），讓同一 node 上的多個 Pod 能共用一個已 stage 的 volume。
+- **為什麼 Secret / ConfigMap volume 也會出現 `FailedMount`？** 它們也由 kubelet 的 volume manager 掛載；引用的物件不存在時一樣失敗，但與 CSI 無關。
+- **`subPath` 有什麼要注意的？** 使用 `subPath` 掛載的 ConfigMap / Secret 不會隨物件更新而更新。
+
+</details>
+
+## Storage I/O latency
+
+**症狀：** 跑在 Kubernetes 上的 PostgreSQL（StatefulSet，雲端 block volume）每天下午查詢 p99 延遲從 5ms 升到 400ms，持續約一小時。CPU 與記憶體都正常，Pod 沒有重啟。
+
+**相關架構：** Volume 的效能（IOPS、throughput、延遲）由底層儲存與 provisioning 時的參數決定，例如 StorageClass 的 `parameters` 中的 IOPS 與 throughput。Kubernetes 不在 I/O 路徑上；`kubelet_volume_stats_*` metric 只提供容量與 inode，**不提供延遲**。v1.34 起 VolumeAttributesClass GA，可以在不重建 volume 的情況下修改 CSI driver 支援的效能參數。
+
+<details class="k-reveal">
+<summary>提示：初步調查策略</summary>
+
+- I/O 延遲的證據在 **node 上**（`iostat`）與**儲存系統**（雲端的 volume metric），不在 Kubernetes 物件中。
+- 比較實際 IOPS / throughput 與 volume 的**佈建上限**：碰到上限時延遲會急遽上升。
+- 週期性 = 找排程：備份、vacuum、批次報表、compaction。
+- 排除 node 層的競爭：同一台 node 上是否有其他 I/O 密集的 Pod 使用同一顆實體磁碟（本地磁碟的情況）。
+
+</details>
+
+<details class="k-reveal">
+<summary>假設與區分證據</summary>
+
+| 假設                                | 區分證據                                                                           |
+| ----------------------------------- | ---------------------------------------------------------------------------------- |
+| Volume 達到佈建的 IOPS / throughput | `iostat` 的 r/s + w/s 或 MB/s 穩定貼在佈建值；`await` 升高；雲端 metric 顯示被限流 |
+| Node 層的 I/O 競爭                  | 同 node 的其他 volume 或本地磁碟同時很忙；使用 instance 層級的頻寬上限             |
+| 應用程式的查詢或鎖                  | `iostat` 正常；資料庫的鎖等待或慢查詢增加                                          |
+| 記憶體不足導致 cache 失效           | 讀取 I/O 突然大增；資料庫的 cache hit ratio 下降；容器記憶體接近 limit             |
+
+</details>
+
+<details class="k-reveal">
+<summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
+
+```text title="模擬 (simulated) — node-33，PostgreSQL 的 data volume 為 nvme2n1"
+$ iostat -x nvme2n1 5 1
+Device    r/s     w/s     rMB/s   wMB/s   r_await  w_await  aqu-sz  %util
+nvme2n1   1820.0  1180.0  28.4    61.2    41.20    118.40   96.1    100.0
+
+$ kubectl get pvc -n db data-pg-0 -o jsonpath='{.spec.storageClassName}{"\n"}' ; kubectl get sc gp3-db -o jsonpath='{.parameters}{"\n"}'
+gp3-db
+{"iops":"3000","throughput":"125","type":"gp3"}
+
+# r/s + w/s = 3000 = 佈建的 IOPS 上限
+# 排程：每天 14:00 的報表 job 與 autovacuum 同時執行
+```
+
+</details>
+
+<details class="k-reveal">
+<summary>根因</summary>
+
+Volume 佈建了 3000 IOPS。每天下午報表 job 的大量讀取與 autovacuum 的寫入同時發生，總 IOPS 達到佈建上限，儲存系統開始排隊，`await` 從毫秒升到上百毫秒，查詢延遲跟著上升。Kubernetes 層面完全正常：Pod Running、volume 已掛載、沒有任何 event。
+
+</details>
+
+<details class="k-reveal">
+<summary>緩解 · 恢復驗證 · 預防</summary>
+
+**緩解：**
+
+1. 錯開報表 job 與 vacuum；報表改讀 read replica。
+2. 提高 volume 的 IOPS / throughput：若 CSI driver 支援，透過 VolumeAttributesClass 修改 PVC 的 `volumeAttributesClassName`；否則透過雲端 API 修改並同步更新 StorageClass 給新的 volume。
+3. 確認 instance type 本身的 block storage 頻寬足以支撐新的上限。
+
+**恢復驗證：**
+
+- 尖峰時 `iostat` 的 IOPS 低於上限、`await` 回到個位數毫秒；查詢 p99 回到基線。
+
+**預防：**
+
+- 告警：volume IOPS / throughput 使用率對佈建值的比例（雲端 metric 或 node exporter 的磁碟 metric），在達到上限前告警。
+- 資料庫的 StorageClass 依實際負載設定效能參數，而不是使用預設。
+- 把背景維護工作排在離峰。
+
+</details>
+
+<details class="k-reveal">
+<summary>面試追問</summary>
+
+- **為什麼 Kubernetes 看不到 I/O 延遲？** I/O 直接從容器經由 kernel 到 block device 或網路儲存，沒有經過任何 Kubernetes 元件；kubelet 只回報容量類的 volume stats。
+- **本地 NVMe（local PV）和網路 block volume 怎麼選？** Local PV 延遲低、IOPS 高，但資料跟著 node，node 故障時要靠應用層複製；網路 volume 可以跟著 Pod 移到同 zone 的其他 node，但延遲較高、有佈建上限。
+- **cgroup 能限制容器的 I/O 嗎？** cgroup v2 的 `io.max` 可以，但 Kubernetes 沒有標準的 Pod 層級 I/O request / limit；需要靠儲存層的 QoS 或 node 隔離。
+
+</details>

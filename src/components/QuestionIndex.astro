@@ -1,0 +1,161 @@
+---
+/**
+ * Aggregated question list with LocalStorage-based filters.
+ * mode="all"    → full index (default filter: all)
+ * mode="review" → review page (default filter: review + bookmarks)
+ */
+import { questions, levelLabel } from '../data/questions';
+import { chapters } from '../data/chapters';
+
+interface Props {
+  mode?: 'all' | 'review';
+}
+const { mode = 'all' } = Astro.props;
+const base = import.meta.env.BASE_URL.replace(/\/?$/, '/');
+
+const groups = chapters
+  .map((c) => ({ chapter: c, items: questions.filter((q) => q.chapter === c.slug) }))
+  .filter((g) => g.items.length > 0);
+
+const counts = {
+  foundation: questions.filter((q) => q.level === 'foundation').length,
+  intermediate: questions.filter((q) => q.level === 'intermediate').length,
+  advanced: questions.filter((q) => q.level === 'advanced').length,
+};
+const defaultFilter = mode === 'review' ? 'attention' : 'all';
+---
+
+<div class="kqi not-content" data-default-filter={defaultFilter}>
+  <p class="kqi-summary">
+    共 <strong>{questions.length}</strong> 題 · Foundation {counts.foundation} · Intermediate {counts.intermediate} ·
+    Advanced {counts.advanced} · <span class="kqi-stat"></span>
+  </p>
+  <div class="kqi-filters" role="group" aria-label="Filter questions">
+    <button type="button" data-filter="all">
+      全部
+    </button>
+    <button type="button" data-filter="attention">
+      待複習 + 書籤
+    </button>
+    <button type="button" data-filter="review">
+      ↻ 待複習
+    </button>
+    <button type="button" data-filter="bookmark">
+      ★ 書籤
+    </button>
+    <button type="button" data-filter="todo">
+      尚未理解
+    </button>
+    <button type="button" data-filter="understood">
+      ✓ 已理解
+    </button>
+  </div>
+  <div class="kqi-filters" role="group" aria-label="Filter by level">
+    <button type="button" data-level="any">
+      任何難度
+    </button>
+    <button type="button" data-level="foundation">
+      Foundation
+    </button>
+    <button type="button" data-level="intermediate">
+      Intermediate
+    </button>
+    <button type="button" data-level="advanced">
+      Advanced
+    </button>
+  </div>
+  <p class="kqi-empty" hidden>
+    此篩選條件下沒有題目。在章節中使用 ↻ 或 ★ 標記題目後會出現在這裡。
+  </p>
+  {groups.map((g) => (
+    <section class="kqi-group">
+      <h3>
+        <a href={`${base}${g.chapter.slug}/`}>
+          {String(g.chapter.no).padStart(2, '0')} · {g.chapter.title}
+        </a>
+      </h3>
+      <ul>
+        {g.items.map((q) => (
+          <li data-qid={q.id} data-level={q.level}>
+            <a href={`${base}${q.chapter}/#${q.id}`}>
+              <code>{q.id}</code>
+              <span class={`kq-level kq-level-${q.level}`}>{levelLabel[q.level]}</span>
+              <span class="kqi-q">{q.q}</span>
+            </a>
+            <span class="kqi-flags" aria-label="status" />
+          </li>
+        ))}
+      </ul>
+    </section>
+  ))}
+  {mode === 'review' && (
+    <p class="kqi-reset">
+      <button type="button" class="kqi-reset-btn">
+        重設所有學習進度
+      </button>
+    </p>
+  )}
+</div>
+
+<script>
+  import { load, getFlag, onChange, resetAll } from '../scripts/progress';
+
+  const root = document.querySelector<HTMLElement>('.kqi');
+  if (root) {
+    let filter = root.dataset.defaultFilter ?? 'all';
+    let level = 'any';
+
+    const render = () => {
+      const state = load();
+      let shown = 0;
+      let understood = 0;
+      let review = 0;
+      let bookmark = 0;
+      root.querySelectorAll<HTMLLIElement>('li[data-qid]').forEach((li) => {
+        const id = li.dataset.qid!;
+        const u = getFlag(state, id, 'understood');
+        const r = getFlag(state, id, 'review');
+        const b = getFlag(state, id, 'bookmark');
+        if (u) understood++;
+        if (r) review++;
+        if (b) bookmark++;
+        const matchFilter =
+          filter === 'all' ||
+          (filter === 'attention' && (r || b)) ||
+          (filter === 'review' && r) ||
+          (filter === 'bookmark' && b) ||
+          (filter === 'todo' && !u) ||
+          (filter === 'understood' && u);
+        const matchLevel = level === 'any' || li.dataset.level === level;
+        const visible = matchFilter && matchLevel;
+        li.hidden = !visible;
+        if (visible) shown++;
+        const flags = li.querySelector('.kqi-flags');
+        if (flags) flags.textContent = [u ? '✓' : '', r ? '↻' : '', b ? '★' : ''].join(' ').trim();
+      });
+      root.querySelectorAll<HTMLElement>('.kqi-group').forEach((g) => {
+        g.hidden = !g.querySelector('li:not([hidden])');
+      });
+      root.querySelector<HTMLElement>('.kqi-empty')!.hidden = shown > 0;
+      root.querySelector('.kqi-stat')!.textContent = `已理解 ${understood} · 待複習 ${review} · 書籤 ${bookmark}`;
+      root.querySelectorAll<HTMLButtonElement>('button[data-filter]').forEach((b) => {
+        b.setAttribute('aria-pressed', String(b.dataset.filter === filter));
+      });
+      root.querySelectorAll<HTMLButtonElement>('button[data-level]').forEach((b) => {
+        b.setAttribute('aria-pressed', String(b.dataset.level === level));
+      });
+    };
+
+    root.addEventListener('click', (e) => {
+      const t = e.target as HTMLElement;
+      const f = t.closest<HTMLButtonElement>('button[data-filter]');
+      const l = t.closest<HTMLButtonElement>('button[data-level]');
+      if (f) filter = f.dataset.filter!;
+      if (l) level = l.dataset.level!;
+      if (t.closest('.kqi-reset-btn') && confirm('確定要清除所有章節與題目的學習進度嗎？')) resetAll();
+      render();
+    });
+    render();
+    onChange(render);
+  }
+</script>

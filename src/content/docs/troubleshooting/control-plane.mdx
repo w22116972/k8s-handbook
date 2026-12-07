@@ -1,0 +1,792 @@
+---
+title: 情境題 · Control Plane
+description: Eight control-plane incident scenarios — API Server unavailable or slow, etcd quorum loss and disk latency, Scheduler and Controller Manager outages, certificate expiration and admission webhook timeouts — with simulated evidence and progressive reveal.
+sidebar:
+  order: 1
+  label: Control Plane
+---
+
+這一頁的 8 個情境都圍繞同一個事實：**Control Plane 壞掉時，資料路徑通常還活著，但所有「改變」都停了**。Running Pod 繼續服務、kube-proxy 規則還在，但新的 Pod、rollout、scale、endpoint 更新、node 驅逐都依賴 kube-apiserver 與它背後的 etcd。
+
+**怎麼使用：** 先讀「症狀」與「相關架構」，自己想調查策略與假設，再逐一展開。所有 log、metric、event 都是**模擬（simulated）**，用來練習推理，不是真實事故紀錄。方法論見 [Ch.16 Troubleshooting](/k8s-handbook/chapters/16-troubleshooting/)。
+
+```mermaid
+flowchart TB
+  accTitle: Control plane triage by symptom
+  accDescr: Two entry points. If clients see errors or slowness, first check whether each API Server instance is reachable directly, then whether readyz passes, then which requests are slow or failing, which points to etcd quorum loss, etcd disk latency, admission webhook timeouts, API Priority and Fairness queueing, or certificate problems. If objects are not reconciled, check whether Pending Pods have scheduling events, which separates a missing scheduler from a missing controller manager.
+  s["kubectl / CI errors or slowness"]:::ext --> c{"Each instance reachable<br/>on :6443 directly?"}
+  c -- "no" --> a1["API Server unavailable"]:::fail
+  c -- "yes" --> r{"readyz verbose all ok?"}
+  r -- "etcd check fails" --> e1["etcd quorum loss"]:::store
+  r -- "ok" --> l{"Which requests fail or are slow?"}
+  l -- "all verbs, etcd p99 high" --> e2["etcd disk latency"]:::store
+  l -- "writes only, webhook errors" --> w["Admission webhook timeout"]:::fail
+  l -- "some flows queued or 429" --> p["API Server latency"]:::cp
+  l -- "x509 or 401" --> ce["Certificate expiration"]:::fail
+  s2["Objects not reconciled"]:::ext --> k{"Pending Pods have<br/>FailedScheduling events?"}
+  k -- "no events at all" --> sch["Scheduler unavailable"]:::fail
+  k -- "Pods never created" --> kcm["Controller Manager unavailable"]:::fail
+  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
+  classDef store fill:#ede9fe,stroke:#7c3aed,color:#0f172a
+  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
+  classDef fail fill:#fee2e2,stroke:#dc2626,color:#0f172a
+```
+
+這張圖是**分流**，不是診斷：它告訴你先去看哪一個情境。兩個入口對應 [Ch.16](/k8s-handbook/chapters/16-troubleshooting/#mental-model) 的資料路徑（client 看到錯誤）與控制路徑（物件沒有被 reconcile）。
+
+## API Server unavailable
+
+**症狀：** 03:12 起所有 `kubectl` 指令逾時，ArgoCD 全部 sync 失敗，CI pipeline 的 deploy step 紅燈。但使用者流量的 SLI 正常，Running Pod 都還在服務。
+
+**相關架構：** client → LB → 3 個 kube-apiserver（kubeadm static Pod）→ etcd。kubelet、kube-proxy、所有 controller 都 watch API Server；API Server 不可用時它們只是無法看到或寫入變更，**已經寫入 node 的狀態（容器、iptables/nftables 規則、CNI 設定）不會消失**。見 [Ch.01 Failure domains](/k8s-handbook/chapters/01-architecture/#failure-domains)、[Ch.02 API request lifecycle](/k8s-handbook/chapters/02-api-server/#api-request-lifecycle)。
+
+<details class="k-reveal">
+<summary>提示：初步調查策略</summary>
+
+- 先分清楚**錯誤類型**：`connection refused` / `i/o timeout`（到不了）、x509（TLS）、`401`（認證）、`429`（APF）、`5xx`（server 內部或 etcd）。這一步就能排除一半假設。
+- **繞過 LB** 直接打每一台 instance 的 `/livez` 與 `/readyz?verbose`。LB 是另一個元件，也會故障。
+- `kubectl` 不能用時，證據在 node 上：SSH 到 control plane node，用 `crictl` 看 static Pod 容器、`journalctl -u kubelet` 看 kubelet 為什麼重建它。
+- 問「什麼改變了」：三台同時壞，幾乎一定是**同時套用的變更**，不是硬體。
+
+</details>
+
+<details class="k-reveal">
+<summary>假設與區分證據</summary>
+
+| 假設                                     | 支持它的證據                                                   | 排除它的證據                                    |
+| ---------------------------------------- | -------------------------------------------------------------- | ----------------------------------------------- |
+| LB / DNS / security group 問題           | 直接打 instance IP 正常，只有經 LB 失敗                        | 直接打 instance 也失敗                          |
+| kube-apiserver process 起不來            | `crictl ps -a` 看到容器 `Exited`、`ATTEMPT` 不斷增加           | 容器 Running 且 `/livez` 回 `ok`                |
+| etcd 不可用（API Server 活著但不 ready） | `/livez` ok、`/readyz?verbose` 顯示 `[-]etcd failed`；回 `5xx` | `/readyz` 全部 `[+]`                            |
+| client 端憑證或 kubeconfig 過期          | 錯誤是 `401 Unauthorized` 或 x509，且只影響部分使用者          | 錯誤是 TCP 層的 refused / timeout               |
+| control plane node 本身故障              | 雲端 console 顯示 instance 停止或 status check 失敗；無法 SSH  | 三台 node 都可 SSH，只有 apiserver process 異常 |
+
+</details>
+
+<details class="k-reveal">
+<summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
+
+```text title="模擬 (simulated) — workstation 與 control plane node"
+$ kubectl get nodes
+Unable to connect to the server: dial tcp 10.0.0.10:6443: i/o timeout
+
+# 繞過 LB，直接打每一台
+cp-1$ curl -sk https://127.0.0.1:6443/livez
+curl: (7) Failed to connect to 127.0.0.1 port 6443: Connection refused
+# cp-2、cp-3 結果相同
+
+cp-1$ crictl ps -a --name kube-apiserver
+CONTAINER      STATE    NAME             ATTEMPT   CREATED
+9b2e41c07f3a   Exited   kube-apiserver   12        40 seconds ago
+
+cp-1$ crictl logs 9b2e41c07f3a 2>&1 | tail -1
+E1207 03:12:44 "command failed" err="error while parsing file: open /etc/kubernetes/enc/encryption-config.yaml: no such file or directory"
+
+cp-1$ stat -c '%y %n' /etc/kubernetes/manifests/kube-apiserver.yaml
+2026-12-07 03:11:02 /etc/kubernetes/manifests/kube-apiserver.yaml
+# cp-2、cp-3 的 manifest 也在 03:11 被同一個 config-management job 修改
+```
+
+</details>
+
+<details class="k-reveal">
+<summary>根因</summary>
+
+Config-management job 在三台 control plane node **同時**把 `--encryption-provider-config` 加進 kube-apiserver 的 static Pod manifest，但引用的檔案沒有被一起發佈。kubelet 偵測到 manifest 改變，重建 static Pod，新的 kube-apiserver 啟動時讀不到檔案而退出，進入 crash loop。三台同時發生，所以沒有任何一台可以服務。
+
+LB 的 health check 是 TCP check，所以在 rollout 期間沒有提供任何保護。
+
+</details>
+
+<details class="k-reveal">
+<summary>緩解 · 恢復驗證 · 預防</summary>
+
+**緩解：**
+
+1. 停止 config-management job，避免它再次覆寫。
+2. **先修一台**：在 cp-1 把 manifest 還原成前一版（或補上缺少的檔案）。kubelet 監看 manifest 目錄，會自動重建 static Pod，不需要 `kubectl`。
+3. cp-1 的 `/readyz` 通過後，LB 恢復可用，再依序修 cp-2、cp-3。
+
+**恢復驗證：**
+
+- 每一台的 `/readyz?verbose` 都是 `[+]`，而且是直接打 instance，不是只打 LB。
+- `apiserver_request_total` 的 `5xx` 比例回到基線；kube-controller-manager 與 kube-scheduler 的 Lease `renewTime` 持續前進。
+- 所有 Node `Ready`：kubelet 恢復續約 Lease；沒有因停機產生的大量 `NotReady`。
+- Controller 積壓的工作收斂：Deployment 的 `observedGeneration` 追上 `generation`，ArgoCD 回到 Synced。
+
+**預防：**
+
+- Control plane 變更**一次一台**，並以 `/readyz` 作為下一台的 gate。
+- LB health check 改打 `/readyz`，讓壞掉的 instance 自動被移出。
+- 在 CI 驗證 manifest 引用的所有檔案；從 cluster **外部**監控 API Server 可用性。
+- 保留 break-glass 存取（SSH + `crictl`）與 runbook，因為這時 `kubectl` 不能用。
+
+</details>
+
+<details class="k-reveal">
+<summary>面試追問</summary>
+
+- **API Server 全掛的 20 分鐘內，什麼還在運作、什麼停了？** Running 容器、已寫入的 Service 規則、CNI 都還在；新 Pod、scale、rollout、endpoint 更新、node 驅逐都停了。CoreDNS 用 informer 中最後已知的資料繼續回答，但看不到新的 Service。
+- **`/livez` 和 `/readyz` 的差別？** `/livez` 回答「這個 process 要不要被重啟」；`/readyz` 回答「它現在能不能接流量」，包含 etcd 與 informer 同步狀態。LB 應該用 `/readyz`，liveness probe 應該用 `/livez`，否則 etcd 一抖就會連鎖重啟所有 API Server。
+- **API Server 停機期間 node lifecycle controller 會驅逐 Pod 嗎？** 它也透過 API Server 讀寫，所以停機期間什麼都做不了；恢復後要確認 kubelet 及時續約。大量 node 同時失聯時的保護見 [Ch.16 cascading failures](/k8s-handbook/chapters/16-troubleshooting/#failure-propagation-and-cascading-failures)。
+- **為什麼三台同時壞比一台壞嚴重得多？** HA 只防獨立故障；同一個變更同時推到所有 replica 是**相關故障**，HA 完全無效。
+
+</details>
+
+## API Server latency
+
+**症狀：** `kubectl get` 偶爾要 5 到 10 秒，ArgoCD 的 sync 經常逾時，部分 controller 回報 `429 Too Many Requests`。etcd 的 dashboard 看起來正常。
+
+**相關架構：** 每個 request 依序經過 authentication → [API Priority and Fairness](/k8s-handbook/chapters/02-api-server/#api-priority-and-fairness)（APF）→ authorization → admission → registry → etcd 或 [watch cache](/k8s-handbook/chapters/02-api-server/#watch-cache)。APF 依 FlowSchema 把 request 分到 priority level；v1.37 的預設設定中，一般 ServiceAccount（`service-accounts` FlowSchema）落在 `workload-low`，kube-controller-manager 與 kube-scheduler 落在 `workload-high`，其餘落在 `global-default`。
+
+<details class="k-reveal">
+<summary>提示：初步調查策略</summary>
+
+- 「慢」要拆解：**哪個 verb、哪個 resource、哪個 client** 慢？`apiserver_request_duration_seconds` 依 `verb`、`resource` 分組。
+- 時間花在哪一段：**排隊**（APF wait）、**admission**（webhook）、**storage**（etcd）、還是 **API Server 自己**（CPU、序列化、GC）。
+- `429` 有兩種來源：server 端 APF 拒絕，和 client-go 自己的 QPS 限流（只出現在 client log，不會到 server）。
+- 找出**新的或行為改變的 client**：audit log 的 `userAgent` 與 `user.username`。
+
+</details>
+
+<details class="k-reveal">
+<summary>假設與區分證據</summary>
+
+| 假設                               | 區分證據                                                                                                                                                                                 |
+| ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| etcd 慢                            | `etcd_request_duration_seconds` 高，且所有 verb 都慢 → 見 [etcd disk latency](#etcd-disk-latency)                                                                                        |
+| Admission webhook 慢               | 只有寫入慢；`apiserver_admission_webhook_admission_duration_seconds` 高 → 見 [webhook timeout](#admission-webhook-timeout)                                                               |
+| APF 排隊（某個 client 吃光 seats） | `apiserver_flowcontrol_current_inqueue_requests`、`apiserver_flowcontrol_request_wait_duration_seconds` 在特定 priority level 升高；`apiserver_flowcontrol_rejected_requests_total` 增加 |
+| API Server CPU / memory 飽和       | Process CPU 接近上限；大型 LIST 的回應大小與次數暴增；GC 時間上升                                                                                                                        |
+| Client 端限流                      | Client log 出現 `due to client-side throttling, not priority and fairness`；server 端 metric 正常                                                                                        |
+
+</details>
+
+<details class="k-reveal">
+<summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
+
+```text title="模擬 (simulated) — Prometheus 查詢結果（5 分鐘窗口）"
+apiserver_request_duration_seconds p99, by verb/resource
+  LIST  pods         8.4s
+  GET   configmaps   0.31s
+  PATCH deployments  0.42s
+etcd_request_duration_seconds p99 (all ops)    0.018s
+apiserver_admission_webhook_admission_duration_seconds p99   0.009s
+
+apiserver_flowcontrol_current_inqueue_requests by priority_level
+  workload-low     412
+  global-default    37
+  workload-high      0
+apiserver_flowcontrol_rejected_requests_total rate, by priority_level
+  workload-low     6.1/s   reason="queue-full"
+
+kube-apiserver process CPU   94% of limit (3 replicas)
+```
+
+```text title="模擬 (simulated) — audit log 依 userAgent 統計 LIST pods（10 分鐘）"
+COUNT   USER                                            USER_AGENT
+36000   system:serviceaccount:obs:inventory-exporter    inventory-exporter/0.3
+  410   system:serviceaccount:argocd:argocd-app-ctrl    argocd-application-controller/v3
+  120   system:serviceaccount:kube-system:...           kube-controller-manager/v1.37.3
+# inventory-exporter: 50 replicas，每 5 秒對所有 namespace 做一次不分頁的 LIST pods
+```
+
+</details>
+
+<details class="k-reveal">
+<summary>根因</summary>
+
+新部署的內部 exporter 用 **polling LIST** 取代 watch：50 個 replica 每 5 秒對整個 cluster 做一次不分頁的 `LIST pods`。每次回應都要序列化數萬個 Pod 物件：
+
+- **API Server CPU 飽和**：所有 client 都變慢，包括 `global-default` 中的人類使用者。
+- **APF 隔離了，但隔離的是「同一個 priority level 的鄰居」**：exporter 與 ArgoCD 都是一般 ServiceAccount，同在 `workload-low`。APF 對大型 LIST 估算較多 seats，exporter 佔滿 `workload-low` 的並行額度，ArgoCD 只能排隊或被 `429`。
+- `workload-high` 的 control plane 元件幾乎不受影響，這正是 APF 的設計目的。
+
+</details>
+
+<details class="k-reveal">
+<summary>緩解 · 恢復驗證 · 預防</summary>
+
+**緩解：**
+
+1. 把 exporter scale 到 0（最快、可逆）。
+2. 若它必須存在，建立專屬的 FlowSchema 與小額度的 PriorityLevelConfiguration，把它和其他 ServiceAccount 隔開。
+3. 修正 client：用 Shared Informer（一次 LIST + 持續 watch），或至少分頁（`limit` / `continue`）並降低頻率。
+
+**恢復驗證：**
+
+- `workload-low` 的 inqueue 與 wait duration 回到接近 0，`rejected_requests_total` 不再增加。
+- `LIST pods` p99 回到基線；API Server CPU 降回正常。
+- ArgoCD sync 成功率回復；以使用者體驗（`kubectl` 回應時間）確認，而不只看 metric。
+
+**預防：**
+
+- 新 controller / exporter 上線前審查 API 使用模式：**watch，不要 poll**。
+- 依 priority level 與 FlowSchema 建 dashboard 與告警；保留 audit log 的 `userAgent` 統計。
+- 重要的平台元件（GitOps controller 等）給專屬 FlowSchema，不要和任意 ServiceAccount 共用 `workload-low`。
+
+</details>
+
+<details class="k-reveal">
+<summary>面試追問</summary>
+
+- **為什麼 polling LIST 比 watch 貴這麼多？** LIST 每次都要回傳並序列化完整集合；watch 只在變化時送 delta。Informer 的設計就是「LIST 一次，然後 watch」，見 [Ch.05 List and Watch](/k8s-handbook/chapters/05-controllers/#list-and-watch-in-client-go)。
+- **APF 與 client-go 的 QPS 限制差在哪？** APF 在 server 端保護 API Server，並在 tenant 之間公平分配；client-go 限流只保護 client 自己的行為，彼此不協調。
+- **APF 的 seat 是什麼？為什麼 LIST 佔比較多 seat？** Seat 是並行執行額度；APF 依預估的物件數量為 LIST 估算較多 seats，避免一個大 LIST 和一個小 GET 被當成同樣成本。
+- **你會怎麼找出「是誰」造成負載？** Audit log 的 `user.username` 與 `userAgent`，再對照 APF metric 的 `flow_schema` 標籤。
+
+</details>
+
+## etcd quorum loss
+
+**症狀：** 週六 02:40 起所有寫入失敗：`kubectl apply` 回 `etcdserver: request timed out`，部分讀取回 `5xx`。API Server 的 `/livez` 通過但 `/readyz` 失敗。Running Pod 照常服務。
+
+**相關架構：** 3 個 etcd member，quorum = 2。Raft 的寫入要多數 member 寫入 WAL 才能 commit；linearizable read 也需要 leader 和多數確認自己仍是 leader（ReadIndex）。沒有多數就**沒有 leader，也沒有寫入與一致性讀取**。見 [Ch.03 Raft consensus and quorum](/k8s-handbook/chapters/03-etcd/#raft-consensus-and-quorum)、[Linearizable vs serializable reads](/k8s-handbook/chapters/03-etcd/#linearizable-vs-serializable-reads)。
+
+<details class="k-reveal">
+<summary>提示：初步調查策略</summary>
+
+- 先問「**現在有幾個 member 健康？有沒有 leader？**」：每個 member 的 endpoint status 與 health。
+- 區分「member 掛了」與「member 活著但彼此連不到」（網路分割、peer TLS 失敗）。
+- 區分 quorum loss 與其他寫入失敗：`NOSPACE` alarm 也會讓寫入失敗，但 leader 還在。
+- 查最近的維護紀錄：quorum loss 通常是**第二個**故障，第一個故障常常早就發生但沒人發現。
+
+</details>
+
+<details class="k-reveal">
+<summary>假設與區分證據</summary>
+
+| 假設                                  | 區分證據                                                                           |
+| ------------------------------------- | ---------------------------------------------------------------------------------- |
+| 兩個 member 停止（node / 磁碟 / OOM） | `endpoint status` 只有一個 member 回應；其他 member 的 process 不在或 crash loop   |
+| 網路分割（peer `:2380` 不通）         | 每個 member process 都活著，但 log 顯示連不到 peer；同一個 member 的 client 埠正常 |
+| Peer TLS 憑證過期                     | Member log 出現 x509 錯誤；時間點與憑證到期吻合                                    |
+| `NOSPACE` alarm（不是 quorum loss）   | `alarm list` 顯示 `NOSPACE`；有 leader；錯誤是 `database space exceeded`           |
+
+</details>
+
+<details class="k-reveal">
+<summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
+
+```text title="模擬 (simulated) — 從 cp-1 執行 etcdctl"
+$ etcdctl endpoint status --cluster -w table
++------------------------+------------------+-----------+-----------+--------+
+|        ENDPOINT        |        ID        | IS LEADER | RAFT TERM | ERRORS |
++------------------------+------------------+-----------+-----------+--------+
+| https://10.0.1.11:2379 | 8e9e05c52164694d |   false   |    41     |        |
++------------------------+------------------+-----------+-----------+--------+
+Failed to get the status of endpoint https://10.0.1.12:2379 (context deadline exceeded)
+Failed to get the status of endpoint https://10.0.1.13:2379 (context deadline exceeded)
+
+cp-1$ journalctl -u etcd --since 02:35 | grep -E "lost leader|peer" | tail -3
+02:40:12 raft.node: 8e9e05c52164694d lost leader 3a57933972cb5131 at term 41
+02:40:13 "prober detected unhealthy status" remote-peer-id=3a57933972cb5131
+02:40:13 "prober detected unhealthy status" remote-peer-id=fd422379fda50e48
+
+# 維護紀錄：02:38 cp-2 進入 kernel patch 重開機
+# cp-3：etcd member 自 11/23 起 crash loop，data 目錄所在磁碟 100%
+cp-3$ df -h /var/lib/etcd
+/dev/nvme1n1   20G   20G     0 100% /var/lib/etcd
+```
+
+</details>
+
+<details class="k-reveal">
+<summary>根因</summary>
+
+cp-3 的 etcd member 從兩週前就因為磁碟滿而 crash loop，但只有「cluster 可寫」的告警，沒有「member 數量」的告警。3 個 member 少 1 個時 cluster 仍可運作，所以沒人發現，**容錯能力其實已經是 0**。週六維護時 cp-2 重開機，剩下 1 個 member，quorum 消失。
+
+</details>
+
+<details class="k-reveal">
+<summary>緩解 · 恢復驗證 · 預防</summary>
+
+**緩解（依破壞性由低到高）：**
+
+1. **讓 member 回來**：等 cp-2 開機完成，或清出 cp-3 的磁碟空間並重啟 member。只要回到 2 個 member，Raft 自己會選出 leader，不需要任何資料操作。
+2. 若 member 的資料已經無法恢復：用最近的 snapshot 還原（`etcdutl snapshot restore`）成新的 cluster。官方文件要求**先停掉所有 API Server**，還原所有 etcd member，再重啟 API Server，並建議重啟 kube-scheduler、kube-controller-manager、kubelet，避免它們依賴過時的資料。Snapshot 之後的寫入會遺失。
+3. 最後手段：從唯一存活的 member 以 `--force-new-cluster` 建立單一 member cluster，再逐一加入新 member。
+
+**恢復驗證：**
+
+- `endpoint status` 顯示所有 member、一個 leader、相同的 raft term；`endpoint health` 全部 healthy。
+- `etcd_server_has_leader` 為 1，`etcd_server_leader_changes_seen_total` 不再增加。
+- API Server `/readyz` 通過；寫入成功；controller 重新同步後 Deployment 與 Node 狀態收斂。
+
+**預防：**
+
+- 告警要看**每一個 member**：member 數量、`etcd_server_has_leader`、leader 變動次數、磁碟使用率。
+- 維護前置檢查：「拿掉這個 member 之前，其他 member 都健康嗎？」
+- 定期 snapshot，並**實際演練還原**；需要容忍 2 個故障時用 5 個 member。
+
+</details>
+
+<details class="k-reveal">
+<summary>面試追問</summary>
+
+- **為什麼不用 4 個 member？** 4 個的 quorum 是 3，只能容忍 1 個故障，和 3 個一樣，但寫入要多等一個 member。
+- **Quorum loss 時 API Server 還能讀嗎？** 預設的 linearizable read 需要 quorum，會失敗；API Server 的 watch cache 不再前進。資料路徑上的 Running Pod 不受影響。
+- **從 snapshot 還原有什麼副作用？** Revision 會回到過去，watcher 可能看到時間倒退；snapshot 之後建立的物件消失，但它們在 node 上的實體（容器、雲端 LB、volume）可能還在，要盤點孤兒資源。見 [Ch.03 WAL, snapshots and recovery](/k8s-handbook/chapters/03-etcd/#wal-snapshots-and-recovery)。
+- **etcd 和 API Server 部署在同一台 node（stacked）有什麼風險？** 一台 node 故障同時帶走一個 API Server 和一個 etcd member；external etcd 隔離故障域，但要管理更多機器。
+
+</details>
+
+## etcd disk latency
+
+**症狀：** 每天 01:00 到 01:40，API Server 延遲升高、etcd leader 變動數次，kube-controller-manager 重啟了 3 次。白天一切正常。
+
+**相關架構：** Raft 的每一次 commit 都要求多數 member 的 WAL 完成 `fdatasync`。WAL fsync 慢會讓 commit 變慢；leader 自己的磁碟慢甚至會讓它來不及送 heartbeat（預設 `--heartbeat-interval=100ms`、`--election-timeout=1000ms`），follower 便發起選舉。見 [Ch.03 Log replication and commit](/k8s-handbook/chapters/03-etcd/#log-replication-and-commit)。
+
+<details class="k-reveal">
+<summary>提示：初步調查策略</summary>
+
+- 週期性 = 找排程：備份、compaction、defrag、log rotation、批次 job。
+- 分開「磁碟慢」與「網路慢」：etcd 有各自的 metric。
+- 分開「etcd 慢」與「etcd 很大」：資料庫大小、defrag 是否正在執行。
+- Controller 重啟是**症狀**：先看它為什麼失去 leader election，見 [Controller Manager unavailable](#controller-manager-unavailable)。
+
+</details>
+
+<details class="k-reveal">
+<summary>假設與區分證據</summary>
+
+| 假設                      | 區分證據                                                                                                              |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| WAL / backend 磁碟慢      | `etcd_disk_wal_fsync_duration_seconds`、`etcd_disk_backend_commit_duration_seconds` p99 升高；log 有 `slow fdatasync` |
+| Member 之間網路延遲       | `etcd_network_peer_round_trip_time_seconds` 升高；fsync 正常                                                          |
+| Defrag 阻塞               | 時間點與 defrag 吻合；defrag 期間該 member 無法服務                                                                   |
+| etcd 被 CPU / memory 擠壓 | 同 node 其他 process CPU 飆高；etcd 的 CPU throttling                                                                 |
+
+</details>
+
+<details class="k-reveal">
+<summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
+
+```text title="模擬 (simulated) — 01:00–01:40 與白天比較"
+                                            白天      01:00–01:40
+etcd_disk_wal_fsync_duration_seconds p99    4ms       780ms
+etcd_disk_backend_commit_duration_seconds   9ms       1.4s
+etcd_network_peer_round_trip_time p99       1.1ms     1.3ms
+etcd_server_leader_changes_seen_total       +0        +4
+apiserver etcd_request_duration_seconds p99 15ms      2.1s
+```
+
+```text title="模擬 (simulated) — etcd log"
+01:07:31 WARN "slow fdatasync" took=1.62s expected-duration=1s
+01:07:31 WARN "leader failed to send out heartbeat on time; took too long, leader is overloaded likely from slow disk"
+01:07:33 WARN "apply request took too long" took=1.9s
+```
+
+```text title="模擬 (simulated) — cp node 上的排程"
+01:00  backup-agent: tar + upload /var/lib  (同一顆 volume，含 /var/lib/etcd)
+# volume 是雲端 burstable 類型，I/O credit 在備份期間耗盡
+```
+
+</details>
+
+<details class="k-reveal">
+<summary>根因</summary>
+
+etcd 的 data 目錄和其他資料共用同一顆雲端 burstable volume。每天 01:00 的備份程式對整個 `/var/lib` 做打包，吃光 I/O credit，fsync 延遲從數毫秒升到接近一秒。Leader 來不及送 heartbeat，引發選舉；commit 變慢讓 API Server 延遲升高；kube-controller-manager 在 renew deadline 內續不了 Lease，主動退出並重啟。
+
+這是 [Ch.16 連鎖故障](/k8s-handbook/chapters/16-troubleshooting/#failure-propagation-and-cascading-failures)的典型路徑：**磁碟 → etcd → API Server → controller**。
+
+</details>
+
+<details class="k-reveal">
+<summary>緩解 · 恢復驗證 · 預防</summary>
+
+**緩解：**
+
+1. 立刻停用或改排程備份；改用 `etcdctl snapshot save` 取得一致的 snapshot，而不是打包 data 目錄（打包運作中的 data 目錄本身也不保證一致）。
+2. 把 etcd data 目錄移到專用、有保證 IOPS 的 SSD。
+3. 避免在尖峰執行 defrag；defrag 要一次一個 member。
+
+**恢復驗證：**
+
+- WAL fsync 與 backend commit p99 回到毫秒等級，`slow fdatasync` 不再出現。
+- Leader 變動停止；API Server 的 `etcd_request_duration_seconds` 回到基線。
+- kube-controller-manager 的 Lease 持有者穩定，沒有新的重啟。
+
+**預防：**
+
+- etcd 用**專用磁碟**；上線前用 fio 測 fdatasync 延遲。
+- 告警：WAL fsync p99、backend commit p99、leader 變動次數。
+- Control plane node 上的所有排程任務都要審查 I/O 影響。
+
+</details>
+
+<details class="k-reveal">
+<summary>面試追問</summary>
+
+- **為什麼 etcd 對 fsync 這麼敏感？** Raft 的安全性要求 entry 先持久化才能回覆；每一次 commit 都在等 fsync，延遲直接加到每一個寫入上。
+- **可以調大 election timeout 嗎？** 可以減少誤判的選舉，但真的故障時 failover 變慢；它掩蓋了問題，沒有解決磁碟。
+- **Compaction 和 defrag 哪個會阻塞？** Compaction 刪除舊 revision，在背景進行；defrag 重寫 backend 檔案並在期間阻塞該 member。見 [Ch.03 Compaction vs defragmentation](/k8s-handbook/chapters/03-etcd/#compaction-vs-defragmentation)。
+- **在 managed Kubernetes（EKS 等）上你看得到這些嗎？** 通常看不到 etcd metric；只能從 API Server 延遲與 provider 的 health 事件推斷，並透過 support 處理。
+
+</details>
+
+## Scheduler unavailable
+
+**症狀：** Batch 團隊回報他們所有的新 Pod 都 Pending 超過 30 分鐘；其他團隊的 Pod 排程正常。`kubectl describe pod` 的 Events 欄位**完全是空的**。
+
+**相關架構：** Pod 的 `spec.schedulerName` 決定由哪一個 scheduler 處理（預設 `default-scheduler`）。Scheduler watch `spec.nodeName` 為空、且 `schedulerName` 是自己的 Pod。只要有 scheduler 嘗試過並失敗，它會寫 `FailedScheduling` event；**沒有 event 代表沒有 scheduler 在看這個 Pod**。見 [Ch.04 Scheduling queues](/k8s-handbook/chapters/04-scheduler/#scheduling-queues)。
+
+<details class="k-reveal">
+<summary>提示：初步調查策略</summary>
+
+- `Pending` 有兩種：有 `FailedScheduling` event（scheduler 看過、放不下，見 [Pod Pending](/k8s-handbook/troubleshooting/scheduling-capacity/#pod-pending)）與完全沒有 event（沒人看過）。
+- 沒有 event 時查：這個 Pod 的 `schedulerName`？那個 scheduler 在跑嗎？是 leader 嗎？
+- 影響範圍是線索：只有部分團隊受影響，通常是設定差異，不是 control plane 全面故障。
+
+</details>
+
+<details class="k-reveal">
+<summary>假設與區分證據</summary>
+
+| 假設                                  | 區分證據                                                                                                          |
+| ------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `default-scheduler` 全部掛掉          | **所有**新 Pod（包括 DaemonSet 的新 Pod）都沒有 event；Lease `kube-system/kube-scheduler` 的 `renewTime` 停止前進 |
+| Scheduler 活著但拿不到 leader         | Process Running；log 顯示 leader election 失敗（例如對 API Server 的認證或網路問題）                              |
+| Pod 指定的 secondary scheduler 不存在 | 受影響的 Pod 的 `spec.schedulerName` 不是 `default-scheduler`；該 scheduler 的 Deployment 不存在或 0 replica      |
+| Scheduler 正常但 Pod 排不進去         | 有 `FailedScheduling` event，訊息列出各個 filter 的拒絕原因                                                       |
+
+</details>
+
+<details class="k-reveal">
+<summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
+
+```text title="模擬 (simulated)"
+$ kubectl get pod -n batch train-7f9c-x2kq -o jsonpath='{.spec.schedulerName}{"\n"}'
+batch-scheduler
+
+$ kubectl get pods -n batch --field-selector=status.phase=Pending | wc -l
+142
+
+$ kubectl get lease -n kube-system kube-scheduler -o jsonpath='{.spec.renewTime}{"\n"}'
+2026-12-07T09:41:02.118Z        # 持續更新，default-scheduler 正常
+
+$ kubectl get deploy -n scheduling batch-scheduler
+Error from server (NotFound): deployments.apps "batch-scheduler" not found
+
+# 稽核紀錄：08:55 platform 團隊的「清理未使用 namespace」腳本刪除了 scheduling namespace
+```
+
+</details>
+
+<details class="k-reveal">
+<summary>根因</summary>
+
+Batch 團隊的 workload 使用 secondary scheduler `batch-scheduler`（用來做 gang scheduling）。平台團隊的清理腳本把它所在的 namespace 判定為「未使用」並刪除。`default-scheduler` 只處理 `schedulerName: default-scheduler` 的 Pod，所以這些 Pod 永遠不會被任何 scheduler 看見，也就沒有任何 event。
+
+</details>
+
+<details class="k-reveal">
+<summary>緩解 · 恢復驗證 · 預防</summary>
+
+**緩解：**
+
+1. 從 GitOps 重新部署 `batch-scheduler`；它啟動後會從 queue 中取出既有的 Pending Pod。
+2. 若無法快速恢復而 workload 能接受，暫時把 Pod template 的 `schedulerName` 改回 `default-scheduler`（`schedulerName` 在 Pod 建立後不可修改，必須重建 Pod）。
+
+**恢復驗證：**
+
+- Pending Pod 數量下降；Pod 出現 `Scheduled` event，`spec.nodeName` 被填入。
+- `batch-scheduler` 的 Lease 持續更新。
+
+**預防：**
+
+- 清理腳本要檢查「有沒有 Pod 引用這個 scheduler」等依賴，並先 dry-run。
+- 告警：Pod 持續 Pending 超過 N 分鐘且**沒有任何 event**，比「Pending 數量」更能抓到這類問題。
+- 若是 `default-scheduler` 本身：告警它的 Lease `renewTime` 與 `/livez`。
+
+</details>
+
+<details class="k-reveal">
+<summary>面試追問</summary>
+
+- **Scheduler 全掛時，已經有 `nodeName` 的 Pod 會怎樣？** 不受影響：kubelet 只看 `spec.nodeName`。直接指定 `nodeName` 的 Pod 也會繞過 scheduler。
+- **DaemonSet 的 Pod 依賴 scheduler 嗎？** 是。DaemonSet controller 為每個 node 建立帶 node affinity 的 Pod，由 default scheduler 綁定。
+- **多個 scheduler replica 怎麼避免同時排程？** Leader election（Lease，預設 lease duration 15s、renew deadline 10s、retry period 2s），只有 leader 執行排程。見 [Ch.05 Leader election](/k8s-handbook/chapters/05-controllers/#leader-election)。
+- **為什麼 scheduler 不直接通知 kubelet？** Scheduler 只對 API Server 寫入 Binding；kubelet 透過 watch 看到 `nodeName`。所有元件都經由 API Server 協調。
+
+</details>
+
+## Controller Manager unavailable
+
+**症狀：** 一次 rollout 卡住：Deployment 的 `generation` 增加，但沒有建立新的 ReplicaSet。同時，被刪除的 Pod 沒有被補回，新 Pod 也沒有被加進 EndpointSlice。
+
+**相關架構：** kube-controller-manager 內含 Deployment、ReplicaSet、EndpointSlice、Node lifecycle、Namespace、Job、GC 等數十個 controller，全部依賴 Shared Informer 與 leader election。**Leader 失去 Lease 時 process 會主動退出**，避免兩個 instance 同時 reconcile。見 [Ch.05 Built-in controllers](/k8s-handbook/chapters/05-controllers/#built-in-controllers)、[Leader election](/k8s-handbook/chapters/05-controllers/#leader-election)。
+
+<details class="k-reveal">
+<summary>提示：初步調查策略</summary>
+
+- 先確認是「**所有 controller 都停了**」還是「某一個 controller 卡住」：同時檢查 Deployment、EndpointSlice、Job 等不同 controller 的進度。
+- 查 Lease `kube-system/kube-controller-manager`：誰持有？`renewTime` 有沒有在前進？holder 是否頻繁更換？
+- Controller 的 process 狀態：Running？重啟次數？log 中最後的訊息？
+- 如果它在重啟，**為什麼**失去 leader：通常是上游（API Server 或 etcd）慢。
+
+</details>
+
+<details class="k-reveal">
+<summary>假設與區分證據</summary>
+
+| 假設                                | 區分證據                                                                                      |
+| ----------------------------------- | --------------------------------------------------------------------------------------------- |
+| KCM 全部停止（crash、設定錯誤）     | 所有 KCM 容器 `Exited`；Lease `renewTime` 停止                                                |
+| KCM 反覆失去 leader 並重啟          | 容器 restart 次數持續增加；log 出現 `failed to renew lease` / `leaderelection lost`           |
+| 某個 controller 卡住或被停用        | 其他 controller 正常；該 controller 的 work queue depth 持續成長，或 `--controllers` 排除了它 |
+| KCM 正常但上游拒絕（RBAC、webhook） | KCM 是 leader 且持續運作，但寫入失敗：ReplicaSet event 有 `FailedCreate`                      |
+
+</details>
+
+<details class="k-reveal">
+<summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
+
+```text title="模擬 (simulated)"
+$ kubectl -n kube-system get pods -l component=kube-controller-manager
+NAME                           READY  STATUS   RESTARTS        AGE
+kube-controller-manager-cp-1   1/1    Running  9 (2m ago)      41d
+kube-controller-manager-cp-2   1/1    Running  8 (6m ago)      41d
+kube-controller-manager-cp-3   1/1    Running  9 (4m ago)      41d
+
+$ kubectl -n kube-system logs kube-controller-manager-cp-1 --previous | tail -3
+E1207 01:12:09 leaderelection.go: "Failed to update lock optimistically" err="Put \"https://10.0.1.11:6443/apis/coordination.k8s.io/v1/namespaces/kube-system/leases/kube-controller-manager?timeout=5s\": context deadline exceeded"
+E1207 01:12:11 leaderelection.go: "failed to renew lease" lease="kube-system/kube-controller-manager" err="context deadline exceeded"
+F1207 01:12:11 controllermanager.go: "leaderelection lost"
+
+# 同一時段：apiserver etcd_request_duration_seconds p99 = 2.1s（見 etcd disk latency）
+```
+
+</details>
+
+<details class="k-reveal">
+<summary>根因</summary>
+
+三個 KCM 都「Running」，但沒有一個能維持 leader。etcd 磁碟延遲讓 API Server 寫入 Lease 的延遲超過 renew deadline（預設 10s，重試間隔 2s），leader 依設計退出；下一個 instance 拿到 Lease 後要重新 LIST 並同步所有 informer，還沒做多少事又失去 Lease。結果是 controller **一直在啟動，幾乎沒有在 reconcile**。
+
+`Running` 不等於「在工作」：看 Lease 和 restart 次數，而不是 Pod status。
+
+</details>
+
+<details class="k-reveal">
+<summary>緩解 · 恢復驗證 · 預防</summary>
+
+**緩解：**
+
+1. 修上游：處理 [etcd disk latency](#etcd-disk-latency) 或 [API Server latency](#api-server-latency)。這才是根本。
+2. 暫時調大 `--leader-elect-lease-duration` / `--leader-elect-renew-deadline`，讓 leader 能撐過延遲尖峰；代價是真正故障時 failover 變慢。事後要改回來。
+
+**恢復驗證：**
+
+- Lease holder 穩定、`renewTime` 每 2 秒左右前進，KCM 不再重啟。
+- 卡住的 rollout 前進：新 ReplicaSet 建立，`observedGeneration` 追上 `generation`。
+- EndpointSlice 包含新 Pod；Namespace 刪除與 Job 都在前進。
+
+**預防：**
+
+- 告警：KCM / scheduler 的 restart 次數與 Lease holder 變動頻率。
+- 把「controller 一直重啟」視為 control plane 延遲的**早期訊號**。
+
+</details>
+
+<details class="k-reveal">
+<summary>面試追問</summary>
+
+- **為什麼失去 leader 要直接退出，而不是降級繼續跑？** 退出是最簡單、可證明安全的做法：保證同一時間只有一個 instance 寫入，避免 split brain。
+- **KCM 停止時，什麼會出問題？** Rollout、scale、Pod 補回、EndpointSlice 更新、Node NotReady 標記與驅逐、Namespace 刪除、GC、CSR 簽發。Running Pod 與既有 Service 規則仍正常。
+- **KCM 停止時 node 故障會怎樣？** Node lifecycle controller 在 KCM 裡，所以 node 不會被標成 `NotReady`、Pod 不會被驅逐，Service 可能持續把流量送到死掉的 node 上的 endpoint。
+- **cloud-controller-manager 負責什麼？** Node 初始化、雲端 route、`LoadBalancer` Service；它掛掉時新 node 會帶著 `node.cloudprovider.kubernetes.io/uninitialized` taint，LB 不會更新。
+
+</details>
+
+## Certificate expiration
+
+**症狀：** 某天 10:17 起，kube-scheduler 和 kube-controller-manager 同時開始 crash loop；管理員用 `admin.conf` 執行 `kubectl` 收到 `error: You must be logged in to the server (Unauthorized)`。這個 kubeadm cluster 已經 13 個月沒有升級。
+
+**相關架構：** kubeadm 產生的 CA 有效期 10 年，各元件的 client / serving 憑證有效期 1 年；`kubeadm upgrade` 時會自動更新。kubelet 的 client 憑證可以透過 CSR 自動輪替（`rotateCertificates`），但 kube-scheduler、kube-controller-manager、`admin.conf` 所用的 kubeconfig 憑證**不會**自己輪替。見 [Ch.06 Node registration and TLS bootstrap](/k8s-handbook/chapters/06-kubelet/#node-registration-and-tls-bootstrap)。
+
+<details class="k-reveal">
+<summary>提示：初步調查策略</summary>
+
+- **看錯誤從哪一端產生**：client 端看到 `x509: certificate has expired` → 對方的 **serving 憑證**過期；server 回 `401 Unauthorized` → 我方的 **client 憑證**過期，API Server 拒絕認證。
+- 「整點突然、多個元件同時」是憑證或 token 到期的指紋。
+- `kubectl` 本身可能也受影響：準備好在 node 上用 `openssl` 與 `kubeadm certs check-expiration` 直接檢查檔案。
+
+</details>
+
+<details class="k-reveal">
+<summary>假設與區分證據</summary>
+
+| 假設                               | 區分證據                                                           |
+| ---------------------------------- | ------------------------------------------------------------------ |
+| API Server serving 憑證過期        | **所有** client 都看到 x509 錯誤，包括 kubelet                     |
+| 元件 kubeconfig 的 client 憑證過期 | 受影響的元件收到 `401`；API Server log 有認證失敗；其他元件正常    |
+| apiserver → etcd client 憑證過期   | API Server `/readyz` 的 etcd 檢查失敗，log 中有對 etcd 的 TLS 錯誤 |
+| kubelet serving 憑證過期           | `kubectl logs/exec` 失敗並出現 x509，其他功能正常                  |
+| kubelet client 憑證輪替失敗        | 單一或少數 node `NotReady`；kubelet log 顯示憑證過期、CSR 未被核准 |
+
+</details>
+
+<details class="k-reveal">
+<summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
+
+```text title="模擬 (simulated) — cp-1"
+$ kubeadm certs check-expiration
+CERTIFICATE                EXPIRES                  RESIDUAL TIME   EXTERNALLY MANAGED
+admin.conf                 Dec 07, 2026 10:17 UTC   <invalid>       no
+apiserver                  Dec 07, 2026 10:17 UTC   <invalid>       no
+apiserver-etcd-client      Dec 07, 2026 10:17 UTC   <invalid>       no
+apiserver-kubelet-client   Dec 07, 2026 10:17 UTC   <invalid>       no
+controller-manager.conf    Dec 07, 2026 10:17 UTC   <invalid>       no
+scheduler.conf             Dec 07, 2026 10:17 UTC   <invalid>       no
+...
+CERTIFICATE AUTHORITY   EXPIRES                  RESIDUAL TIME
+ca                      Nov 05, 2034 10:17 UTC   7y              no
+
+$ crictl logs $(crictl ps -a --name kube-scheduler -q | head -1) 2>&1 | tail -1
+E1207 10:18:40 "Unhandled Error" err="... failed to list *v1.Pod: Unauthorized"
+```
+
+</details>
+
+<details class="k-reveal">
+<summary>根因</summary>
+
+Cluster 一年多沒有執行 `kubeadm upgrade`，kubeadm 管理的憑證在同一時刻全部到期。scheduler 和 controller-manager 的 client 憑證過期後，API Server 拒絕它們的認證（`401`），它們無法續約 leader Lease 而退出。`admin.conf` 同理。
+
+（模擬資料中 API Server 的 serving 憑證也過期了；外部 client 會同時看到 x509 錯誤。這也是為什麼「先看錯誤在哪一端產生」能快速定位。）
+
+</details>
+
+<details class="k-reveal">
+<summary>緩解 · 恢復驗證 · 預防</summary>
+
+**緩解：**
+
+1. 在每一台 control plane node 執行 `kubeadm certs renew all`。
+2. **重啟 control plane 的 static Pod**：元件不會自動重新載入憑證。kubeadm 文件建議暫時把 manifest 移出 `/etc/kubernetes/manifests/` 再放回（`kubectl` 無法刪除 static Pod）。
+3. 更新管理員使用的 `admin.conf`。
+4. 確認 kubelet 的 client 憑證輪替正常；若已過期，需要重新 bootstrap 該 node。
+
+**恢復驗證：**
+
+- `kubeadm certs check-expiration` 顯示剩餘時間約 1 年。
+- scheduler、controller-manager 的 Lease 恢復續約；新 Pod 可以被排程。
+- `kubectl logs/exec` 正常（驗證 apiserver ↔ kubelet 這條 TLS 路徑）。
+
+**預防：**
+
+- 告警 30 天內到期的憑證；API Server 會在 `apiserver_client_certificate_expiration_seconds` 記錄 client 憑證的剩餘壽命分佈。
+- 至少每年升級一次（kubeadm 升級時自動更新憑證），或建立自動更新的排程。
+- 啟用 kubelet 的 `rotateCertificates`；serving 憑證若用 `serverTLSBootstrap`，要有 CSR 核准機制。
+
+</details>
+
+<details class="k-reveal">
+<summary>面試追問</summary>
+
+- **為什麼 client 憑證過期回的是 401 而不是 TLS 錯誤？** API Server 的 TLS 握手要求但不強制 client 憑證；握手完成後，x509 authenticator 驗證失敗，request 以未認證處理並被拒絕。
+- **kubelet 的 client 憑證怎麼自動輪替？** kubelet 在到期前送出 CSR；kube-controller-manager 的 CSR approving controller 自動核准 node client CSR，signing controller 用 cluster CA 簽發。Serving 憑證預設不自動核准，因為它的 SAN 包含 node 自己宣稱的 IP 與 hostname，自動核准會讓 node 冒充其他身分。
+- **CA 過期怎麼辦？** 遠比元件憑證困難：要建立新 CA、讓所有元件同時信任新舊 CA，再逐步替換，需要事先規劃的 CA 輪替流程。
+- **Managed Kubernetes 會遇到這個問題嗎？** Control plane 憑證由 provider 管理；但你自己發的 client 憑證、webhook 的 serving 憑證、Ingress 憑證仍可能過期。
+
+</details>
+
+## Admission webhook timeout
+
+**症狀：** 14:05 起所有 namespace 都無法建立新 Pod。`kubectl apply` 卡約 10 秒後失敗，ReplicaSet 持續產生 `FailedCreate` event。已在執行的 Pod 不受影響。
+
+**相關架構：** 寫入 request 依序經過 mutating admission → schema validation → validating admission。Webhook 的 `failurePolicy` 預設 `Fail`，`timeoutSeconds` 預設 10 秒（範圍 1 到 30）。In-cluster webhook 後端是一個 Service，**API Server 必須能連到 webhook Pod**；API Server 在 control plane node 上，所以這條路徑會經過 Pod 網路與 NetworkPolicy。見 [Ch.02 Admission control](/k8s-handbook/chapters/02-api-server/#admission-control)。
+
+<details class="k-reveal">
+<summary>提示：初步調查策略</summary>
+
+- 讀 event 的**完整錯誤字串**，它已經告訴你是哪個 webhook、失敗的形式：`context deadline exceeded`（逾時）、`no endpoints available`（後端沒 Pod）、x509（憑證）、`connection refused`。
+- 「所有 namespace、只有寫入、約 10 秒」= 一個 `failurePolicy: Fail`、預設 timeout、範圍很大的 webhook。
+- 查 webhook 的後端 Pod 是否健康，以及 **API Server 到它**的網路路徑（不是從 cluster 內其他 Pod 測）。
+- 找最近的變更：webhook 版本、它的 namespace 的 NetworkPolicy、憑證。
+
+</details>
+
+<details class="k-reveal">
+<summary>假設與區分證據</summary>
+
+| 假設                                 | 區分證據                                                                                                             |
+| ------------------------------------ | -------------------------------------------------------------------------------------------------------------------- |
+| Webhook Pod 全部不存在               | 錯誤是 `no endpoints available for service`，**立即**失敗而不是等 10 秒                                              |
+| API Server 到 webhook Pod 的網路被擋 | 錯誤是 `context deadline exceeded`；webhook Pod Ready、從同 namespace 的 Pod 可連；剛新增 NetworkPolicy 或防火牆規則 |
+| Webhook 本身太慢                     | `apiserver_admission_webhook_admission_duration_seconds` 分佈整體右移；webhook log 有處理但很慢（例如呼叫外部 API）  |
+| Webhook serving 憑證問題             | 錯誤包含 x509；`caBundle` 與實際憑證不符                                                                             |
+
+</details>
+
+<details class="k-reveal">
+<summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
+
+```text title="模擬 (simulated)"
+$ kubectl get events -n shop --field-selector reason=FailedCreate | tail -1
+2m  Warning  FailedCreate  replicaset/web-6d8f  Error creating: Internal error occurred: failed calling webhook "validate.policy.example.com": failed to call webhook: Post "https://policy-webhook.policy-system.svc:443/validate?timeout=10s": context deadline exceeded
+
+$ kubectl get validatingwebhookconfiguration policy-validate -o jsonpath='{.webhooks[0].failurePolicy} {.webhooks[0].timeoutSeconds} {.webhooks[0].namespaceSelector}{"\n"}'
+Fail 10 {}
+
+$ kubectl -n policy-system get pods -o wide
+NAME                    READY  STATUS   NODE
+policy-webhook-5c7d-a   1/1    Running  node-4
+policy-webhook-5c7d-b   1/1    Running  node-9
+
+$ kubectl -n policy-system get networkpolicy
+NAME               POD-SELECTOR   AGE
+default-deny-all   <none>         47m
+# GitOps commit 13:58「all namespaces: add default-deny ingress」
+```
+
+```text title="模擬 (simulated) — metric"
+apiserver_admission_webhook_admission_duration_seconds p99{name="validate.policy.example.com"}
+  13:50  0.012s
+  14:10  10.0s
+apiserver_admission_webhook_request_total{name="validate.policy.example.com",code="0"}  急遽上升
+```
+
+</details>
+
+<details class="k-reveal">
+<summary>根因</summary>
+
+一個「所有 namespace 預設拒絕 ingress」的 GitOps 變更也套用到 `policy-system`。Webhook Pod 健康，但 API Server（來源是 control plane node 的 IP）到 webhook Pod 的流量被 NetworkPolicy 擋下。每一個 Pod 建立都要等滿 10 秒 timeout，然後依 `failurePolicy: Fail` 被拒絕；`namespaceSelector` 是空的，所以影響所有 namespace，包括 `kube-system`。
+
+</details>
+
+<details class="k-reveal">
+<summary>緩解 · 恢復驗證 · 預防</summary>
+
+**緩解：**
+
+1. **最快的止血**：修改 webhook configuration，把 `failurePolicy` 暫時改成 `Ignore`，或縮小 `namespaceSelector`，必要時暫時移除該 configuration。API Server 不會把 ValidatingWebhookConfiguration 與 MutatingWebhookConfiguration 的寫入送進 webhook（`IsExemptAdmissionConfigurationResource`），所以這個修改本身不會被卡住。
+2. 修正根因：在 `policy-system` 加入允許 control plane 來源連到 webhook port 的 NetworkPolicy，再把 `failurePolicy` 改回來。
+3. 記錄止血期間沒有經過該 policy 檢查的物件，事後補審。
+
+**恢復驗證：**
+
+- 該 webhook 的 latency p99 回到毫秒等級；`FailedCreate` 不再出現。
+- 卡住的 ReplicaSet 補齊 Pod；用一個測試 Pod 驗證 policy 確實有在執行（不只是被 `Ignore` 放行）。
+
+**預防：**
+
+- Webhook 用 `namespaceSelector` 排除 `kube-system` 與 webhook 自己的 namespace，避免 webhook 擋住自己的恢復。
+- `timeoutSeconds` 設小（例如 2 到 5 秒）；用 `matchConditions` 縮小範圍。
+- Webhook 多 replica、跨 node、加 PDB；告警 webhook latency 與錯誤。
+- 能用 ValidatingAdmissionPolicy（GA v1.30）或 MutatingAdmissionPolicy（GA v1.36）的 in-process CEL 表達的規則，就不要用 webhook。
+
+</details>
+
+<details class="k-reveal">
+<summary>面試追問</summary>
+
+- **`failurePolicy: Fail` 和 `Ignore` 怎麼選？** 安全相關（禁止特權容器）傾向 `Fail`，但要配合高可用與縮小範圍；功能性的 mutating（加 label）可以 `Ignore`。核心問題是：「webhook 掛掉時，你寧願 cluster 停止變更，還是放行未檢查的物件？」
+- **Webhook 自我鎖死是怎麼發生的？** Webhook 攔截所有 Pod 建立；它自己的 Pod 全部消失（node 故障）；新的 webhook Pod 無法建立，因為建立 Pod 要先通過 webhook。用 `namespaceSelector` 排除自己的 namespace 即可避免。
+- **為什麼 10 秒的 timeout 會造成連鎖效應？** 每個請求佔住 API Server 的並行額度 10 秒；controller 的重試會讓 APF 的 queue 被佔滿，影響其他無關的 request。
+- **Mutating webhook 為什麼可能被呼叫兩次？** `reinvocationPolicy: IfNeeded` 時，若後續的 mutation 改變了物件，webhook 會被再呼叫一次，所以 webhook 必須是 idempotent。
+
+</details>

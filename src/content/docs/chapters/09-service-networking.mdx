@@ -1,0 +1,684 @@
+---
+title: 09 · Service Networking
+description: ClusterIP allocation, EndpointSlices, kube-proxy iptables, nftables and IPVS modes, Service load balancing, DNAT, SNAT and conntrack, NodePort and LoadBalancer, traffic policies and traffic distribution, headless Services, CoreDNS and Pod DNS resolution, Ingress and Gateway API, and Service troubleshooting.
+---
+
+import Question from '../../../components/Question.astro';
+import { Steps } from '@astrojs/starlight/components';
+
+## Learning Objectives
+
+[Ch.08](/k8s-handbook/chapters/08-networking/) 讓 Pod 之間能互通；這章談的是「**穩定的名字與位址**」怎麼疊在會一直換 IP 的 Pod 上。面試會考：
+
+- Service ClusterIP 為什麼是**虛擬**的：沒有任何介面擁有它，它只存在於每個 node 的封包改寫規則裡。
+- 從建立 Service 到流量抵達 Pod 的完整控制路徑：kube-apiserver 分配 IP → EndpointSlice controller → kube-proxy / CoreDNS / 雲端 LB controller。
+- kube-proxy iptables、nftables、IPVS 三種模式的資料結構差異，以及 IPVS 在 v1.35 起 deprecated 的版本時程。
+- DNAT / SNAT / conntrack 在 ClusterIP、NodePort、LoadBalancer 各自發生在哪裡；`externalTrafficPolicy`、`internalTrafficPolicy`、`trafficDistribution` 的取捨。
+- Pod 的 DNS 解析（`ndots:5`、search domains）、CoreDNS 的角色、常見的 DNS 延遲與 timeout 成因；Ingress 與 Gateway API 的定位。
+
+## Mental Model
+
+> **Service = 穩定的名字 + 虛擬 IP + selector。** Selector 由 EndpointSlice controller 轉成「目前有哪些 Pod IP:port 可用」；每個 node 上的 service proxy（kube-proxy 或 eBPF）把「打到虛擬 IP 的封包」改寫成「打到某個 Pod IP」。DNS 只負責把名字變成虛擬 IP（或 headless 時直接變成 Pod IP）。
+
+| 類型 / 變體                   | Client 拿到什麼              | 資料平面做什麼                                                          |
+| ----------------------------- | ---------------------------- | ----------------------------------------------------------------------- |
+| `ClusterIP`（預設）           | 一個虛擬 IP（VIP）           | 每個 node 對 VIP:port 做 DNAT 到某個 backend                            |
+| `NodePort`                    | 每個 node IP 上的同一個 port | ClusterIP 的一切，加上 node IP:nodePort 的 DNAT（通常還有 SNAT）        |
+| `LoadBalancer`                | 外部 LB 的 IP / hostname     | 雲端 controller 建 LB 指向 nodes（或直接指向 Pods）；node 上同 NodePort |
+| Headless（`clusterIP: None`） | DNS 直接回傳 Pod IP          | **沒有** VIP、kube-proxy 不處理、沒有負載平衡                           |
+| `ExternalName`                | DNS CNAME                    | 只有 DNS，沒有任何封包改寫                                              |
+
+:::note[Service IP 不是普通位址]
+你 `ping` 不到 ClusterIP 是正常的：iptables / nftables 模式只對 Service 定義的 protocol + port 做 DNAT，ICMP 沒有對應規則。nftables 模式甚至會對 ClusterIP 上**未定義的 port** 直接 reject（`pkg/proxy/nftables/proxier.go`：`Reject traffic to invalid ports of ClusterIPs`）。
+:::
+
+## Architecture
+
+```mermaid
+flowchart LR
+  accTitle: Control path from a Service object to programmed data planes
+  accDescr: A user creates a Service. kube-apiserver allocates a ClusterIP from a ServiceCIDR and records it as an IPAddress object, and allocates a NodePort if needed. The EndpointSlice controller in kube-controller-manager watches Services and Pods and writes EndpointSlices. kube-proxy on every node, CoreDNS, the cloud controller manager's service controller and Gateway or Ingress controllers all watch Services and EndpointSlices through kube-apiserver and program their own data planes.
+  user[kubectl / GitOps]:::ext -->|"POST Service"| api["kube-apiserver<br/>ClusterIP + NodePort allocation"]:::cp
+  api --> etcd[(etcd)]:::store
+  esc["EndpointSlice controller<br/>kube-controller-manager"]:::cp -. "watch Services, Pods" .-> api
+  esc -->|"write EndpointSlices"| api
+  kp["kube-proxy<br/>every node"]:::node -. "watch Services,<br/>EndpointSlices" .-> api
+  dns[CoreDNS]:::node -. watch .-> api
+  ccm["cloud-controller-manager<br/>service controller"]:::cp -. watch .-> api
+  gw["Gateway / Ingress<br/>controller"]:::net -. watch .-> api
+  kp --> rules["iptables / nftables / IPVS<br/>rules on each node"]:::net
+  ccm --> lb["Cloud load balancer"]:::ext
+  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
+  classDef store fill:#ede9fe,stroke:#7c3aed,color:#0f172a
+  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
+  classDef net fill:#ffedd5,stroke:#ea580c,color:#0f172a
+  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
+```
+
+每個元件只負責一段，彼此**只透過 API** 溝通：
+
+| 元件                            | 擁有的狀態                                          | 輸出                                                 |
+| ------------------------------- | --------------------------------------------------- | ---------------------------------------------------- |
+| kube-apiserver                  | ClusterIP（ServiceCIDR / IPAddress）、NodePort 分配 | `spec.clusterIPs`、`spec.ports[].nodePort`           |
+| EndpointSlice controller（KCM） | 無；從 Service selector + Pod 狀態推導              | EndpointSlices（含 `ready`/`serving`/`terminating`） |
+| kube-proxy（每個 node）         | 本機 kernel 規則                                    | iptables / nftables / IPVS 規則、conntrack 清理      |
+| CoreDNS                         | 記憶體中的 informer cache                           | A / AAAA / SRV / PTR / CNAME 回應                    |
+| cloud-controller-manager        | 雲端 LB 資源                                        | `status.loadBalancer.ingress`                        |
+| Gateway / Ingress controller    | 自己的 proxy（Envoy、NGINX…）或雲端 L7 LB           | L7 routing，通常**直接**打 Pod IP                    |
+
+因為每個 node 的 kube-proxy 各自 watch、各自寫規則，**Service 的資料平面是最終一致的**：一個 endpoint 被移除時，不同 node 在不同時間點停止送流量給它（見 [Graceful termination](#graceful-termination-and-endpoint-propagation)）。
+
+## Internal Mechanism
+
+### ClusterIP and NodePort allocation
+
+- kube-apiserver 從 `--service-cluster-ip-range` 分配 ClusterIP。`MultiCIDRServiceAllocator` 在 v1.33 GA（v1.34 起鎖定為預設）：每個已分配的 IP 都是一個 `IPAddress` 物件，可用範圍是 `ServiceCIDR` 物件（開機時從 flag 建立名為 `kubernetes` 的預設 ServiceCIDR），因此**可以在執行中新增 Service 範圍**。
+- ClusterIP 範圍分成兩個 band：`min(max(16, cidrSize / 16), 256)` 個位址的下段保留給手動指定，動態分配優先用上段，避免手動指定與自動分配撞號（`reference/networking/virtual-ips.md`）。
+- NodePort 預設範圍 `30000-32767`，同樣分成 static band（`30000-30085`）與 dynamic band（`30086-32767`）。
+- `default/kubernetes` Service 指向 kube-apiserver 本身，是 in-cluster client 找到 API 的方式。
+
+### EndpointSlices
+
+EndpointSlice controller（kube-controller-manager）watch Services 與 Pods，為每個有 selector 的 Service 維護一組 EndpointSlice：
+
+| 屬性       | 行為                                                                                                                 |
+| ---------- | -------------------------------------------------------------------------------------------------------------------- |
+| 大小       | 預設每個 slice 最多 100 個 endpoints（`--max-endpoints-per-slice`，上限 1000）                                       |
+| Conditions | `ready`（≈ serving 且非 terminating）、`serving`（readiness 通過）、`terminating`（Pod 有 deletionTimestamp）        |
+| 擁有者     | ownerReference 指向 Service，label `kubernetes.io/service-name`；`endpointslice.kubernetes.io/managed-by` 標示管理者 |
+| 拓撲       | 每個 endpoint 帶 `nodeName`、`zone`，以及給 topology-aware routing 用的 hints                                        |
+| 更新策略   | 優先**減少更新次數**而不是填滿 slice：寧可新建一個 slice，也不更新多個                                               |
+
+為什麼取代 Endpoints：舊的 Endpoints 物件一個 Service 只有一個，5,000 個 Pod 的 Service 每變一個 Pod 就要把整個大物件推給**每個 node 的 kube-proxy**。EndpointSlice 把變更切小，watch 流量與 apiserver / etcd 的寫入都下降。Endpoints API 在 **v1.33 deprecated**；EndpointSlice mirroring controller 仍會把手寫的 Endpoints 鏡像成 EndpointSlices。
+
+:::caution[Client 必須去重]
+同一個 endpoint 可能短暫出現在兩個 slice 中（不同 slice 的 watch event 到達時間不同）。消費者必須合併同一 Service 的所有 slices 並去重；kube-proxy 的 `pkg/proxy/endpointslicecache.go` 是參考實作。
+:::
+
+### kube-proxy architecture
+
+kube-proxy 是一個標準的 informer-based controller（[Ch.05](/k8s-handbook/chapters/05-controllers/#shared-informers)），只是它的「reconcile 目標」是本機 kernel：
+
+<Steps>
+
+1. Informers watch Services、EndpointSlices（以及 Node，用於 topology 與 `nodePortAddresses`）。
+2. `ServiceChangeTracker` / `EndpointsChangeTracker` 累積變更。
+3. Sync loop 依 `minSyncPeriod`（預設 1s）合併變更後寫入 kernel；`syncPeriod`（預設 30s）做週期性的完整檢查與清理（`pkg/proxy/apis/config/v1alpha1/defaults.go`）。
+4. 寫完規則後清除 UDP 的 stale conntrack entries（`pkg/proxy/conntrack/cleanup.go`）。
+5. 在 `:10256/healthz` 回報健康（雲端 LB 的 health check 目標），`/livez` 只看規則同步進度。
+
+</Steps>
+
+kube-proxy 掛掉時，**既有規則留在 kernel 裡繼續運作**，只是不再更新：新 Service、endpoint 變化不會生效，被刪除的 Pod 仍可能收到流量。
+
+### iptables mode
+
+v1.37 在 Linux 上未指定模式時仍預設 `iptables`（`cmd/kube-proxy/app/server_linux.go`），upstream 文件說明未來版本會把預設改成 `nftables`，因此**建議明確設定 mode**，避免升級時被改變。
+
+```mermaid
+flowchart LR
+  accTitle: iptables NAT chains for a ClusterIP Service with three endpoints
+  accDescr: Packets from Pods enter PREROUTING and packets from host processes enter OUTPUT; both jump to KUBE-SERVICES. A rule matching the ClusterIP and port jumps to the per-Service chain KUBE-SVC. That chain marks off-cluster sources for masquerade, then picks an endpoint chain: the first with probability one third, the second with probability one half of the remainder, and the third unconditionally. Each KUBE-SEP chain marks hairpin traffic for masquerade and DNATs to the Pod IP and port. In POSTROUTING, KUBE-POSTROUTING masquerades packets carrying the mark.
+  pre["PREROUTING<br/>(from Pods)"]:::net --> svcs[KUBE-SERVICES]:::net
+  out["OUTPUT<br/>(from host)"]:::net --> svcs
+  svcs -->|"-d 10.96.12.34 --dport 80"| svc["KUBE-SVC-…<br/>shop/web:http"]:::net
+  svc -->|"p = 1/3"| sepa["KUBE-SEP-A<br/>DNAT 10.244.1.10:8080"]:::node
+  svc -->|"p = 1/2"| sepb["KUBE-SEP-B<br/>DNAT 10.244.2.20:8080"]:::node
+  svc -->|"else"| sepc["KUBE-SEP-C<br/>DNAT 10.244.3.30:8080"]:::node
+  sepa & sepb & sepc --> post["POSTROUTING → KUBE-POSTROUTING<br/>MASQUERADE if mark 0x4000"]:::net
+  classDef net fill:#ffedd5,stroke:#ea580c,color:#0f172a
+  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
+```
+
+```text
+# 模擬 (simulated) — iptables-save -t nat（節錄，chain hash 已縮短）
+-A PREROUTING -m comment --comment "kubernetes service portals" -j KUBE-SERVICES
+-A OUTPUT -m comment --comment "kubernetes service portals" -j KUBE-SERVICES
+-A KUBE-SERVICES -d 10.96.12.34/32 -p tcp -m comment --comment "shop/web:http cluster IP" -m tcp --dport 80 -j KUBE-SVC-WEB
+-A KUBE-SVC-WEB ! -s 10.244.0.0/16 -d 10.96.12.34/32 -p tcp -m tcp --dport 80 -j KUBE-MARK-MASQ
+-A KUBE-SVC-WEB -m statistic --mode random --probability 0.3333333333 -j KUBE-SEP-A
+-A KUBE-SVC-WEB -m statistic --mode random --probability 0.5000000000 -j KUBE-SEP-B
+-A KUBE-SVC-WEB -j KUBE-SEP-C
+-A KUBE-SEP-A -s 10.244.1.10/32 -j KUBE-MARK-MASQ
+-A KUBE-SEP-A -p tcp -m tcp -j DNAT --to-destination 10.244.1.10:8080
+-A KUBE-MARK-MASQ -j MARK --set-xmark 0x4000/0x4000
+-A KUBE-POSTROUTING -m mark ! --mark 0x4000/0x4000 -j RETURN
+-A KUBE-POSTROUTING -j MARK --set-xmark 0x4000/0x0
+-A KUBE-POSTROUTING -j MASQUERADE --random-fully
+```
+
+逐行讀（對照 `pkg/proxy/iptables/proxier.go`）：
+
+- **負載平衡是機率鏈**：第 i 條規則的機率是 `1/(n−i)`，最後一條無條件命中，所以每個 endpoint 的整體機率都是 `1/n`。機率字串由 `computeProbability` 以 `%0.10f` 產生。這是**每條新連線**隨機選，不是 round-robin，也不考慮後端負載。
+- **選擇只發生在第一個封包**：DNAT 的結果存進 conntrack，同一條連線的後續封包與回程直接照表改寫（[Ch.08 Connection tracking](/k8s-handbook/chapters/08-networking/#connection-tracking)）。這也是 HTTP/2、gRPC 長連線「黏在」單一 Pod 上的原因。
+- **Masquerade 用 mark 延後決定**：`KUBE-MARK-MASQ` 只打 mark（`masqueradeBit` 預設 14 → `0x4000`），真正的 SNAT 在 `KUBE-POSTROUTING` 做，並使用 `--random-fully` 降低 source port 衝突。
+- **Hairpin**：`KUBE-SEP-*` 的第一條規則對「來源就是這個 endpoint 自己」的封包打 masquerade mark。Pod 經由 Service 連到自己時，若不 SNAT，回程會直接從 Pod 內部回到自己、繞過反向 DNAT。
+- **沒有 endpoints**：Service 完全沒有 endpoint 時規則是 `REJECT`，client 立即收到錯誤，而不是 timeout。
+- **成本**：`KUBE-SERVICES` 是線性比對，規則數隨 Service 數與 endpoint 數成長。v1.28 起 iptables 模式只更新有變更的 Service 規則，不再每次重寫全部。
+
+### nftables mode
+
+`nftables` 模式在 **v1.33 GA**（`NFTablesProxyMode`），需要 kernel 5.13+。它不是把 iptables 規則翻譯過去，而是換了資料結構：
+
+- 所有規則放在專屬的 `kube-proxy` table 中，不和其他程式的 iptables 規則混在一起。
+- **Verdict map 查表**：`service-ips` map 以 `ip . protocol . port` 為 key 直接跳到該 Service 的 chain；NodePort 用 `service-nodeports` map。比對成本不隨 Service 數量線性成長。
+- Endpoint 選擇用 `numgen random mod N` 搭配 map，而不是機率鏈（`pkg/proxy/nftables/proxier.go`）。
+- 與 iptables 模式的行為差異：NodePort 預設只在 node 的 primary IP 上（`--nodeport-addresses primary`）；不幫你在 host 防火牆開 NodePort；不預設安裝 kernel < 6.1 的 conntrack workaround（需要時用 `--conntrack-tcp-be-liberal`）；localhost NodePort 需要 v1.37 alpha 的 `KubeProxyNFTablesLocalhostNodePorts`。
+
+### IPVS mode and its lifecycle
+
+IPVS 是 kernel 的 L4 load balancer：每個 Service 是一個 virtual server，endpoints 是 real servers，並提供多種 scheduler（`rr`、`lc`、`sh` 等）。它曾被推薦給大型叢集，但：
+
+| 版本  | 狀態                                                                                                                             |
+| ----- | -------------------------------------------------------------------------------------------------------------------------------- |
+| v1.35 | `ipvs` 模式 **deprecated**（upstream 文件 feature-state）                                                                        |
+| v1.37 | 仍可用；kube-proxy 啟動時記錄錯誤並發出 `IPVSDeprecation` event；新增 `KubeProxyIPVS` feature gate（Deprecated 階段，預設 true） |
+| v1.40 | 預計**預設停用**，可用 `KubeProxyIPVS` gate 重新開啟                                                                             |
+| v1.43 | 預計**完全移除**                                                                                                                 |
+
+Upstream 給的理由：kernel IPVS API 與 Kubernetes Services API 的語意不合，`ipvs` backend 始終無法完整實作 Service 的所有邊角行為；iptables 模式的效能也已大幅改善。遷移目標是 `nftables`（kube-proxy 的訊息原文：`Migrate to the 'nftables' proxier instead.`）。IPVS 模式仍需要 iptables 處理 masquerade 與部分過濾，所以它從來不是「完全不用 iptables」。
+
+### Service load balancing and session affinity
+
+- iptables / nftables：每條新連線隨機選 backend；`sessionAffinity: ClientIP` 用 `recent` module（iptables）記住來源 IP，預設黏 10800 秒（3 小時）。
+- **Connection-level，不是 request-level**：kube-proxy 平衡的是 L4 連線。HTTP keep-alive、HTTP/2、gRPC 會在一條連線上送大量 request，造成嚴重不均，需要 client-side load balancing（gRPC 的 `round_robin` + headless Service）、L7 proxy 或 service mesh。
+- 新加入的 Pod 不會分到既有長連線的流量；scale out 之後負載不均常是這個原因。
+
+### DNAT, SNAT and conntrack for Services
+
+| 情境                                              | DNAT                       | SNAT（masquerade）                                |
+| ------------------------------------------------- | -------------------------- | ------------------------------------------------- |
+| Pod → ClusterIP（cluster 內來源）                 | VIP → Pod IP               | 否；backend 看到 client Pod IP                    |
+| Host process / cluster 外來源 → ClusterIP         | VIP → Pod IP               | 是（來源不在 cluster CIDR 時打 mark）             |
+| Pod → 經 Service 連回自己（hairpin）              | VIP → 自己                 | 是                                                |
+| 外部 → NodePort，`externalTrafficPolicy: Cluster` | nodeIP:nodePort → Pod IP   | 是，backend 看到的是 node IP（可能是另一個 node） |
+| 外部 → NodePort，`externalTrafficPolicy: Local`   | nodeIP:nodePort → 本機 Pod | **否**，保留 client IP                            |
+
+UDP 沒有連線結束的訊號，conntrack entry 只能 timeout。若 backend Pod 換掉而舊 entry 還在，client 的 UDP 封包會繼續被 DNAT 到不存在的 IP。kube-proxy 在每次同步後掃描 conntrack，**刪除 UDP Service 中「沒有指向任何 serving endpoint」的 entry**（`pkg/proxy/conntrack/cleanup.go`）。這對 DNS（CoreDNS Pod 重啟）特別重要。
+
+### NodePort and LoadBalancer
+
+- **NodePort**：kube-proxy 在每個 node 上把 `nodeIP:nodePort` DNAT 到 backend。任何 node 都能接流量，不論它有沒有 backend Pod（`externalTrafficPolicy: Cluster` 時）。
+- **LoadBalancer**：Kubernetes 本身不建 LB。cloud-controller-manager 的 service controller（或 MetalLB、AWS Load Balancer Controller 等）watch Service、建立外部 LB、把位址寫回 `status.loadBalancer.ingress`。
+  - 預設 LB 的 target 是所有 node 的 NodePort；`allocateLoadBalancerNodePorts: false` 讓「直接打 Pod IP」的實作（例如 VPC-native 的 IP target mode）不浪費 NodePort。
+  - `loadBalancerClass` 讓多個 LB 實作共存；設定後預設的雲端 controller 會忽略該 Service。
+  - `status.loadBalancer.ingress[].ipMode`（v1.32 GA，KEP-1860）：`VIP`（預設，kube-proxy 會把 LB IP 也當成本機 VIP 處理，cluster 內打 LB IP 會被短路到 backend）或 `Proxy`（流量必須真的經過 LB，例如 LB 要做 TLS 終結或 PROXY protocol）。
+
+### Traffic policies and traffic distribution
+
+| 欄位                    | 作用範圍                                         | 行為                                                                                                                             |
+| ----------------------- | ------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------- |
+| `externalTrafficPolicy` | NodePort / LoadBalancer / externalIPs 的外部流量 | `Cluster`：任何 node 都轉，可能 SNAT；`Local`：只轉給本機 endpoint，保留 client IP，本機沒有就丟                                 |
+| `internalTrafficPolicy` | Cluster 內部到 ClusterIP 的流量                  | `Local`：只送本機 endpoint，沒有就**丟棄**（適合 node-local DaemonSet，如 log / DNS cache agent）                                |
+| `trafficDistribution`   | 偏好，不是硬性限制                               | `PreferSameZone`（`PreferClose` 是舊別名，deprecated）、`PreferSameNode`（v1.35 GA）；同拓撲沒有 endpoint 時 fallback 到其他地方 |
+
+`externalTrafficPolicy: Local` 的配套：apiserver 分配 `healthCheckNodePort`，kube-proxy 在該 port 回報「本機是否有 endpoint」，雲端 LB 據此只把流量送到有 Pod 的 node。代價是**負載不均**：LB 平均分給 node，而不是平均分給 Pod；node A 有 1 個 Pod、node B 有 5 個 Pod 時，A 上的 Pod 承受與 B 上 5 個 Pod 總和相同的流量。
+
+優先順序：任一 traffic policy 設為 `Local` 時，它優先於 `trafficDistribution`；`service.kubernetes.io/topology-mode: Auto` annotation 存在時優先於 `trafficDistribution`。
+
+### Headless Services and ExternalName
+
+- **Headless**（`clusterIP: None`）：沒有 VIP、kube-proxy 不處理。有 selector 時 EndpointSlices 照常產生，DNS 對 Service 名稱回傳**所有 ready Pod 的 A / AAAA records**。
+- StatefulSet 搭配 headless Service（`serviceName`）讓每個 Pod 有穩定的 DNS 名稱：`<pod>.<service>.<ns>.svc.cluster.local`（由 Pod 的 `hostname` + `subdomain` 產生）。Peer discovery（etcd、Kafka、ZooKeeper）靠的就是這個。
+- 預設只有 ready endpoints 會出現在 DNS；`publishNotReadyAddresses: true` 讓 Pod 在 ready 之前就能被同伴找到（叢集初始化時常用）。
+- **ExternalName**：DNS CNAME，沒有 proxy。HTTP `Host` header 與 TLS SNI 仍是 client 使用的名稱，常導致外部服務拒絕請求。
+
+### CoreDNS and Pod DNS resolution
+
+kubelet 為每個 `dnsPolicy: ClusterFirst`（**預設值**；`Default` 反而是「繼承 node 設定」）的 Pod 產生 `/etc/resolv.conf`（`pkg/kubelet/network/dns/dns.go`）：
+
+```text
+# 模擬 (simulated) — namespace shop 的 Pod 內 /etc/resolv.conf
+nameserver 10.96.0.10
+search shop.svc.cluster.local svc.cluster.local cluster.local
+options ndots:5
+```
+
+- `nameserver` 是 kube-dns Service 的 ClusterIP，所以 DNS 查詢本身也要經過 kube-proxy 的 DNAT 與 conntrack。
+- **`ndots:5`**：名稱中的點少於 5 個時，resolver 先依序套用 search domains，最後才查原名。Search list 最多 32 個 domains。
+
+查詢 `api.example.com`（只有 2 個點）時，glibc resolver 依序送出（**A 與 AAAA 各一份**）：
+
+| 順序 | 查詢名稱                                 | 結果     |
+| ---- | ---------------------------------------- | -------- |
+| 1    | `api.example.com.shop.svc.cluster.local` | NXDOMAIN |
+| 2    | `api.example.com.svc.cluster.local`      | NXDOMAIN |
+| 3    | `api.example.com.cluster.local`          | NXDOMAIN |
+| 4    | `api.example.com`                        | 成功     |
+
+也就是最多 8 個查詢才解析一個外部名稱。解法：使用 FQDN 結尾加點（`api.example.com.`）、對特定 Pod 調低 `dnsConfig.options` 的 `ndots`、或靠 CoreDNS `cache` 與 NodeLocal DNSCache 降低成本。
+
+預設 Corefile（`tasks/administer-cluster/dns-custom-nameservers.md`）的關鍵 plugins：
+
+| Plugin                       | 作用                                                                                    |
+| ---------------------------- | --------------------------------------------------------------------------------------- |
+| `kubernetes`                 | 用 informer watch Services / EndpointSlices，回答 `cluster.local` 的查詢；`ttl 30`      |
+| `forward . /etc/resolv.conf` | 其他名稱轉給 CoreDNS Pod 所在 node 的 upstream resolver                                 |
+| `cache 30`                   | 快取回應 30 秒                                                                          |
+| `loop`                       | 偵測轉發迴圈（例如 node 的 resolv.conf 指向 127.0.0.53 的 systemd-resolved stub）並終止 |
+| `health` / `ready`           | Liveness（含 `lameduck 5s`）與 readiness                                                |
+
+**NodeLocal DNSCache** 在每個 node 跑一個 DaemonSet 快取，Pod 的查詢打到本機的 link-local 位址：跳過 DNAT 與 conntrack（減少 [conntrack races](https://github.com/kubernetes/kubernetes/issues/56903) 與 UDP entry 佔滿 table），快取 miss 時改用 TCP 連 CoreDNS（`tasks/administer-cluster/nodelocaldns.md`）。
+
+### Ingress and Gateway API
+
+| 面向     | Ingress                                            | Gateway API                                                                                                 |
+| -------- | -------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| 狀態     | `networking.k8s.io/v1`，**API 已凍結**，不再加功能 | Out-of-tree CRDs（`gateway.networking.k8s.io`），upstream 推薦的後繼者                                      |
+| 資源模型 | 單一 Ingress 物件                                  | **Role-oriented**：GatewayClass（基礎設施提供者）→ Gateway（叢集管理者）→ HTTPRoute / GRPCRoute（應用團隊） |
+| 協定     | HTTP(S) only                                       | HTTP、gRPC，以及 TLS / TCP / UDP routes（依實作支援程度）                                                   |
+| 進階功能 | 靠各家 annotation，不可攜                          | Header matching、權重分流、mirroring、跨 namespace 委派（ReferenceGrant）寫進 spec                          |
+
+兩者都只是 API；真正處理流量的是 controller 部署的 proxy（Envoy、NGINX、HAProxy）或雲端 L7 LB。大多數實作**直接打 Pod IP**（從 EndpointSlices 取得），不經過 ClusterIP，所以 L7 proxy 自己負責 per-request 負載平衡、重試與 health check。
+
+### Graceful termination and endpoint propagation
+
+```mermaid
+sequenceDiagram
+  accTitle: Race between Pod shutdown and endpoint removal during termination
+  accDescr: When a Pod is deleted, kube-apiserver sets its deletionTimestamp. Two independent chains start in parallel. The kubelet runs the preStop hook and then sends SIGTERM to the container. Separately, the EndpointSlice controller marks the endpoint terminating and not ready, and kube-proxy on every node, ingress controllers and load balancers then stop sending new connections, each after its own delay. If the process exits before every data plane has been updated, some clients get connection refused or resets.
+  autonumber
+  participant A as kube-apiserver
+  participant K as kubelet (Pod's node)
+  participant E as EndpointSlice controller
+  participant P as kube-proxy (every node)
+  participant L as Ingress / cloud LB
+  Note over A: DELETE Pod → deletionTimestamp set
+  par Shutdown path
+    A--)K: watch event
+    K->>K: preStop hook, then SIGTERM
+  and Endpoint removal path
+    A--)E: watch event
+    E->>A: endpoint ready=false, terminating=true
+    A--)P: EndpointSlice update
+    P->>P: rewrite rules (minSyncPeriod)
+    A--)L: EndpointSlice update / health check fails
+  end
+  Note over K,L: If the app exits before steps 7–9 finish everywhere,<br/>new connections hit a dead Pod
+```
+
+刪除 Pod 時，「停止 process」與「把 Pod 從所有資料平面移除」是**兩條平行、互不等待**的路徑。後者要經過 EndpointSlice controller、apiserver、每個 node 的 kube-proxy 同步、ingress controller 與雲端 LB 的 health check，每一段都有延遲。Readiness probe 無法解決這個問題，因為 Pod 被刪除後 endpoint 本來就會被標成 not ready，慢的是**傳播**。
+
+實務做法：
+
+1. `preStop` 加一段短暫的等待（`sleep` lifecycle handler 由 kubelet 執行，image 內不需要 `sleep` binary），讓移除 endpoint 的變更先傳播出去。
+2. 應用收到 SIGTERM 後**繼續服務既有與新進連線**一小段時間，關閉 keep-alive，再優雅結束。
+3. `terminationGracePeriodSeconds` 必須大於 preStop 等待加上 drain 時間。
+4. 對外流量搭配 `externalTrafficPolicy: Local` 時，kube-proxy 在本機所有 endpoint 都 terminating 時仍會把流量送給 serving 中的 terminating endpoints（`ProxyTerminatingEndpoints`，v1.28 GA），讓 LB 有時間發現 health check 失敗。
+
+## Component Interactions
+
+| 互動                                    | 介面                             | 失敗時的表現                                                               |
+| --------------------------------------- | -------------------------------- | -------------------------------------------------------------------------- |
+| Client → kube-apiserver（建立 Service） | HTTPS                            | ServiceCIDR 用完 → 建立失敗，訊息指出無法分配 IP                           |
+| EndpointSlice controller → API          | HTTPS watch + write              | KCM 掛掉 → endpoints 不再更新；新 Pod 不會加入、刪除的 Pod 不會移除        |
+| kube-proxy → API                        | HTTPS watch                      | kube-proxy 掛掉 → 該 node 規則凍結；`/healthz` 失敗讓 LB 移除該 node       |
+| kube-proxy → kernel                     | iptables-restore / nft / netlink | 規則同步慢：`sync_proxy_rules_duration_seconds` 升高，新 endpoint 延遲生效 |
+| Pod → CoreDNS                           | UDP / TCP 53 經 ClusterIP DNAT   | CoreDNS 不可用或過載 → 所有依賴名稱的連線失敗；conntrack race → 5 秒延遲   |
+| CoreDNS → API                           | HTTPS watch                      | Watch 中斷時以 cache 回應，記錄可能過時                                    |
+| CCM service controller → 雲端 API       | 雲端 API                         | LB 建立失敗 → `EXTERNAL-IP` 一直 `<pending>`，Service events 有錯誤        |
+| Ingress / Gateway controller → API      | HTTPS watch                      | Routes / endpoints 不更新 → 502 / 503 / 504                                |
+
+**沒有任何元件呼叫另一個元件**：kube-proxy 不會被 EndpointSlice controller 通知，CoreDNS 也不會被 kube-proxy 通知，大家都只 watch API。這讓元件可以獨立失敗與替換（例如以 Cilium 取代 kube-proxy，見 [Ch.10](/k8s-handbook/chapters/10-cilium-ebpf/)）。
+
+## Design Trade-offs
+
+| 選擇         | 選項 A                           | 選項 B                                       | 取捨                                                                                                               |
+| ------------ | -------------------------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| Proxy 實作   | iptables（預設）                 | nftables                                     | iptables 相容性最好但線性比對；nftables 用 verdict map、規則隔離、更新更有效率，但需要 kernel 5.13+ 且部分行為不同 |
+| Proxy 實作   | kube-proxy                       | eBPF（Cilium kube-proxy replacement）        | eBPF 在 socket / tc 層做轉換，可避免部分 conntrack 與 NAT；代價是 kernel 需求與 debug 工具不同                     |
+| 外部流量     | `externalTrafficPolicy: Cluster` | `Local`                                      | Cluster：負載平均、可用性高，但多一跳且失去 client IP；Local：保留 client IP、少一跳，但依 node 分配造成不均       |
+| 負載平衡層級 | L4（kube-proxy）                 | L7（Ingress / Gateway / mesh / client-side） | L4 簡單、對協定透明；長連線協定（HTTP/2、gRPC）需要 L7 才能 per-request 平衡                                       |
+| 服務發現     | ClusterIP + DNS                  | Headless + client-side LB                    | ClusterIP 對 client 透明；headless 讓 client 自己選 Pod，但 client 要處理 DNS 快取與故障切換                       |
+| DNS          | 集中式 CoreDNS                   | + NodeLocal DNSCache                         | 加上 node cache 降低延遲與 conntrack 壓力，代價是每個 node 多一個 DaemonSet 與額外的故障點                         |
+| 南北向 API   | Ingress                          | Gateway API                                  | Ingress 普及但凍結、依賴 annotation；Gateway API 可攜、角色分離，但需要安裝 CRDs 與支援的 controller               |
+
+## Failure Modes
+
+| 故障                                | 機制                                                               | 症狀                                                                  | Troubleshooting                                                                        |
+| ----------------------------------- | ------------------------------------------------------------------ | --------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| Selector 不符 / Pod 不 ready        | EndpointSlice 沒有 ready endpoint                                  | Service 有 ClusterIP 但連線被 REJECT（connection refused）            | [Service connectivity](/k8s-handbook/troubleshooting/networking/#service-connectivity) |
+| `targetPort` 錯誤                   | DNAT 到 Pod 上沒有在 listen 的 port                                | Connection refused，但 endpoints 看起來正常                           | [Service connectivity](/k8s-handbook/troubleshooting/networking/#service-connectivity) |
+| kube-proxy 掛掉或同步落後           | 規則凍結或延遲                                                     | 只有部分 node 上的 client 失敗；新 Pod 收不到流量、舊 Pod IP 仍被使用 | [Service connectivity](/k8s-handbook/troubleshooting/networking/#service-connectivity) |
+| CoreDNS 不可用 / 過載               | Pod 崩潰、`loop` 偵測、upstream 慢、QPS 過高                       | 名稱解析失敗或很慢，IP 直連正常                                       | [CoreDNS failure](/k8s-handbook/troubleshooting/networking/#coredns-failure)           |
+| DNS 5 秒延遲                        | 平行的 A / AAAA UDP 查詢在 conntrack insert 時競爭，其中一個被丟棄 | 間歇性的 5 秒延遲（resolver timeout 後重試）                          | [CoreDNS failure](/k8s-handbook/troubleshooting/networking/#coredns-failure)           |
+| Conntrack table 滿                  | 大量短連線、DNS UDP entries                                        | 新連線隨機失敗                                                        | [Conntrack saturation](/k8s-handbook/troubleshooting/networking/#conntrack-saturation) |
+| 長連線不均                          | L4 只在建立連線時選 backend                                        | Scale out 後新 Pod 幾乎沒流量；個別 Pod 過載                          | 改用 L7 / client-side LB                                                               |
+| Rolling update 錯誤                 | Endpoint 移除傳播比 process 結束慢                                 | 部署期間短暫的 502 / connection refused / reset                       | [Graceful termination](#graceful-termination-and-endpoint-propagation)                 |
+| Ingress 502 / 504                   | Backend 不 ready、port 錯誤、timeout 設定不一致、keep-alive 不匹配 | L7 proxy 回傳 502（連不上 / 被 reset）或 504（逾時）                  | [Ingress 502/504](/k8s-handbook/troubleshooting/networking/#ingress-502-504)           |
+| LB 一直 `<pending>`                 | 沒有 LB controller、雲端權限 / quota、`loadBalancerClass` 無人處理 | `EXTERNAL-IP` 為 `<pending>`，Service events 有錯誤                   | 看 CCM / LB controller logs                                                            |
+| `externalTrafficPolicy: Local` 黑洞 | LB health check 未設定為 `healthCheckNodePort`                     | 打到沒有 Pod 的 node 的請求被丟棄                                     | [Service connectivity](/k8s-handbook/troubleshooting/networking/#service-connectivity) |
+
+## Troubleshooting
+
+### Service connectivity
+
+<Steps>
+
+1. **DNS 還是 Service？** 在 client Pod 內分別測試名稱與 ClusterIP：`getent hosts web.shop.svc.cluster.local`，再直接連 ClusterIP。名稱失敗、IP 成功 → 看 CoreDNS；兩者都失敗 → 往下。
+2. **有沒有 endpoints？** `kubectl get endpointslices -l kubernetes.io/service-name=web -o wide`。空的 → selector 不符或 Pod 不 ready（`kubectl get pods -l <selector>` 比對 labels 與 Ready）。
+3. **直連 Pod IP:targetPort。** 成功 → 問題在 Service 層（port 對應、kube-proxy）；失敗 → 問題在 Pod 本身或 Pod 網路（[Ch.08](/k8s-handbook/chapters/08-networking/#troubleshooting)）、NetworkPolicy。
+4. **看 client 所在 node 的規則。** iptables：`iptables-save -t nat | grep <cluster-ip>`；nftables：`nft list table ip kube-proxy`；IPVS：`ipvsadm -Ln`。規則缺失 → kube-proxy logs 與 `sync_proxy_rules_last_timestamp_seconds`。
+5. **看 conntrack。** `conntrack -L -d <cluster-ip>` 確認 DNAT 到哪個 Pod；UDP 問題看是否有指向舊 Pod IP 的 stale entry。
+6. **外部流量另外檢查**：LB target 與 health check（`:10256/healthz` 或 `healthCheckNodePort`）、`externalTrafficPolicy`、security group / firewall 是否開了 NodePort 範圍。
+
+</Steps>
+
+```text
+# 模擬 (simulated) — selector 不符時
+$ kubectl get svc web -n shop
+NAME   TYPE        CLUSTER-IP     EXTERNAL-IP   PORT(S)   AGE
+web    ClusterIP   10.96.12.34    <none>        80/TCP    12m
+$ kubectl get endpointslices -n shop -l kubernetes.io/service-name=web
+NAME        ADDRESSTYPE   PORTS     ENDPOINTS   AGE
+web-7xk2p   IPv4          <unset>   <unset>     12m
+$ kubectl exec -n shop client -- curl -sS -m 2 http://web
+curl: (7) Failed to connect to web port 80 after 3 ms: Connection refused
+```
+
+讀法：Service 有 ClusterIP，但 EndpointSlice 沒有任何 endpoint；client 立刻收到 **connection refused**（kube-proxy 對沒有 endpoint 的 Service 安裝 REJECT），而不是 timeout。Timeout 通常指向 NetworkPolicy、路由或 Pod 沒回應。
+
+### DNS
+
+```text
+# 模擬 (simulated) — 在 client Pod 內
+$ kubectl exec -n shop client -- cat /etc/resolv.conf
+$ kubectl exec -n shop client -- getent hosts kubernetes.default
+$ kubectl -n kube-system get pods -l k8s-app=kube-dns -o wide
+$ kubectl -n kube-system logs -l k8s-app=kube-dns --tail=50   # 找 "Loop ... detected"、upstream timeout
+```
+
+- `kubernetes.default` 解析失敗 → CoreDNS 本身或到 CoreDNS 的路徑（kube-dns endpoints、NetworkPolicy 擋了 53、conntrack）。
+- 叢集內名稱正常、外部名稱失敗 → `forward` 的 upstream（node 的 resolv.conf、VPC resolver 限流）。
+- 間歇性 5 秒延遲 → conntrack race 或 UDP 丟包；考慮 NodeLocal DNSCache、`single-request-reopen`（glibc）或改用 TCP。
+
+## Interview Questions
+
+<Question id="svc-001">
+<Fragment slot="answer">
+
+A ClusterIP is a virtual IP allocated by kube-apiserver from the Service CIDR. No interface owns it and no host answers ARP for it. Instead, the service proxy on every node, usually kube-proxy, programs packet rewriting rules in iptables, nftables or IPVS: when a packet is sent to that IP and port, the rule DNATs it to one of the backend Pod IPs taken from the EndpointSlices. The decision is stored in conntrack, so the rest of the connection and the replies follow it. That design gives clients a stable address while Pods come and go, with no extra proxy hop. It also explains the quirks: you usually can't ping a ClusterIP because only the defined protocol and port are matched, and the rules exist only on cluster nodes.
+
+</Fragment>
+
+一句話：**ClusterIP 只存在於每個 node 的 NAT 規則裡**。追問常是「那封包是在哪個 node 被改寫的？」答案是 **client 所在的 node**，在封包離開 client 的 netns 進入 host 後（PREROUTING）就被 DNAT。
+
+**Visual:** [Mental Model](#mental-model)、[iptables chains](#iptables-mode)
+
+**Follow-ups:** 為什麼 `ping` ClusterIP 不通，但 `curl` 可以？· 從 cluster 外的機器能連 ClusterIP 嗎？· `ipMode: VIP` 的 LoadBalancer IP 在 cluster 內會怎麼被處理？
+
+**Common mistakes:** 說 ClusterIP 綁在某個 Pod 或 kube-proxy 上；說 kube-proxy 是封包會經過的 user-space proxy（現行模式都在 kernel）。
+
+**Sources:** [Virtual IPs and Service Proxies](https://kubernetes.io/docs/reference/networking/virtual-ips/) · [Service](https://kubernetes.io/docs/concepts/services-networking/service/) · `pkg/proxy/nftables/proxier.go`
+
+</Question>
+
+<Question id="svc-002">
+<Fragment slot="answer">
+
+kube-apiserver validates the Service, allocates a ClusterIP from a ServiceCIDR — recorded as an IPAddress object — plus a NodePort if needed, and stores it in etcd. The EndpointSlice controller in kube-controller-manager watches Services and Pods, matches the selector, and writes EndpointSlices listing each Pod's IP, port, node, zone and ready, serving and terminating conditions. Every node's kube-proxy watches Services and EndpointSlices and programs DNAT rules; CoreDNS watches the same objects and starts answering the Service name with the ClusterIP. For type LoadBalancer, the cloud controller's service controller provisions a load balancer and writes its address into the status. When a client Pod resolves the name and connects, its own node's rules pick a backend and DNAT the packet; conntrack keeps the rest of the connection on that Pod. No component calls another — they all watch the API.
+
+</Fragment>
+
+這題考「誰擁有什麼狀態」。答出四個 watcher（kube-proxy、CoreDNS、CCM、ingress controller）與「全部透過 API」就是高分答案。
+
+**Visual:** [Architecture](#architecture)
+
+**Follow-ups:** 新 Pod Ready 後要多久才會收到流量？（EndpointSlice 更新 + 每個 node 的 `minSyncPeriod` + LB health check）· kube-controller-manager 掛掉時現有 Service 會怎樣？· 為什麼 Service 的資料平面是最終一致的？
+
+**Common mistakes:** 說 kube-proxy 被 apiserver 推送或直接寫 etcd；忘了 EndpointSlice controller。
+
+**Sources:** [Service](https://kubernetes.io/docs/concepts/services-networking/service/) · [EndpointSlices](https://kubernetes.io/docs/concepts/services-networking/endpoint-slices/) · `pkg/proxy/servicechangetracker.go`、`endpointschangetracker.go`
+
+</Question>
+
+<Question id="svc-003">
+<Fragment slot="answer">
+
+Packets from Pods enter the nat PREROUTING chain, and packets from host processes enter OUTPUT; both jump to KUBE-SERVICES. A rule matching the ClusterIP and port jumps to a per-Service chain, KUBE-SVC. That chain first marks traffic from outside the cluster CIDR for masquerade, then selects an endpoint with a probability chain: with three endpoints, the first rule matches with probability one third, the second with one half of what's left, and the last unconditionally, so each gets one third. The chosen KUBE-SEP chain marks hairpin traffic — a Pod reaching itself — for masquerade, then DNATs to the Pod IP and port. In POSTROUTING, packets with the 0x4000 mark are masqueraded. All of this runs only on the first packet; conntrack handles the rest of the connection and the reverse NAT.
+
+</Fragment>
+
+能畫出 `KUBE-SERVICES → KUBE-SVC → KUBE-SEP → DNAT` 與機率 `1/n, 1/(n−1), …` 的推導，就能區分「背過名詞」與「懂機制」。
+
+**Visual:** [iptables chains diagram + 模擬 iptables-save](#iptables-mode)
+
+**Follow-ups:** 為什麼機率是 1/3、1/2、1 而不是都 1/3？· Session affinity 怎麼實作？（`recent` module）· 為什麼 Service 沒有 endpoints 時是 REJECT 而不是 DROP？· 規則數量成長會帶來什麼問題？
+
+**Common mistakes:** 說是 round-robin；說每個封包都重新選 backend；忘了 hairpin masquerade。
+
+**Sources:** `pkg/proxy/iptables/proxier.go`（`KUBE-SVC-`、`KUBE-SEP-`、`computeProbability`、`KUBE-POSTROUTING`）· [Virtual IPs and Service Proxies](https://kubernetes.io/docs/reference/networking/virtual-ips/)
+
+</Question>
+
+<Question id="svc-004">
+<Fragment slot="answer">
+
+iptables mode is still the default on Linux in 1.37. It's the most compatible, but matching through KUBE-SERVICES is linear in the number of Services, though updates have been incremental since 1.28. nftables mode is GA since 1.33 and needs kernel 5.13 or later. It keeps all rules in its own kube-proxy table and uses verdict maps keyed by IP, protocol and port, so lookups don't grow linearly and updates are cheaper. It has a few behavior differences, like NodePorts only on the primary node IP by default. IPVS uses the kernel's L4 load balancer with schedulers like round robin or least connection. It was deprecated in 1.35 because the IPVS API never fully matched Service semantics. In 1.37 kube-proxy emits a deprecation event; it's planned to be disabled by default in 1.40 and removed in 1.43, and the recommended migration target is nftables.
+
+</Fragment>
+
+這題有明確的版本答案，答錯會很扣分：**IPVS 在 v1.35 deprecated，v1.40 預設停用、v1.43 移除；遷移到 nftables**。另外建議明確設定 mode，因為預設未來會改成 nftables。
+
+**Visual:** [nftables mode](#nftables-mode)、[IPVS lifecycle table](#ipvs-mode-and-its-lifecycle)
+
+**Follow-ups:** 從 iptables 遷到 nftables 要注意什麼？（NodePort 位址、host 防火牆、conntrack workaround、localhost NodePort）· IPVS 模式為什麼仍需要 iptables？· eBPF kube-proxy replacement 和這三者的差別？
+
+**Common mistakes:** 推薦大型叢集「改用 IPVS」（過時建議）；以為 nftables 只是 iptables 的語法替換。
+
+**Sources:** `cmd/kube-proxy/app/server_linux.go`（預設 mode、IPVS deprecation 訊息）· `pkg/features/kube_features.go`（`NFTablesProxyMode`、`KubeProxyIPVS`）· [Virtual IPs and Service Proxies](https://kubernetes.io/docs/reference/networking/virtual-ips/)
+
+</Question>
+
+<Question id="svc-005">
+<Fragment slot="answer">
+
+A NodePort Service is a ClusterIP Service plus a port from 30000 to 32767 opened on every node. kube-proxy DNATs nodeIP:nodePort to a backend Pod. With the default externalTrafficPolicy Cluster, the backend may be on another node, so the packet is also SNATed to the node's IP to make the reply come back through the same node for reverse NAT — which hides the client IP. A LoadBalancer Service adds an external load balancer, created not by Kubernetes core but by the cloud controller manager or another controller, which writes the address to the Service status. Traditionally the LB targets every node's NodePort; implementations that target Pod IPs directly can set allocateLoadBalancerNodePorts to false. Inside the cluster, kube-proxy also treats the LB IP as local by default, unless the controller sets ipMode to Proxy.
+
+</Fragment>
+
+把 **DNAT（選 backend）** 與 **SNAT（確保回程對稱）** 的原因分開講，就能自然帶出 `externalTrafficPolicy: Local`。
+
+**Visual:** [DNAT / SNAT table](#dnat-snat-and-conntrack-for-services)、[NodePort and LoadBalancer](#nodeport-and-loadbalancer)
+
+**Follow-ups:** 為什麼 `Cluster` 模式需要 SNAT？· `loadBalancerClass` 的用途？· `EXTERNAL-IP` 一直 `<pending>` 怎麼查？
+
+**Common mistakes:** 說 LoadBalancer 由 kube-proxy 建立；說 NodePort 只在有 Pod 的 node 上開。
+
+**Sources:** [Service](https://kubernetes.io/docs/concepts/services-networking/service/)（NodePort、`allocateLoadBalancerNodePorts`、`ipMode`）· [Virtual IPs and Service Proxies](https://kubernetes.io/docs/reference/networking/virtual-ips/)
+
+</Question>
+
+<Question id="svc-006">
+<Fragment slot="answer">
+
+With Cluster, every node accepts external traffic and forwards it to any ready endpoint, possibly on another node. To get replies back through the same node for reverse NAT, kube-proxy also SNATs, so the backend sees a node IP, not the client. Load is spread evenly across Pods, but there's an extra hop. The cloud LB health-checks kube-proxy's port 10256, which fails when the node is being deleted. With Local, a node forwards only to endpoints on itself, with no SNAT, so the client IP is preserved and there's no extra hop. Nodes without a local endpoint drop the traffic, so the API server allocates a healthCheckNodePort and the LB must use it to send only to nodes with Pods. The trade-off is imbalance: the LB balances across nodes, not Pods, so a node with one Pod gets the same share as a node with five.
+
+</Fragment>
+
+一定要講 **SNAT 的原因**（回程對稱）、**healthCheckNodePort**、**負載不均**三點。
+
+**Visual:** [Traffic policies](#traffic-policies-and-traffic-distribution)
+
+**Follow-ups:** 如何緩解 Local 的不均？（topology spread、每 node 一個 Pod 的 DaemonSet、LB 直接打 Pod IP）· Rolling update 時 Local 模式如何避免丟流量？（terminating endpoints）· 只想保留 client IP 還有什麼方法？（PROXY protocol、`X-Forwarded-For`）
+
+**Common mistakes:** 以為 Local 只是「效能優化」；忘了沒有本機 endpoint 時流量被丟棄。
+
+**Sources:** [Virtual IPs and Service Proxies — Traffic policies](https://kubernetes.io/docs/reference/networking/virtual-ips/#traffic-policies) · `pkg/proxy/healthcheck/`
+
+</Question>
+
+<Question id="svc-007">
+<Fragment slot="answer">
+
+internalTrafficPolicy is a hard rule for in-cluster traffic to a ClusterIP: with Local, a client is only sent to endpoints on its own node, and if there are none the traffic is dropped. It fits node-local agents deployed as DaemonSets, like a log collector or a DNS cache, where crossing nodes is wrong. trafficDistribution is a preference: PreferSameZone, or PreferSameNode, which is GA since 1.35, sends traffic to endpoints in the same zone or node when any exist and falls back to the rest of the cluster otherwise. It's mainly for cutting cross-zone cost and latency. The risk is overload: if one zone has few endpoints but many clients, those endpoints take all that zone's traffic, so you pair it with topology spread or zonal autoscaling. If a traffic policy is Local, it takes precedence over trafficDistribution.
+
+</Fragment>
+
+核心區分：**policy 是硬限制（可能丟流量），distribution 是偏好（會 fallback）**。
+
+**Visual:** [Traffic policies table](#traffic-policies-and-traffic-distribution)
+
+**Follow-ups:** `PreferClose` 和 `PreferSameZone` 的關係？（舊別名，deprecated）· 與 `topology-mode: Auto` annotation 的差別？（後者依 CPU 比例分配、有 fallback 保護，且優先順序更高）· 跨 AZ 流量費用怎麼量測？
+
+**Common mistakes:** 把 `internalTrafficPolicy: Local` 當成「優先本機」；以為 `trafficDistribution` 會平衡負載。
+
+**Sources:** [Virtual IPs and Service Proxies — Traffic distribution](https://kubernetes.io/docs/reference/networking/virtual-ips/#traffic-distribution) · [Service Internal Traffic Policy](https://kubernetes.io/docs/concepts/services-networking/service-traffic-policy/) · `pkg/features/kube_features.go`（`PreferSameTrafficDistribution`）
+
+</Question>
+
+<Question id="svc-008">
+<Fragment slot="answer">
+
+EndpointSlices are the API objects that list a Service's backends: IP, port, node, zone and three conditions — serving, terminating and ready. The EndpointSlice controller in kube-controller-manager derives them from the Service selector and Pod status. The older Endpoints object held every backend of a Service in one object, so in a Service with thousands of Pods, every Pod change rewrote a huge object and pushed it to every node's kube-proxy. EndpointSlices cap each slice at a hundred endpoints by default, so changes are small, and they support dual-stack and topology. The Endpoints API is deprecated since 1.33. Readiness drives the conditions: a Pod that fails its readiness probe becomes serving false and ready false, and proxies stop sending it new connections. A deleting Pod becomes terminating; proxies avoid it unless all endpoints are terminating.
+
+</Fragment>
+
+重點是「為什麼要切片」（watch fan-out 成本）與「三個 conditions 的語意」。加分：知道 client 必須跨 slices 去重。
+
+**Visual:** [EndpointSlices table](#endpointslices)
+
+**Follow-ups:** 為什麼 controller 寧可建新 slice 也不填滿舊 slice？· `publishNotReadyAddresses` 的作用？· 沒有 selector 的 Service 怎麼提供 endpoints？（手寫 EndpointSlice，或 Endpoints + mirroring controller）
+
+**Common mistakes:** 說 kubelet 寫 EndpointSlice；以為 readiness 失敗會讓 Pod 重啟（那是 liveness）。
+
+**Sources:** [EndpointSlices](https://kubernetes.io/docs/concepts/services-networking/endpoint-slices/) · `pkg/proxy/endpointslicecache.go`
+
+</Question>
+
+<Question id="svc-009">
+<Fragment slot="answer">
+
+A headless Service sets clusterIP to None, so there's no virtual IP, kube-proxy ignores it, and nothing load-balances. With a selector, EndpointSlices are still created, and DNS answers the Service name with the A or AAAA records of every ready Pod, so clients choose a Pod themselves. StatefulSets use a headless Service as their governing service. Each Pod gets a stable hostname from the StatefulSet ordinal and the Service as its subdomain, giving a stable DNS name like web-0.web.shop.svc.cluster.local that survives rescheduling even though the IP changes. That's what clustered systems like etcd, Kafka or ZooKeeper need for peer discovery and identity. By default only ready Pods are published; publishNotReadyAddresses lets peers find each other during bootstrap, before they're ready.
+
+</Fragment>
+
+把 headless 想成「**只有 DNS 的 Service**」。追問常落在 client 的 DNS 快取（Java 預設快取時間、gRPC 的 resolver）與故障切換。
+
+**Visual:** [Headless Services](#headless-services-and-externalname)
+
+**Follow-ups:** gRPC client-side LB 為什麼常搭配 headless Service？· DNS TTL 與 client 快取對故障切換有什麼影響？· ExternalName 和 headless 的差別？
+
+**Common mistakes:** 說 headless Service 沒有 EndpointSlice；說 StatefulSet Pod 的 IP 是穩定的（穩定的是名稱）。
+
+**Sources:** [Service — Headless Services](https://kubernetes.io/docs/concepts/services-networking/service/#headless-services) · [DNS for Services and Pods](https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/)
+
+</Question>
+
+<Question id="svc-010">
+<Fragment slot="answer">
+
+With the default dnsPolicy ClusterFirst, the kubelet writes the Pod's resolv.conf: the nameserver is the kube-dns Service ClusterIP, the search list is namespace.svc.cluster.local, svc.cluster.local and cluster.local, and the options are ndots:5. So a short name like "web" resolves within the Pod's own namespace. The query goes through kube-proxy's DNAT to a CoreDNS Pod. CoreDNS answers cluster names from its informer cache of Services and EndpointSlices, and forwards everything else to the upstream resolver from its node's resolv.conf. The cost of ndots:5 is that any name with fewer than five dots is tried with each search domain first. Resolving api.example.com means three NXDOMAIN lookups before the real one, for both A and AAAA — up to eight queries. Fixes: use a trailing dot for external FQDNs, lower ndots per Pod via dnsConfig, and rely on caching or NodeLocal DNSCache.
+
+</Fragment>
+
+能把 `resolv.conf` 三行逐行解釋、並算出「最多 8 個查詢」，就是完整答案。
+
+**Visual:** [CoreDNS and Pod DNS resolution](#coredns-and-pod-dns-resolution)
+
+**Follow-ups:** 為什麼預設是 `ndots:5`？（讓 `svc.ns`、`pod.svc.ns.svc` 這類名稱都能套用 search list）· `dnsPolicy: Default` 是什麼？（繼承 node，**不是**預設值）· hostNetwork Pod 要怎麼用 cluster DNS？
+
+**Common mistakes:** 說 CoreDNS 每次查詢都去問 apiserver；說 `Default` 是預設的 dnsPolicy。
+
+**Sources:** [DNS for Services and Pods](https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/) · `pkg/kubelet/network/dns/dns.go` · [Customizing DNS Service](https://kubernetes.io/docs/tasks/administer-cluster/dns-custom-nameservers/)
+
+</Question>
+
+<Question id="svc-011">
+<Fragment slot="answer">
+
+A five-second delay is the glibc resolver timeout, so a query or its reply was lost and retried. The classic cause is a conntrack race: glibc sends the A and AAAA queries in parallel from the same socket, so both packets have the same five-tuple. Both go through DNAT to the DNS ClusterIP at the same moment, the two conntrack inserts race, and one packet is dropped — visible as insert_failed in conntrack -S. Other causes are a full conntrack table, CoreDNS overloaded or throttled by CPU limits, slow upstream resolvers, or UDP loss. Fixes: deploy NodeLocal DNSCache so Pods query a local cache without DNAT, and it uses TCP to CoreDNS; set the single-request-reopen resolver option for glibc clients; reduce query volume with FQDNs or lower ndots; and scale CoreDNS and remove tight CPU limits on it.
+
+</Fragment>
+
+「5 秒」這個數字是線索：它是 resolver 的 timeout，不是網路延遲。說出 `insert_failed` 與 NodeLocal DNSCache 就足夠深入。
+
+**Visual:** [CoreDNS and Pod DNS resolution](#coredns-and-pod-dns-resolution)、[DNS troubleshooting](#dns)
+
+**Follow-ups:** 為什麼 musl（Alpine）的行為不同？· CoreDNS 被 CPU throttle 會怎樣？（[Ch.07](/k8s-handbook/chapters/07-linux-runtime/#cpu-requests-limits-and-throttling)）· NodeLocal DNSCache 掛掉時會怎樣？
+
+**Common mistakes:** 直接加 CoreDNS replicas 而不看 conntrack；以為 DNS 只用 UDP。
+
+**Sources:** [Using NodeLocal DNSCache](https://kubernetes.io/docs/tasks/administer-cluster/nodelocaldns/) · [kubernetes/kubernetes#56903](https://github.com/kubernetes/kubernetes/issues/56903) · `resolv.conf(5)`（`single-request-reopen`）
+
+</Question>
+
+<Question id="svc-012">
+<Fragment slot="answer">
+
+Both are APIs for north-south L7 traffic implemented by a controller and its proxy. Ingress is a single networking.k8s.io v1 object for HTTP and HTTPS host and path routing. Anything beyond that — rewrites, header matching, timeouts, canaries — lives in controller-specific annotations, so it isn't portable, and the API is now frozen. Gateway API is a set of CRDs that the Kubernetes project recommends instead. It's role-oriented: a GatewayClass belongs to the infrastructure provider, a Gateway with its listeners to the platform team, and HTTPRoute or GRPCRoute objects to app teams, which attach across namespaces with explicit permission. Header matching, weighted traffic splitting and mirroring are in the spec, and it supports gRPC plus TLS, TCP and UDP routes depending on the implementation. Either way, most implementations route directly to Pod IPs from EndpointSlices, not through the ClusterIP.
+
+</Fragment>
+
+重點：**Ingress 凍結、Gateway API 是後繼者、角色分離**。加分：說明 L7 proxy 通常繞過 kube-proxy 直接打 Pod IP，所以 per-request 平衡與重試在 proxy 裡。
+
+**Visual:** [Ingress and Gateway API](#ingress-and-gateway-api)
+
+**Follow-ups:** Gateway API 怎麼做跨 namespace 授權？（ReferenceGrant）· Ingress 502 vs 504 的差別？· 從 Ingress 遷移到 Gateway API 的策略？
+
+**Common mistakes:** 說 Gateway API 是內建資源；說 Ingress controller 經過 ClusterIP 送流量。
+
+**Sources:** [Ingress](https://kubernetes.io/docs/concepts/services-networking/ingress/) · [Gateway API](https://kubernetes.io/docs/concepts/services-networking/gateway/) · [gateway-api.sigs.k8s.io](https://gateway-api.sigs.k8s.io/)
+
+</Question>
+
+<Question id="svc-013">
+<Fragment slot="answer">
+
+I split the path into layers. First, DNS versus Service: from the client Pod, resolve the name and also connect to the ClusterIP directly. If only the name fails, it's CoreDNS. Second, endpoints: list the EndpointSlices for the Service. Empty means the selector doesn't match or the Pods aren't ready — compare labels and readiness. Third, connect to a Pod IP and targetPort directly. If that fails, the problem is the Pod or Pod networking — the app isn't listening, a NetworkPolicy blocks it, or there's a routing issue. If the Pod works but the Service doesn't, check the port mapping and kube-proxy on the client's node: the iptables or nftables rules for that ClusterIP, kube-proxy logs and sync metrics, and conntrack entries. The symptom helps: connection refused usually means no endpoints or a wrong port; a timeout points to policy, routing or an unresponsive Pod.
+
+</Fragment>
+
+這是最常考的實作題。展現「**二分法**」與「refused vs timeout」的判讀，比列出指令更重要。
+
+**Visual:** [Service connectivity troubleshooting](#service-connectivity)
+
+**Follow-ups:** 只有某些 node 上的 client 失敗代表什麼？（該 node 的 kube-proxy）· UDP Service 換了 Pod 後仍連到舊 IP？（stale conntrack）· 外部流量失敗但 cluster 內正常？
+
+**Common mistakes:** 一開始就重啟 kube-proxy 或 CoreDNS；忽略 `targetPort` 與 named port。
+
+**Sources:** [Debug Services](https://kubernetes.io/docs/tasks/debug/debug-application/debug-service/) · `pkg/proxy/conntrack/cleanup.go`
+
+</Question>
+
+<Question id="svc-014">
+<Fragment slot="answer">
+
+When a Pod is deleted, two things start in parallel and neither waits for the other. The kubelet runs preStop and sends SIGTERM. Meanwhile, the EndpointSlice controller marks the endpoint terminating and not ready, and that change has to reach every node's kube-proxy, each syncing on its own schedule, plus ingress controllers and the cloud load balancer's health checks. If the app exits immediately on SIGTERM, some nodes and proxies still send it new connections, and those fail. Readiness probes don't fix this, because the slow part is propagation, not detection. The fix is to keep serving briefly: add a preStop delay — the sleep handler runs in the kubelet, so no binary is needed — handle SIGTERM by draining, closing keep-alive connections and finishing in-flight requests, and set terminationGracePeriodSeconds longer than the delay plus the drain.
+
+</Fragment>
+
+這題把 [Ch.05](/k8s-handbook/chapters/05-controllers/#idempotency-and-eventual-consistency) 的最終一致性和 Service 資料平面連在一起，是很好的「系統思維」題。
+
+**Visual:** [Graceful termination sequence](#graceful-termination-and-endpoint-propagation)
+
+**Follow-ups:** `externalTrafficPolicy: Local` 下 terminating endpoints 的特殊處理？· 長連線（WebSocket、gRPC stream）怎麼 drain？· PDB 能解決這個問題嗎？（不能，PDB 只限制自願中斷的數量）
+
+**Common mistakes:** 以為 readiness probe 失敗就會即時從所有 node 移除；只調高 `terminationGracePeriodSeconds` 而應用一收到 SIGTERM 就退出。
+
+**Sources:** [Pod Lifecycle — Termination of Pods](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-termination) · [Container Lifecycle Hooks](https://kubernetes.io/docs/concepts/containers/container-lifecycle-hooks/) · [EndpointSlices — conditions](https://kubernetes.io/docs/concepts/services-networking/endpoint-slices/)
+
+</Question>
+
+## Common Misconceptions
+
+| 錯誤說法                                      | 正確理解                                                                   |
+| --------------------------------------------- | -------------------------------------------------------------------------- |
+| Service IP 是綁在某個介面上的普通位址         | 虛擬 IP，只存在於每個 node 的 NAT 規則中；通常無法 ping                    |
+| kube-proxy 是封包會經過的 proxy               | 現行模式都只是寫 kernel 規則；封包不經過 kube-proxy process                |
+| kube-proxy 做 round-robin                     | iptables / nftables 是每條新連線隨機選；只在第一個封包決策                 |
+| 大型叢集應該改用 IPVS                         | IPVS 自 v1.35 deprecated，預計 v1.40 預設停用、v1.43 移除；遷移到 nftables |
+| Readiness 失敗會立即從所有 node 移除 Pod      | Endpoint 變更要傳播到每個 node 與 LB，有延遲；需要 preStop / drain         |
+| `dnsPolicy: Default` 是預設值                 | 預設是 `ClusterFirst`；`Default` 是繼承 node 的 resolv.conf                |
+| `internalTrafficPolicy: Local` 是「優先本機」 | 是硬限制，本機沒有 endpoint 就丟棄；偏好用 `trafficDistribution`           |
+| Headless Service 沒有 EndpointSlice           | 有 selector 時照常產生；只是沒有 VIP、kube-proxy 不處理                    |
+| LoadBalancer 由 kube-proxy 建立               | 由 cloud-controller-manager 或其他 LB controller 建立                      |
+| Ingress controller 經過 ClusterIP 轉送        | 多數直接打 EndpointSlice 中的 Pod IP                                       |
+| Kubernetes 的 Service load balancing 是 L7    | kube-proxy 是 L4、per-connection；HTTP/2 / gRPC 需要 L7 或 client-side LB  |
+
+## References
+
+- Docs: [Service](https://kubernetes.io/docs/concepts/services-networking/service/) · [Virtual IPs and Service Proxies](https://kubernetes.io/docs/reference/networking/virtual-ips/) · [EndpointSlices](https://kubernetes.io/docs/concepts/services-networking/endpoint-slices/) · [Service Internal Traffic Policy](https://kubernetes.io/docs/concepts/services-networking/service-traffic-policy/) · [DNS for Services and Pods](https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/) · [Customizing DNS Service](https://kubernetes.io/docs/tasks/administer-cluster/dns-custom-nameservers/) · [Using NodeLocal DNSCache](https://kubernetes.io/docs/tasks/administer-cluster/nodelocaldns/) · [Ingress](https://kubernetes.io/docs/concepts/services-networking/ingress/) · [Gateway API](https://kubernetes.io/docs/concepts/services-networking/gateway/) · [Debug Services](https://kubernetes.io/docs/tasks/debug/debug-application/debug-service/)
+- Source (v1.37.3): `cmd/kube-proxy/app/server_linux.go`（預設 mode、IPVS deprecation）、`pkg/proxy/iptables/proxier.go`（chains、機率、masquerade、hairpin、REJECT）、`pkg/proxy/nftables/proxier.go`（`kube-proxy` table、verdict maps、`numgen`）、`pkg/proxy/conntrack/cleanup.go`（UDP stale entries）、`pkg/proxy/endpointslicecache.go`、`pkg/proxy/apis/config/v1alpha1/defaults.go`（sync periods、masquerade bit）、`pkg/kubelet/network/dns/dns.go`（`ndots:5`、search list）、`pkg/features/kube_features.go`（`NFTablesProxyMode`、`KubeProxyIPVS`、`MultiCIDRServiceAllocator`、`PreferSameTrafficDistribution`、`KubeProxyNFTablesLocalhostNodePorts`）
+- KEPs: KEP-3866 nftables kube-proxy backend · KEP-1880 Multiple Service CIDRs · KEP-752 EndpointSlice API · KEP-1669 Proxy terminating endpoints · KEP-4444 Traffic distribution · KEP-1860 LoadBalancer `ipMode`
+- External（未在本 repo `sources/` 中鏡像）: [Gateway API project](https://gateway-api.sigs.k8s.io/) · [CoreDNS plugins](https://coredns.io/plugins/) · [kubernetes/kubernetes#56903](https://github.com/kubernetes/kubernetes/issues/56903)（DNS conntrack race）

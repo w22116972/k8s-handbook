@@ -1,0 +1,579 @@
+---
+title: 16 · Troubleshooting and Incident Response
+description: A systematic, evidence-driven method for Kubernetes incidents — scoping blast radius, separating the control path from the data path, reading Pod and Node status, evidence sources and their limits, failure propagation, mitigation levers, and postmortems — with an index of 40 scenarios.
+---
+
+import Question from '../../../components/Question.astro';
+import { Steps } from '@astrojs/starlight/components';
+
+## Learning Objectives
+
+前 15 章解釋了每個元件「如何運作」；這一章把它們組合成一套**可以在壓力下使用的排查方法**。面試的 troubleshooting 題不是在考指令，而是在考：
+
+- 你能不能在幾分鐘內**界定範圍**（一個 Pod、一個 node、一個 zone、整個 cluster）並判斷是**控制路徑**還是**資料路徑**出問題。
+- 你知道每一種症狀背後是**哪個元件的哪個 loop** 停住了，以及去哪裡找能區分假設的證據。
+- 你知道證據的限制（Events 會過期、log 會隨 Pod 消失、`kubectl` 本身依賴 API Server），並且能在 API Server 不可用時繼續排查。
+- 你懂得**先止血再找根因**，知道 Kubernetes 提供哪些止血手段、哪些手段會讓事故更糟。
+- 你能辨識**連鎖故障**，以及 Kubernetes 內建了哪些機制避免它。
+
+本章的 40 個情境題在 [情境題 Scenarios](#scenario-index)，每題都使用模擬證據與漸進揭露。
+
+## Mental Model
+
+> **Kubernetes 的故障只有兩種形狀：某個 reconcile loop 沒有前進（控制路徑），或某個請求在路上斷了（資料路徑）。** 先決定是哪一種，再逐層縮小。
+
+| 問題              | 控制路徑（Control path）                                                                                                          | 資料路徑（Data path）                                                                                  |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| 典型症狀          | Pod 一直 Pending、Deployment 不 rollout、Node 不被標記、PVC 不綁定                                                                | 5xx、timeout、connection refused、DNS 失敗、延遲升高                                                   |
+| 核心問題          | 「**哪一個 controller 應該行動卻沒有行動？**」                                                                                    | 「**請求在哪一跳失敗？**」                                                                             |
+| 主要證據          | Object 的 `status`、conditions、Events、`observedGeneration`                                                                      | Metrics、應用 log、封包、conntrack、kernel log                                                         |
+| 依賴 API Server？ | 是：沒有 API Server 就沒有任何 reconcile                                                                                          | 通常否：既有容器、iptables 規則、routes 在 API 中斷時繼續運作                                          |
+| 對應章節          | [Ch.01 Troubleshooting](/k8s-handbook/chapters/01-architecture/#troubleshooting)、[Ch.05](/k8s-handbook/chapters/05-controllers/) | [Ch.08](/k8s-handbook/chapters/08-networking/)、[Ch.09](/k8s-handbook/chapters/09-service-networking/) |
+
+然後沿著**分層模型**由上往下（或由下往上）排除：
+
+| 層                  | 典型症狀                                           | 第一手證據                                                   | 細節                                                                                                   |
+| ------------------- | -------------------------------------------------- | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ |
+| Application         | 錯誤率、延遲、crash、exit code                     | 應用 log、`kubectl logs --previous`、exit code、應用 metrics | —                                                                                                      |
+| Kubernetes workload | Pending、CrashLoopBackOff、not Ready、rollout 卡住 | Pod / Deployment status、conditions、Events                  | [Ch.04](/k8s-handbook/chapters/04-scheduler/)、[Ch.05](/k8s-handbook/chapters/05-controllers/)         |
+| Control plane       | `kubectl` 慢或失敗、controller 不動                | `/readyz?verbose`、apiserver / etcd metrics、元件 log        | [Ch.02](/k8s-handbook/chapters/02-api-server/)、[Ch.03](/k8s-handbook/chapters/03-etcd/)               |
+| Container runtime   | ContainerCreating、sandbox 錯誤、Node NotReady     | kubelet / containerd journal、`crictl`                       | [Ch.06](/k8s-handbook/chapters/06-kubelet/)、[Ch.07](/k8s-handbook/chapters/07-linux-runtime/)         |
+| Operating system    | OOM、throttling、disk / inode / PID 壓力           | `dmesg`、PSI、cgroup stats、Node conditions                  | [Ch.07](/k8s-handbook/chapters/07-linux-runtime/)                                                      |
+| Networking          | timeout、refused、DNS、部分 node 才失敗            | EndpointSlices、規則、conntrack、`tcpdump`                   | [Ch.08](/k8s-handbook/chapters/08-networking/)、[Ch.09](/k8s-handbook/chapters/09-service-networking/) |
+| Storage             | PVC Pending、attach / mount 失敗、I/O 延遲         | PVC / VolumeAttachment status、CSI driver log、`iostat`      | [Ch.11](/k8s-handbook/chapters/11-storage/)                                                            |
+| Infrastructure      | 整個 node / zone 消失、雲端 quota、硬體            | 雲端狀態頁、instance status、雲端 audit log                  | [Ch.13](/k8s-handbook/chapters/13-reliability-lifecycle/)                                              |
+
+## Architecture
+
+```mermaid
+flowchart LR
+  accTitle: Where troubleshooting evidence comes from
+  accDescr: Evidence comes from four places. The Kubernetes API holds object status, conditions, Events and audit logs, and needs a working API server. Component logs come from the kubelet and containerd journals on each node and from control plane static Pod logs. Metrics come from the API server, etcd, kube-state-metrics, cAdvisor and node exporters through Prometheus. The node kernel and network provide dmesg, pressure stall information, conntrack and packet captures. The cloud provider adds instance status and audit logs. Only the first source depends on the API server being available.
+  inc([Incident symptom]):::fail --> api["Kubernetes API<br/>status · conditions · Events · audit log"]:::cp
+  inc --> logs["Component logs<br/>kubelet / containerd journal<br/>/var/log/pods, static Pod logs"]:::node
+  inc --> met["Metrics (Prometheus)<br/>apiserver · etcd · kube-state-metrics<br/>cAdvisor · node exporter"]:::store
+  inc --> kern["Kernel and network<br/>dmesg · PSI · conntrack · tcpdump"]:::net
+  inc --> cloud["Cloud provider<br/>instance status · quotas · audit"]:::ext
+  api -. "needs kube-apiserver" .-> apidep[(kube-apiserver)]:::cp
+  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
+  classDef store fill:#ede9fe,stroke:#7c3aed,color:#0f172a
+  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
+  classDef net fill:#ffedd5,stroke:#ea580c,color:#0f172a
+  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
+  classDef fail fill:#fee2e2,stroke:#dc2626,color:#0f172a
+```
+
+上圖的重點：**只有第一個來源依賴 API Server**。當 `kubectl` 不能用時，你仍然可以 SSH 到 node 看 journal、用 `crictl` 看容器、查 Prometheus、看雲端 console。事前就要確保這些路徑存在（break-glass 存取、node 上的 debug 工具、獨立於 cluster 的監控）。
+
+| 證據                  | 適合回答                                     | 限制                                                                                |
+| --------------------- | -------------------------------------------- | ----------------------------------------------------------------------------------- |
+| `status` / conditions | 「現在」的狀態與原因                         | 只有最新值；不是歷史                                                                |
+| Events                | 最近發生了什麼（FailedScheduling、BackOff…） | **best-effort**：預設保留 1h（`--event-ttl`）、相似事件會聚合、會被限流；不保證送達 |
+| Audit log             | 誰在什麼時候改了什麼                         | 需要事先開啟與保存                                                                  |
+| 應用 / 元件 log       | 錯誤訊息、stack trace                        | Pod 刪除後消失（除非有集中式 logging）；`--previous` 只保留上一個容器               |
+| Metrics               | 趨勢、比率、相關性、「從什麼時候開始」       | 有取樣間隔，看不到瞬間尖峰；cardinality 限制了維度                                  |
+| Kernel / 封包         | OOM、conntrack drop、MTU、TCP reset          | 只在當下、只在那台 node；需要 node 存取權限                                         |
+
+Events 的聚合與限流來自 client-go 的 `EventCorrelator`（`staging/src/k8s.io/client-go/tools/record/events_cache.go`）：10 分鐘內 10 個以上相似的事件會被聚合成一筆，每個來源 + 物件的 spam filter 是 burst 25、之後每 5 分鐘補 1 個 token。**所以 Events 適合當線索，不適合當證明。**
+
+## Internal Mechanism
+
+### Incident response lifecycle
+
+```mermaid
+stateDiagram-v2
+  accTitle: Incident response lifecycle
+  accDescr: An incident moves from detection to triage, where scope and severity are set. Mitigation restores service as fast as possible. Diagnosis finds the root cause, which can lead back to further mitigation. Recovery validation confirms that service level indicators are back to normal before the incident is closed, and a blameless review produces action items.
+  [*] --> Detect
+  Detect --> Triage: alert or user report
+  Triage --> Mitigate: scope, severity, owner
+  Mitigate --> Diagnose: service restored or stabilised
+  Diagnose --> Mitigate: new hypothesis or relapse
+  Diagnose --> Validate: root cause fixed
+  Validate --> Review: SLIs back to normal
+  Review --> [*]: action items tracked
+```
+
+| 階段         | 目標                                | Kubernetes 上的具體動作                                                                  |
+| ------------ | ----------------------------------- | ---------------------------------------------------------------------------------------- |
+| **Detect**   | 從使用者影響（SLO）出發，不是從元件 | Burn-rate alert、synthetic probes；避免只靠「Pod restarted」這類元件告警                 |
+| **Triage**   | 範圍、嚴重度、負責人、時間線起點    | 哪些 namespace / node / zone 受影響？什麼時候開始？最近有什麼變更？                      |
+| **Mitigate** | 恢復服務，**不需要先知道根因**      | Rollback、scale out、cordon / drain、切流量、暫時把 webhook 改成 `failurePolicy: Ignore` |
+| **Diagnose** | 用證據區分假設                      | 一次改一個變數；記錄每個觀察與時間                                                       |
+| **Validate** | 確認真的恢復                        | SLI 回到基線、錯誤 Events 停止、backlog（queue depth、Pending Pods）清空                 |
+| **Review**   | 找出貢獻因素與系統性改進            | Blameless postmortem、時間線、偵測與恢復時間、action items                               |
+
+### Scope and blast radius first
+
+範圍本身就是最強的證據，因為它直接排除大半的層：
+
+| 受影響範圍                              | 優先懷疑                                                                 |
+| --------------------------------------- | ------------------------------------------------------------------------ |
+| 單一 Pod                                | 應用、該 Pod 的設定、所在 node 的局部問題                                |
+| 同一個 Deployment 的所有 Pod            | 最近的 rollout、ConfigMap / Secret、依賴服務、image                      |
+| 同一個 node 上的所有 Pod                | kubelet、runtime、node 資源壓力、該 node 的 kube-proxy / CNI agent       |
+| 同一個 zone                             | 雲端 zone 事件、跨 zone 網路、zonal storage、`trafficDistribution`       |
+| 整個 cluster 的資料路徑                 | CoreDNS、CNI、共用的 ingress / LB、conntrack、cluster-wide NetworkPolicy |
+| 整個 cluster 的控制路徑（`kubectl` 慢） | kube-apiserver、etcd、admission webhooks、APF、某個失控的 client         |
+| 只有新建立的東西失敗、既有的正常        | 控制路徑或 admission（既有 Pod 不再經過 scheduler / admission）          |
+
+最後一列特別重要：**「既有的正常、新的失敗」幾乎總是指向控制路徑**（scheduler、admission webhook、IPAM、image registry、quota），因為資料路徑上的既有連線不需要任何控制面參與。
+
+### What changed?
+
+大多數事故都由變更觸發。依序檢查：
+
+1. **應用變更**：`kubectl rollout history`、GitOps（Argo CD / Flux）的 sync 歷史、image tag。
+2. **設定變更**：ConfigMap / Secret、NetworkPolicy、RBAC、admission webhook、CRD。Audit log 能回答「誰、何時、改了什麼」。
+3. **平台變更**：cluster / node 升級、CNI / CSI / CoreDNS 版本、node image、kernel。
+4. **自動化變更**：HPA / Karpenter / Cluster Autoscaler 的 scale 事件、憑證輪替、eviction。
+5. **外部變更**：雲端事件、依賴服務、流量模式（行銷活動、batch job）。
+
+用 `metadata.generation` 對比 `status.observedGeneration` 確認 controller 是否已處理最新 spec（[Ch.05](/k8s-handbook/chapters/05-controllers/#status-conditions-and-observedgeneration)）。**相關不等於因果**：證明因果的最好方法是「回滾後症狀消失、再前進後症狀重現」，或在單一副本上做受控實驗。
+
+### Hypothesis-driven investigation
+
+把直覺轉成可驗證的假設，並為每個假設找出**能區分它和其他假設的證據**：
+
+| 症狀：某服務 p99 延遲上升、錯誤率 2% | 若為真，應該看到                                                 | 若為假，應該看到                    |
+| ------------------------------------ | ---------------------------------------------------------------- | ----------------------------------- |
+| H1：CPU throttling                   | `container_cpu_cfs_throttled_periods_total` 比例升高，與延遲同步 | throttling 比例平穩                 |
+| H2：某個 node 有問題                 | 錯誤集中在特定 node 上的 Pod                                     | 錯誤平均分布在所有 node             |
+| H3：依賴服務變慢                     | 對外呼叫延遲升高；所有呼叫方都受影響                             | 只有這個服務受影響                  |
+| H4：DNS                              | 錯誤集中在新連線、5 秒左右的延遲尖峰                             | 長連線也出錯；延遲分布沒有 5 秒峰值 |
+
+這張表的價值在於**「若為假」那一欄**：它告訴你看一個指標就能排除一個假設，而不是無止盡地收集資料。
+
+### Reading Pod status
+
+```mermaid
+flowchart TD
+  accTitle: Triage by Pod status
+  accDescr: Start from a Pod that is not serving. If it is Pending without a node name, the scheduler could not place it; read the FailedScheduling event. If it has a node but is stuck in Pending or ContainerCreating, the kubelet on that node is blocked on image pull, the CNI, a volume mount or the sandbox. CrashLoopBackOff means the container keeps exiting; check the exit code, previous logs and OOMKilled. Running but not Ready means the readiness probe fails. Ready but receiving no traffic points to the Service path. Stuck Terminating points to finalizers, an unreachable node or volume detach.
+  start([Pod not serving]):::ext --> q{What does status show?}
+  q -->|"Pending, no nodeName"| sch["Scheduler<br/>FailedScheduling: resources,<br/>affinity, taints, PVC topology"]:::cp
+  q -->|"nodeName set, ContainerCreating"| kub["kubelet on that node<br/>image pull · CNI · CSI mount · sandbox"]:::node
+  q -->|CrashLoopBackOff| app["Container keeps exiting<br/>exit code · logs --previous · OOMKilled"]:::node
+  q -->|"Running, not Ready"| rd["Readiness probe failing<br/>dependency · slow start · wrong port"]:::node
+  q -->|"Ready, no traffic"| svc["Service path<br/>EndpointSlice · selector · policy · proxy"]:::net
+  q -->|"Terminating forever"| term["Finalizers · node unreachable<br/>volume detach · kubelet down"]:::fail
+  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
+  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
+  classDef net fill:#ffedd5,stroke:#ea580c,color:#0f172a
+  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
+  classDef fail fill:#fee2e2,stroke:#dc2626,color:#0f172a
+```
+
+Pod 的狀態直接告訴你「**哪個 loop 停在哪一步**」：
+
+| 狀態                          | 誰卡住了                      | 區分假設的證據                                                                                                                                                                                         |
+| ----------------------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Pending，`spec.nodeName` 為空 | Scheduler                     | `FailedScheduling` event 的訊息會列出每個 filter 淘汰了多少 node（[Ch.04](/k8s-handbook/chapters/04-scheduler/#scheduling-cycle-step-by-step)）                                                        |
+| `ContainerCreating`           | kubelet / runtime / CNI / CSI | Events：`FailedCreatePodSandBox`（CNI，[Ch.08](/k8s-handbook/chapters/08-networking/#cni-invocation-lifecycle)）、`FailedMount` / `FailedAttachVolume`（CSI）、`ErrImagePull`                          |
+| `CrashLoopBackOff`            | 容器本身                      | `lastState.terminated` 的 `exitCode` 與 `reason`：137 + `OOMKilled`（[Ch.07](/k8s-handbook/chapters/07-linux-runtime/#memory-accounting-and-the-oom-killer)）、1 / 2（應用錯誤）、liveness 失敗被 kill |
+| Running，not Ready            | Readiness probe               | Probe 失敗的 Event 與訊息；應用的依賴是否可用                                                                                                                                                          |
+| Ready，沒有流量               | Service 資料路徑              | EndpointSlice 是否包含該 Pod、selector、`targetPort`、NetworkPolicy（[Ch.09](/k8s-handbook/chapters/09-service-networking/#service-connectivity)）                                                     |
+| `Terminating` 很久            | Finalizer / kubelet / volume  | `metadata.finalizers`、node 是否 Ready、VolumeAttachment                                                                                                                                               |
+
+### Reading Node status
+
+- **`Ready=Unknown`**：控制面**聽不到** kubelet（Lease 與 status 停止更新超過 `node-monitor-grace-period`）。可能是 node 掛了、kubelet 掛了、或 node 與 API Server 之間的網路斷了。**control plane 無法區分這三者**（[Ch.06](/k8s-handbook/chapters/06-kubelet/#node-status-and-node-leases)）。
+- **`Ready=False`**：kubelet 活著且**主動回報**問題，message 會說明原因：runtime 未就緒、CNI 未就緒（[Ch.08](/k8s-handbook/chapters/08-networking/#component-interactions)）等。
+- **Pressure conditions**（`MemoryPressure`、`DiskPressure`、`PIDPressure`）：kubelet 的 eviction manager 偵測到資源低於閾值，會開始驅逐 Pod 並加上對應 taint（[Ch.06](/k8s-handbook/chapters/06-kubelet/#eviction-manager-and-resource-pressure)）。
+- Node 變成 not-ready / unreachable 後，Pod 預設帶有 `tolerationSeconds=300` 的 toleration，所以約 5 分鐘後才會被驅逐並在別處重建（[Ch.13](/k8s-handbook/chapters/13-reliability-lifecycle/#node-failure-detection-and-eviction)）。
+
+### Control plane triage
+
+當 `kubectl` 本身變慢或失敗：
+
+<Steps>
+
+1. **API Server 還活著嗎？** `kubectl get --raw='/readyz?verbose'` 列出每個 health check（etcd、informer sync、post-start hooks）。完全連不上時，到 control plane node 上用 `crictl ps` / `crictl logs` 看 static Pod，或 `journalctl -u kubelet`。
+2. **慢在哪一段？** `apiserver_request_duration_seconds`（依 verb / resource 分）vs `etcd_request_duration_seconds`（apiserver 對 etcd 的請求延遲）。兩者都高 → 往 etcd 查；只有前者高 → admission、APF 排隊或 apiserver CPU。
+3. **Admission webhook？** `apiserver_admission_webhook_admission_duration_seconds` 依 webhook 名稱分；webhook 慢只影響**寫入**，讀取不受影響（[Ch.02](/k8s-handbook/chapters/02-api-server/#admission-control)）。
+4. **APF 在擋請求嗎？** `apiserver_flowcontrol_rejected_requests_total`、`apiserver_flowcontrol_current_inqueue_requests`、`apiserver_flowcontrol_request_wait_duration_seconds`，看是哪個 priority level / flow schema（[Ch.02](/k8s-handbook/chapters/02-api-server/#api-priority-and-fairness)）。
+5. **etcd 健康嗎？** `etcd_disk_wal_fsync_duration_seconds`、`etcd_disk_backend_commit_duration_seconds`、leader 變更次數、DB 大小與 quota（[Ch.03](/k8s-handbook/chapters/03-etcd/#troubleshooting)）。
+6. **誰在製造負載？** Audit log 或 `apiserver_request_total` 依 user agent / resource 分組，找出失控的 controller 或大量 LIST 的 client。
+
+</Steps>
+
+### Failure propagation and cascading failures
+
+```mermaid
+flowchart TD
+  accTitle: Example cascade starting from etcd disk latency
+  accDescr: Slow disk fsync on etcd members raises etcd commit latency and can trigger leader elections. kube-apiserver request latency rises and API Priority and Fairness queues fill. Controller and scheduler leader leases fail to renew, so they restart and resync, adding more LIST load. kubelet Lease updates time out, so nodes are marked Unknown, and after the default 300 second toleration Pods are evicted and recreated, adding even more write load to the API server. The node lifecycle controller limits this by slowing or stopping evictions when many nodes in a zone are not ready.
+  disk["etcd disk fsync slow"]:::fail --> etcd["etcd commit latency up<br/>leader elections"]:::fail
+  etcd --> api["kube-apiserver latency up<br/>APF queues fill"]:::fail
+  api --> le["controller / scheduler leases<br/>fail to renew → restart + re-LIST"]:::fail
+  api --> lease["kubelet Lease updates time out"]:::fail
+  lease --> unk["Nodes marked Unknown"]:::fail
+  unk --> ev["Pods evicted after 300s<br/>recreated elsewhere"]:::fail
+  le -->|"more LIST load"| api
+  ev -->|"more writes"| api
+  guard["Node lifecycle controller<br/>slows or stops eviction<br/>when a zone is disrupted"]:::cp -.->|limits| ev
+  classDef fail fill:#fee2e2,stroke:#dc2626,color:#0f172a
+  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
+```
+
+:::caution[簡化模型]
+這是一個教學用的連鎖範例，用來說明「回饋迴圈」如何放大一個局部問題。實際事故中哪些環節會發生，取決於延遲大小、timeout 設定與叢集規模。
+:::
+
+連鎖故障的共通結構是**正回饋**：故障造成的反應（重試、重建、re-LIST、重啟）本身又增加了故障元件的負載。Kubernetes 內建了幾個「斷路器」：
+
+- **Zone disruption 保護**（`pkg/controller/nodelifecycle/node_lifecycle_controller.go`）：健康時以 `--node-eviction-rate`（0.1 node/s）驅逐；某 zone 有超過 2 個且至少 `--unhealthy-zone-threshold`（55%）的 node not-ready 時，大叢集（> `--large-cluster-size-threshold` 50 個 node）降到 `--secondary-node-eviction-rate`（0.01 node/s），小叢集**完全停止**驅逐；**所有 zone 都完全中斷時停止所有驅逐並移除 taint**，因為這時更可能是控制面自己看不到 node，而不是所有 node 同時壞掉。
+- **API Priority and Fairness**：把失控的 client 隔離在自己的 queue，避免它餓死 kubelet 與系統 controller。
+- **Client-side backoff 與 rate limiting**：workqueue 的指數退避、client-go 的 QPS / burst（[Ch.05](/k8s-handbook/chapters/05-controllers/#rate-limited-queues-and-backoff)）。
+- **CrashLoopBackOff**：容器重啟的指數退避上限 300 秒，避免 crash 的容器持續消耗 node 資源。
+
+常見的**人為**連鎖：liveness probe 檢查下游依賴（依賴一慢，所有 Pod 被重啟，負載集中到剩下的 Pod）；沒有 jitter 的 client 重試；事故中大量 `kubectl get -A` 或重啟所有 controller 造成 re-LIST 風暴。
+
+### Mitigation levers
+
+| 手段                                                | 適用情境                      | 風險 / 注意事項                                                                                                                             |
+| --------------------------------------------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `kubectl rollout undo` / GitOps revert              | 變更後開始出錯                | 若問題來自不相容的 schema / migration，回滾可能不夠；GitOps 會把手動回滾改回去，要在 Git 回滾                                               |
+| Scale out                                           | 容量不足、熱點                | 若瓶頸在下游（資料庫、etcd），scale out 讓情況更糟                                                                                          |
+| `kubectl cordon` / `drain`                          | 單一 node 有問題              | Drain 受 PDB 限制；node 本身資源不足時 drain 會把壓力轉移到其他 node                                                                        |
+| 切流量（LB、DNS、Gateway 權重）                     | 單一 zone / cluster 有問題    | 目的地要有足夠容量；DNS TTL 與 client 快取會延遲生效                                                                                        |
+| Webhook `failurePolicy: Ignore` 或刪除 webhook 設定 | Webhook 逾時導致所有寫入失敗  | 暫時失去該 webhook 的政策保護；事後必須恢復                                                                                                 |
+| 暫停 controller / autoscaler                        | Controller 在錯誤地刪除或擴縮 | 失去自動修復；記得恢復                                                                                                                      |
+| 提高資源限制 / 移除 CPU limit                       | OOMKilled、throttling         | 掩蓋 memory leak；node 層級可能因此超賣                                                                                                     |
+| 從 etcd snapshot 還原                               | 資料損毀、quorum 無法恢復     | **最後手段**：還原後所有元件看到「時光倒流」，需要依程序處理（[Ch.13](/k8s-handbook/chapters/13-reliability-lifecycle/#disaster-recovery)） |
+
+原則：**先選擇可逆、影響範圍小的手段**，並在時間線上記錄每一個動作，讓後續診斷能區分「症狀改變是因為手段，還是自然恢復」。
+
+## Component Interactions
+
+事故中最容易被忽略的是**排查工具本身的依賴**：
+
+| 工具 / 動作                     | 依賴                                                                             | 在什麼情況下會失效                                                         |
+| ------------------------------- | -------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| `kubectl get / describe / logs` | kube-apiserver（`logs` 還需要 apiserver → kubelet 的連線）                       | API Server 不可用；`logs` / `exec` 在 kubelet 不可達時失敗                 |
+| `kubectl debug node/...`        | API Server、kubelet、image registry（Pod 直接指定 `nodeName`，不經過 scheduler） | node 的 kubelet 不健康、無法拉 image                                       |
+| Events                          | API Server + etcd                                                                | 超過 1h 被刪除；相似事件被聚合；高負載時被限流                             |
+| Prometheus                      | 抓取目標可達；通常本身跑在 cluster 內                                            | Cluster 網路故障時監控也一起失明 → 需要 cluster 外的監控或 meta-monitoring |
+| 集中式 logging                  | Node 上的 agent（DaemonSet）                                                     | Node 磁碟壓力、agent 被驅逐、網路故障時 log 遺失                           |
+| SSH / SSM 到 node               | Node OS 與網路                                                                   | Node 完全失聯；需要雲端的 serial console                                   |
+
+## Design Trade-offs
+
+| 決策                    | 選項 A                            | 選項 B                      | 取捨                                                                                      |
+| ----------------------- | --------------------------------- | --------------------------- | ----------------------------------------------------------------------------------------- |
+| 故障偵測速度            | 短的 grace period / probe timeout | 長的 grace period           | 快速偵測 vs 誤判；誤判會觸發不必要的驅逐與重啟（本身就可能造成事故）                      |
+| Liveness probe          | 檢查深層依賴                      | 只檢查 process 自身是否卡死 | 深層檢查看似更「健康」，但依賴一慢就造成全面重啟；依賴問題應交給 readiness 或應用內部處理 |
+| Webhook `failurePolicy` | `Fail`                            | `Ignore`                    | 安全政策的強制性 vs 可用性；`Fail` 的 webhook 不可用時會擋住所有相關寫入                  |
+| 自動修復                | 積極（自動重啟、自動替換 node）   | 保守（告警後人工判斷）      | 降低 MTTR vs 自動化在錯誤前提下放大問題（例如在 API 不穩時大量替換 node）                 |
+| 可觀測性                | 高 cardinality、全量 log / trace  | 取樣、聚合                  | 事故時的解析度 vs 成本與監控系統本身的穩定性                                              |
+| 監控部署位置            | Cluster 內                        | Cluster 外 / 獨立帳號       | 部署簡單 vs 事故時不會一起失明                                                            |
+
+## Failure Modes
+
+這一節列的是**排查方式本身**造成的故障，也就是讓事故變更糟的反模式：
+
+| 反模式                                        | 為什麼危險                                                                                                                                   | 更好的做法                                                               |
+| --------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| 第一步就重啟元件（kubelet、CoreDNS、Pod）     | 毀掉證據（記憶體狀態、log、conntrack）；重啟大量 controller 造成 re-LIST 風暴                                                                | 先收集證據（log、`describe`、metrics 截圖），再決定是否重啟              |
+| `kubectl delete pod --force --grace-period=0` | 物件立刻從 API 消失，但容器可能仍在 node 上執行；StatefulSet 可能出現**兩個相同身分的 Pod**（違反 at-most-one，quorum 系統可能 split brain） | 先確認 node 真的已停機，或使用 `node.kubernetes.io/out-of-service` taint |
+| 盲目移除 finalizers                           | 跳過清理（雲端 LB、volume detach、外部資源）造成資源洩漏或資料不一致                                                                         | 先找出負責該 finalizer 的 controller 為什麼沒有完成                      |
+| 事故中大量 scale out                          | 若瓶頸是共用資源（etcd、資料庫、IP 位址），會加速崩潰                                                                                        | 先確認瓶頸在哪一層                                                       |
+| 同時改多個變數                                | 無法判斷哪個改變有效，也可能互相抵銷                                                                                                         | 一次一個，記錄時間點                                                     |
+| 只看平均值                                    | 平均 CPU / 延遲隱藏了 throttling 與 tail latency                                                                                             | 看分位數、比率、per-Pod / per-node 分布                                  |
+| 相信 Events 是完整的                          | 1h TTL、聚合、限流                                                                                                                           | 交叉比對 metrics 與 log                                                  |
+
+## Troubleshooting
+
+### A 10-minute triage checklist
+
+<Steps>
+
+1. **影響是什麼？** 哪個 SLI 壞了、從什麼時候開始、影響多少使用者。開啟事故頻道與時間線。
+2. **範圍？** 一個 Pod / Deployment / node / zone / cluster？既有的還是新建的？控制路徑還是資料路徑？
+3. **什麼變了？** 最近的 rollout、設定、平台升級、autoscaling、雲端事件。
+4. **止血選項？** 有沒有可逆、低風險的手段（rollback、切流量、cordon）？先做，並記錄。
+5. **假設與區分證據。** 列出 2–4 個假設，各自寫下「若為假應該看到什麼」，從最便宜的觀察開始。
+6. **逐層縮小。** 沿著分層模型，用 [Pod status](#reading-pod-status)、[Node status](#reading-node-status)、[Control plane triage](#control-plane-triage) 的對照表定位到元件。
+7. **驗證恢復。** SLI 回到基線、backlog 清空；再決定要不要撤銷止血手段。
+
+</Steps>
+
+```text
+# 模擬 (simulated) — 事故時間線的寫法
+14:02  Alert: checkout p99 > 2s (SLO burn rate 14x)
+14:04  Scope: only Pods on nodes in zone ap-northeast-1c; other zones normal
+14:06  Change log: node image rollout to 1c started 13:55 (Karpenter drift)
+14:08  Mitigation: shift traffic away from 1c via Gateway weights; p99 recovering
+14:15  Hypothesis: new node image has a different kernel → conntrack / MTU?
+14:22  Evidence: ping -M do -s 1422 fails between 1c nodes only → MTU mismatch
+14:30  Fix: pin previous node image for 1c; drain new nodes; traffic restored
+```
+
+注意這份時間線把**觀察、動作、假設、證據**分開記錄，而且每一行都有時間。
+
+### Scenario index
+
+40 個情境題依層分組。每題都包含：初始症狀、相關架構、模擬證據、初步調查策略、假設、區分假設所需的證據、根因、緩解、恢復驗證、預防措施，以及面試追問。
+
+| 層                           | 情境                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Control plane                | [API Server unavailable](/k8s-handbook/troubleshooting/control-plane/#api-server-unavailable) · [API Server latency](/k8s-handbook/troubleshooting/control-plane/#api-server-latency) · [etcd quorum loss](/k8s-handbook/troubleshooting/control-plane/#etcd-quorum-loss) · [etcd disk latency](/k8s-handbook/troubleshooting/control-plane/#etcd-disk-latency) · [Scheduler unavailable](/k8s-handbook/troubleshooting/control-plane/#scheduler-unavailable) · [Controller Manager unavailable](/k8s-handbook/troubleshooting/control-plane/#controller-manager-unavailable) · [Certificate expiration](/k8s-handbook/troubleshooting/control-plane/#certificate-expiration) · [Admission webhook timeout](/k8s-handbook/troubleshooting/control-plane/#admission-webhook-timeout)                                                                                 |
+| Linux and runtime            | [kubelet unavailable](/k8s-handbook/troubleshooting/linux-runtime/#kubelet-unavailable) · [containerd unavailable](/k8s-handbook/troubleshooting/linux-runtime/#containerd-unavailable) · [CPU throttling](/k8s-handbook/troubleshooting/linux-runtime/#cpu-throttling) · [Memory pressure](/k8s-handbook/troubleshooting/linux-runtime/#memory-pressure) · [OOMKilled](/k8s-handbook/troubleshooting/linux-runtime/#oomkilled) · [Disk pressure](/k8s-handbook/troubleshooting/linux-runtime/#disk-pressure) · [File descriptor exhaustion](/k8s-handbook/troubleshooting/linux-runtime/#file-descriptor-exhaustion)                                                                                                                                                                                                                                               |
+| Networking                   | [Cross-node connectivity](/k8s-handbook/troubleshooting/networking/#cross-node-connectivity) · [Service connectivity](/k8s-handbook/troubleshooting/networking/#service-connectivity) · [CoreDNS failure](/k8s-handbook/troubleshooting/networking/#coredns-failure) · [CNI failure](/k8s-handbook/troubleshooting/networking/#cni-failure) · [IP exhaustion](/k8s-handbook/troubleshooting/networking/#ip-exhaustion) · [MTU mismatch](/k8s-handbook/troubleshooting/networking/#mtu-mismatch) · [Conntrack saturation](/k8s-handbook/troubleshooting/networking/#conntrack-saturation) · [NetworkPolicy blocking](/k8s-handbook/troubleshooting/networking/#networkpolicy-blocking) · [Ingress 502/504](/k8s-handbook/troubleshooting/networking/#ingress-502-504) · [Cilium datapath failure](/k8s-handbook/troubleshooting/networking/#cilium-datapath-failure) |
+| Scheduling and capacity      | [Pod Pending](/k8s-handbook/troubleshooting/scheduling-capacity/#pod-pending) · [Insufficient resources](/k8s-handbook/troubleshooting/scheduling-capacity/#insufficient-resources) · [Affinity conflicts](/k8s-handbook/troubleshooting/scheduling-capacity/#affinity-conflicts) · [Taints and tolerations](/k8s-handbook/troubleshooting/scheduling-capacity/#taints-and-tolerations) · [Topology constraints](/k8s-handbook/troubleshooting/scheduling-capacity/#topology-constraints) · [HPA unexpected behavior](/k8s-handbook/troubleshooting/scheduling-capacity/#hpa-unexpected-behavior)                                                                                                                                                                                                                                                                   |
+| Storage                      | [PVC Pending](/k8s-handbook/troubleshooting/storage/#pvc-pending) · [Volume attachment failure](/k8s-handbook/troubleshooting/storage/#volume-attachment-failure) · [Volume mount failure](/k8s-handbook/troubleshooting/storage/#volume-mount-failure) · [Storage I/O latency](/k8s-handbook/troubleshooting/storage/#storage-io-latency)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| Lifecycle and infrastructure | [Node failure](/k8s-handbook/troubleshooting/lifecycle-infra/#node-failure) · [Control plane failover](/k8s-handbook/troubleshooting/lifecycle-infra/#control-plane-failover) · [Failed cluster upgrade](/k8s-handbook/troubleshooting/lifecycle-infra/#failed-cluster-upgrade) · [PDB blocking node drain](/k8s-handbook/troubleshooting/lifecycle-infra/#pdb-blocking-drain) · [GPU resource unavailable](/k8s-handbook/troubleshooting/lifecycle-infra/#gpu-unavailable)                                                                                                                                                                                                                                                                                                                                                                                         |
+
+互動式的決策樹練習在 [Troubleshooting Decision Tree](/k8s-handbook/labs/troubleshooting-tree/)。
+
+## Interview Questions
+
+<Question id="ts-001">
+<Fragment slot="answer">
+
+I start from user impact: which SLI is broken, since when, and how many users. Then I scope it — one Pod, one Deployment, one node, one zone, or the whole cluster; new objects only or existing ones too; control path or data path. Scope alone rules out most layers. Next I ask what changed: rollouts, config, platform upgrades, autoscaling, cloud events. If there's a reversible, low-risk mitigation, like a rollback or shifting traffic, I do it first and log it. Then I form two to four hypotheses and, for each, write down what I'd see if it were false, so one cheap observation can eliminate it. I narrow layer by layer — workload, control plane, runtime, OS, network, storage, infrastructure — and keep a timeline separating observations, actions and conclusions. Finally I validate recovery against the SLI, not just "Pods are Running".
+
+</Fragment>
+
+這題的答案結構本身就是評分標準：**影響 → 範圍 → 變更 → 止血 → 假設 → 縮小 → 驗證**。面試官想聽的是方法，不是指令清單。
+
+**Visual:** [Incident response lifecycle](#incident-response-lifecycle)、[Scope table](#scope-and-blast-radius-first)、[10-minute checklist](#a-10-minute-triage-checklist)
+
+**Follow-ups:** 你怎麼決定什麼時候升級（escalate）？· 多個團隊同時排查時怎麼協調？· 什麼情況下你會在找到根因之前就宣告恢復？
+
+**Common mistakes:** 一開口就是 `kubectl get pods`；沒有提到止血；沒有提到驗證。
+
+**Sources:** [Google SRE Book — Effective Troubleshooting](https://sre.google/sre-book/effective-troubleshooting/) · [Google SRE Book — Managing Incidents](https://sre.google/sre-book/managing-incidents/)
+
+</Question>
+
+<Question id="ts-002">
+<Fragment slot="answer">
+
+Each status tells me which loop is stuck. Pending with no node name means the scheduler couldn't place it — the FailedScheduling event lists how many nodes each filter rejected: resources, affinity, taints, or volume topology. If it has a node but sits in ContainerCreating, the kubelet on that node is blocked: image pull, the CNI failing in RunPodSandbox, or a CSI attach or mount. CrashLoopBackOff means the container starts and exits; I check the last termination state — exit code 137 with OOMKilled points to memory, other codes to the app — and the previous container's logs, and whether a liveness probe is killing it. Running but not Ready is a failing readiness probe, often a dependency or wrong port. Ready but no traffic is the Service path: EndpointSlices, selector, targetPort, NetworkPolicy. Stuck Terminating means finalizers, an unreachable node, or volume detach.
+
+</Fragment>
+
+把 Pod 狀態當成「**哪個元件的哪一步**」的索引，就不需要背指令。
+
+**Visual:** [Pod status triage flowchart](#reading-pod-status)
+
+**Follow-ups:** `ImagePullBackOff` 和 `ErrImagePull` 的差別？· Exit code 137 一定是 OOM 嗎？（137 = SIGKILL，也可能是 liveness 失敗或 preStop 超時被 kill；看 `reason`）· Init container 失敗時 Pod 顯示什麼？
+
+**Common mistakes:** 把 `ContainerCreating` 當成 scheduler 問題；把 CrashLoopBackOff 當成 Kubernetes 的錯誤而不是容器在退出。
+
+**Sources:** [Pod Lifecycle](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/) · [Debug Pods](https://kubernetes.io/docs/tasks/debug/debug-application/debug-pods/) · [Determine the Reason for Pod Failure](https://kubernetes.io/docs/tasks/debug/debug-application/determine-reason-pod-failure/)
+
+</Question>
+
+<Question id="ts-003">
+<Fragment slot="answer">
+
+First I read the Ready condition's status and message. Unknown means the control plane stopped hearing from the kubelet — Lease and status updates stopped for longer than the grace period. That could be the node down, the kubelet down, or the network between node and API server; the control plane can't tell which. So I check whether the instance is running in the cloud console, then SSH in and look at systemctl and the kubelet journal, and test connectivity to the API server. False means the kubelet is alive and reporting a problem: the message usually says container runtime not ready, network plugin not ready, or a pressure condition. Then I go to that component — containerd's journal, the CNI DaemonSet on that node, or disk and memory usage. I also check the blast radius: one node is local, but many nodes at once usually means the control plane, networking or a shared dependency.
+
+</Fragment>
+
+`Unknown` = **失聯**、`False` = **活著但回報問題**。這個區分決定了你要先看雲端 / 網路，還是先看 node 上的元件。
+
+**Visual:** [Reading Node status](#reading-node-status)
+
+**Follow-ups:** Node 變 Unknown 後多久 Pod 會被驅逐？（預設 toleration 300 秒）· 很多 node 同時 NotReady 時 control plane 會怎麼做？（zone disruption 保護）· kubelet 活著但 Lease 更新失敗的可能原因？
+
+**Common mistakes:** 第一步就重啟 kubelet；以為 NotReady 一定是 kubelet 掛掉。
+
+**Sources:** [Nodes — Node status](https://kubernetes.io/docs/reference/node/node-status/) · `pkg/controller/nodelifecycle/node_lifecycle_controller.go` · [Ch.06 Node status and Node leases](/k8s-handbook/chapters/06-kubelet/#node-status-and-node-leases)
+
+</Question>
+
+<Question id="ts-004">
+<Fragment slot="answer">
+
+Running workloads keep running. Containers are managed by the kubelet and containerd locally, Service rules stay in each node's iptables or nftables, routes and CNI state stay in the kernel, and existing connections keep flowing. What stops is anything that needs reconciliation: no scheduling, no rollouts, no scaling, no new endpoints, no self-healing — a crashed Pod is restarted locally by the kubelet, but a lost node's Pods aren't replaced. Things that read the API, like controllers, operators and some apps, will fail or serve stale caches. To investigate without kubectl, I go to the control plane nodes: crictl ps and crictl logs for the static Pods, the kubelet journal, the API server's flags and certificates — expiry is a classic cause — and etcd health with etcdctl. On managed Kubernetes, I check the provider's status page and control plane logs.
+
+</Fragment>
+
+核心觀念：**控制面中斷 ≠ 資料面中斷**。這也是 init.md 列出的常見誤解之一。
+
+**Visual:** [Evidence sources](#architecture)、[Component Interactions](#component-interactions)
+
+**Follow-ups:** API Server 中斷期間 node 會被標記 NotReady 嗎？（不會，因為 node lifecycle controller 也需要 API；恢復後要注意大量狀態同時更新）· kubelet 在 API 不可用時會殺掉 Pod 嗎？· 怎麼預防憑證過期造成的中斷？
+
+**Common mistakes:** 說 API Server 掛掉所有服務都會停；忘了 static Pods 可以用 `crictl` 檢查。
+
+**Sources:** [Ch.01 Control plane vs data plane](/k8s-handbook/chapters/01-architecture/#control-plane-vs-data-plane) · [Troubleshooting Clusters](https://kubernetes.io/docs/tasks/debug/debug-cluster/)
+
+</Question>
+
+<Question id="ts-005">
+<Fragment slot="answer">
+
+I compare latencies by layer. apiserver_request_duration_seconds broken down by verb and resource tells me what's slow. etcd_request_duration_seconds is the API server's view of etcd. If both are high, I go to etcd: WAL fsync and backend commit latency, leader changes, database size. If etcd is fine but requests are slow, it's above storage. Admission webhooks show up in apiserver_admission_webhook_admission_duration_seconds per webhook, and they only slow writes, so slow writes with normal reads is a strong hint. API Priority and Fairness shows queueing and rejections per priority level in the flowcontrol metrics — if one flow schema is saturated, a client is hogging it. Finally I find the client: audit logs or request counts by user agent often reveal a runaway controller doing large LISTs. The fix depends on the layer: faster disks, fixing or bypassing the webhook, tuning APF, or throttling the client.
+
+</Fragment>
+
+這題考的是**用 metrics 做二分法**：apiserver vs etcd、讀 vs 寫、哪個 priority level、哪個 client。
+
+**Visual:** [Control plane triage](#control-plane-triage)
+
+**Follow-ups:** 為什麼大量的 LIST 對 apiserver 特別昂貴？（[Ch.02 Watch cache](/k8s-handbook/chapters/02-api-server/#watch-cache)）· Webhook 的 `timeoutSeconds` 預設值與上限？· 怎麼保護 kubelet 與系統元件不被其他 client 餓死？
+
+**Common mistakes:** 直接加 apiserver replica（若瓶頸在 etcd 或 webhook 無效）；只看平均延遲。
+
+**Sources:** `staging/src/k8s.io/apiserver/pkg/endpoints/metrics/metrics.go` · `pkg/storage/etcd3/metrics/metrics.go` · `pkg/admission/metrics/metrics.go` · `pkg/util/flowcontrol/metrics/metrics.go` · [API Priority and Fairness](https://kubernetes.io/docs/concepts/cluster-administration/flow-control/)
+
+</Question>
+
+<Question id="ts-006">
+<Fragment slot="answer">
+
+Events are best-effort by design. They're kept for one hour by default, set by the API server's event-ttl flag, so anything older is gone. The client-side correlator aggregates similar events — ten or more within ten minutes collapse into one with a count — and a spam filter rate-limits each source and object, so bursts get dropped. Delivery isn't guaranteed either: a component that can't reach the API server, which is often exactly when you need the evidence, can't record events. And they only describe what a component chose to report, not the underlying cause. So I treat Events as leads: they tell me which component to look at. I confirm with durable evidence — metrics with history, centralized logs, audit logs — and export Events to a log store if I want them for postmortems.
+
+</Fragment>
+
+答出 **1h TTL、聚合、限流、不保證送達** 四點，再說明「當線索不當證明」。
+
+**Visual:** [Evidence table](#architecture)
+
+**Follow-ups:** 怎麼長期保存 Events？（event exporter 送到 log 系統）· `kubectl events` 與 `kubectl get events` 的差別？· Events 太多對 etcd 有什麼影響？
+
+**Common mistakes:** 以為 Events 是完整的審計紀錄；把 Events 與 audit log 混為一談。
+
+**Sources:** `staging/src/k8s.io/client-go/tools/record/events_cache.go` · [kube-apiserver `--event-ttl`](https://kubernetes.io/docs/reference/command-line-tools-reference/kube-apiserver/)
+
+</Question>
+
+<Question id="ts-007">
+<Fragment slot="answer">
+
+A cascade is a feedback loop where the reaction to a failure adds load to the failing component. A classic one: etcd disks get slow, API server latency rises, controller leader leases fail to renew so controllers restart and re-list everything, and kubelet lease updates time out so nodes go Unknown. After five minutes Pods are evicted and recreated, which means even more writes to the already-slow API server. Another is a liveness probe that checks a database: the database slows, every Pod fails liveness and restarts, and the remaining Pods take all the load. To stop it, I break the loop: remove the extra load — pause autoscalers or noisy clients, relax the probe — fix the bottleneck, then let things recover slowly. Kubernetes has built-in breakers too: the node lifecycle controller slows or stops evictions when a zone looks disrupted, API Priority and Fairness isolates noisy clients, and backoff everywhere.
+
+</Fragment>
+
+關鍵詞是**正回饋**與**斷路器**。能說出 zone disruption 保護（55%、0.01 node/s、全部 zone 中斷時停止驅逐）會讓答案很有份量。
+
+**Visual:** [Failure propagation diagram](#failure-propagation-and-cascading-failures)
+
+**Follow-ups:** 為什麼所有 zone 都中斷時 controller 反而停止驅逐？· Retry storm 怎麼防？（exponential backoff + jitter、retry budget）· PDB 能防止連鎖驅逐嗎？（不能：PDB 只約束經由 Eviction API 的自願中斷；kubelet 的 node-pressure eviction 與 taint-based eviction 都不受 PDB 保護）
+
+**Common mistakes:** 在連鎖中繼續加容量；把症狀（大量 Pod 重啟）當成根因。
+
+**Sources:** `pkg/controller/nodelifecycle/node_lifecycle_controller.go`（`ReducedQPSFunc`、zone states）· `cmd/kube-controller-manager/app/options/nodelifecyclecontroller.go` · [Google SRE Book — Addressing Cascading Failures](https://sre.google/sre-book/addressing-cascading-failures/)
+
+</Question>
+
+<Question id="ts-008">
+<Fragment slot="answer">
+
+Mitigate first, as long as the mitigation is reversible and lower-risk than the outage. Users care about recovery, not root cause, and many mitigations don't require understanding the cause. Kubernetes gives several levers: roll back a Deployment, ideally by reverting in Git so GitOps doesn't undo it; shift traffic away from a bad zone or cluster with load balancer or Gateway weights; cordon and drain a bad node; scale out if the bottleneck really is that workload; temporarily set a broken admission webhook to failurePolicy Ignore so writes work again; pause an autoscaler or controller that's acting on bad data; raise a memory limit to stop OOM kills. Each one has a cost — losing policy enforcement, masking a leak, moving pressure elsewhere — so I record every action with a timestamp, keep evidence before I change things, and undo temporary changes after the fix.
+
+</Fragment>
+
+答案要包含**原則（可逆、低風險）**、**具體手段**、**每個手段的代價**，以及「記錄每個動作」。
+
+**Visual:** [Mitigation levers table](#mitigation-levers)
+
+**Follow-ups:** 什麼情況下 rollback 不安全？（不可逆的 schema migration）· 止血後怎麼確認不是自然恢復？· 誰有權限做這些動作，怎麼事先準備？（runbook、break-glass）
+
+**Common mistakes:** 堅持先找到根因；在 GitOps 環境手動 rollback 被自動改回。
+
+**Sources:** [Google SRE Book — Managing Incidents](https://sre.google/sre-book/managing-incidents/) · [Dynamic Admission Control — failure policy](https://kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/)
+
+</Question>
+
+<Question id="ts-009">
+<Fragment slot="answer">
+
+Terminating means deletionTimestamp is set but the object hasn't been removed. Either a finalizer is still present and its controller hasn't finished — common with custom operators, or volume and load balancer cleanup — or the kubelet hasn't confirmed the containers stopped. That happens if the node is unreachable, the kubelet is down, or the container ignores SIGTERM until the grace period ends. So I check metadata.finalizers and the owning controller's logs, whether the node is Ready, and the kubelet's view on that node. Force deletion with grace period zero removes the object from the API immediately without waiting for the kubelet. If the node is actually alive but partitioned, the container keeps running. For a StatefulSet, the controller can then create a replacement with the same identity, so two Pods share one identity, which breaks at-most-one semantics and can cause split brain or data corruption. If the node is really dead, the out-of-service taint is the safer path.
+
+</Fragment>
+
+重點：**force delete 只刪 API 物件，不保證容器停止**。StatefulSet 的 at-most-one 語意是追問的核心。
+
+**Visual:** [Pod status triage](#reading-pod-status)、[Failure Modes](#failure-modes)
+
+**Follow-ups:** `node.kubernetes.io/out-of-service` taint 做了什麼？（強制刪除 Pod 並立即 detach volume，前提是你確認 node 已停機）· Namespace 卡在 Terminating 怎麼查？（看 `status.conditions` 中哪些資源或 finalizer 未清除）· 移除 finalizer 的風險？
+
+**Common mistakes:** 把 `--force` 當成標準操作；以為移除 finalizer 沒有副作用。
+
+**Sources:** [Force Delete StatefulSet Pods](https://kubernetes.io/docs/tasks/run-application/force-delete-stateful-set-pod/) · [Node Shutdowns — non-graceful node shutdown](https://kubernetes.io/docs/concepts/cluster-administration/node-shutdown/) · [Ch.05 Finalizers](/k8s-handbook/chapters/05-controllers/#owner-references-garbage-collection-and-finalizers)
+
+</Question>
+
+<Question id="ts-010">
+<Fragment slot="answer">
+
+I build a timeline and line it up against the symptom's start time. Sources: rollout history and ReplicaSet revisions, GitOps sync history, the API server audit log — who changed what and when, including ConfigMaps, Secrets, NetworkPolicies, RBAC and webhooks — cluster and node upgrades, autoscaler events, certificate rotations and cloud provider events. I check metadata.generation against status.observedGeneration to know whether a controller has actually acted on a change. Correlation isn't causation, so I look for a mechanism that links the change to the symptom, and then prove it: roll back and see the symptom disappear, or apply the change to a single canary and see it appear. If symptoms began before the change, or affect things the change didn't touch, I drop that hypothesis.
+
+</Fragment>
+
+答案的重點是**時間線 + 機制 + 可重現的證明**，而不是「看到有部署就怪部署」。
+
+**Visual:** [What changed?](#what-changed)
+
+**Follow-ups:** 沒有 audit log 時怎麼辦？（`managedFields` 的時間戳與 manager、GitOps 歷史）· 怎麼處理同時有多個變更的情況？· 什麼樣的變更不會出現在任何 Kubernetes 歷史中？
+
+**Common mistakes:** 把時間上的巧合當成因果；忽略平台與自動化變更。
+
+**Sources:** [Auditing](https://kubernetes.io/docs/tasks/debug/debug-cluster/audit/) · [Deployments — rollback](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#rolling-back-a-deployment) · [Ch.05 observedGeneration](/k8s-handbook/chapters/05-controllers/#status-conditions-and-observedgeneration)
+
+</Question>
+
+<Question id="ts-011">
+<Fragment slot="answer">
+
+Intermittent failures usually mean one bad member in a pool, so I slice the errors by every dimension I have: client Pod, server Pod, node, zone, endpoint IP, and new versus existing connections. If errors cluster on one node, it's that node's kube-proxy, CNI agent, conntrack table or hardware. If they cluster on one backend Pod, that Pod is unhealthy but still Ready. If only new connections fail, I suspect DNS, conntrack exhaustion or a race during endpoint changes. If only large responses fail, MTU. If failures line up with rollouts, it's termination draining. The timing pattern helps too: five-second delays point to DNS retries, while failures every few minutes can be autoscaling or rule resyncs. Once a dimension stands out, I reproduce from that client or against that backend and capture packets or conntrack state there.
+
+</Fragment>
+
+間歇性問題的關鍵是**切維度找出「壞的那一個」**，以及用**時間特徵**（5 秒、週期性、與 rollout 同步）縮小假設。
+
+**Visual:** [Hypothesis-driven investigation](#hypothesis-driven-investigation)
+
+**Follow-ups:** 怎麼讓 metrics 有足夠維度又不爆 cardinality？· 為什麼 HTTP/2 會讓間歇性問題更難發現？· 在不能重現的情況下怎麼收集證據？
+
+**Common mistakes:** 只看整體錯誤率；在沒有縮小範圍前就開始抓封包。
+
+**Sources:** [Ch.08 Troubleshooting](/k8s-handbook/chapters/08-networking/#troubleshooting) · [Ch.09 Service connectivity](/k8s-handbook/chapters/09-service-networking/#service-connectivity) · [Ch.09 Graceful termination](/k8s-handbook/chapters/09-service-networking/#graceful-termination-and-endpoint-propagation)
+
+</Question>
+
+<Question id="ts-012">
+<Fragment slot="answer">
+
+A useful postmortem is blameless and focused on the system. It has a precise timeline: when the impact started, when it was detected, when mitigation began, when it was resolved — so time to detect and time to recover are measurable. It describes the impact in user terms and against the SLO. It explains the root cause and the contributing factors — the trigger, why it spread, why detection or mitigation was slow — instead of stopping at "someone ran the wrong command". For Kubernetes incidents, that often means asking why a single change could reach every cluster at once, why a probe or webhook turned a small failure into an outage, or why monitoring went blind with the cluster. Then it lists concrete action items with owners and dates, ranked by risk reduction, and records what went well so it can be repeated.
+
+</Fragment>
+
+把「為什麼會擴散、為什麼偵測 / 恢復慢」當成和根因一樣重要的問題，這是資深工程師的答案。
+
+**Visual:** [Incident response lifecycle](#incident-response-lifecycle)、[模擬時間線](#a-10-minute-triage-checklist)
+
+**Follow-ups:** 怎麼確保 action items 真的被完成？· 什麼樣的事故值得寫 postmortem？· Blameless 是否代表沒有人需要負責？
+
+**Common mistakes:** 根因寫「人為疏失」就結束；action items 沒有負責人或期限。
+
+**Sources:** [Google SRE Book — Postmortem Culture](https://sre.google/sre-book/postmortem-culture/)
+
+</Question>
+
+## Common Misconceptions
+
+| 錯誤說法                                       | 正確理解                                                                                         |
+| ---------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| API Server 掛掉，所有服務都會停                | 既有容器、Service 規則、routes 繼續運作；停的是 reconcile 與自我修復                             |
+| Events 是完整的事件紀錄                        | Best-effort：1h TTL、聚合、限流、不保證送達                                                      |
+| Node NotReady 就是 kubelet 掛了                | `Unknown` 是失聯（node、kubelet 或網路）；`False` 是 kubelet 活著並回報 runtime / CNI / 壓力問題 |
+| Exit code 137 一定是 OOM                       | 137 是 SIGKILL；看 `reason: OOMKilled`，也可能是 liveness 失敗或寬限期結束                       |
+| 先找到根因才能處理事故                         | 先用可逆手段止血；根因診斷可以在服務恢復後進行                                                   |
+| `kubectl delete --force` 會停止容器            | 只刪除 API 物件；node 失聯時容器可能仍在執行                                                     |
+| 重啟就是修好                                   | 重啟會毀掉證據，可能只是暫時掩蓋問題                                                             |
+| Liveness probe 檢查越多依賴越安全              | 依賴一慢就造成全面重啟；依賴問題應交給 readiness                                                 |
+| 很多 node 同時 NotReady，controller 會全部驅逐 | Zone disruption 保護會降速或停止驅逐；全部 zone 中斷時停止所有驅逐                               |
+| 平均 CPU 很低就不是資源問題                    | Throttling 與 tail latency 被平均值隱藏                                                          |
+
+## References
+
+- Docs: [Troubleshooting Clusters](https://kubernetes.io/docs/tasks/debug/debug-cluster/) · [Troubleshooting Applications](https://kubernetes.io/docs/tasks/debug/debug-application/) · [Debug Pods](https://kubernetes.io/docs/tasks/debug/debug-application/debug-pods/) · [Debug Services](https://kubernetes.io/docs/tasks/debug/debug-application/debug-service/) · [Auditing](https://kubernetes.io/docs/tasks/debug/debug-cluster/audit/) · [Force Delete StatefulSet Pods](https://kubernetes.io/docs/tasks/run-application/force-delete-stateful-set-pod/) · [Node Shutdowns](https://kubernetes.io/docs/concepts/cluster-administration/node-shutdown/) · [Taints and Tolerations — taint-based evictions](https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/#taint-based-evictions) · [API Priority and Fairness](https://kubernetes.io/docs/concepts/cluster-administration/flow-control/)
+- Source (v1.37.3): `pkg/controller/nodelifecycle/node_lifecycle_controller.go`（zone states、`ReducedQPSFunc`、全 zone 中斷時停止驅逐）、`cmd/kube-controller-manager/app/options/nodelifecyclecontroller.go`（eviction rates、thresholds）、`staging/src/k8s.io/client-go/tools/record/events_cache.go`（event aggregation、spam filter）、`staging/src/k8s.io/apiserver/pkg/endpoints/metrics/metrics.go`、`pkg/storage/etcd3/metrics/metrics.go`、`pkg/admission/metrics/metrics.go`、`pkg/util/flowcontrol/metrics/metrics.go`
+- etcd v3.7.4: `server/storage/wal/metrics.go`（`wal_fsync_duration_seconds`）、`server/storage/backend/metrics.go`（`backend_commit_duration_seconds`）
+- SRE practice（未在本 repo `sources/` 中鏡像）: [Google SRE Book](https://sre.google/sre-book/table-of-contents/) — Effective Troubleshooting、Managing Incidents、Addressing Cascading Failures、Postmortem Culture

@@ -1,0 +1,596 @@
+---
+title: 15 · Specialized Infrastructure
+description: Bare-metal provisioning with PXE and iPXE, BMC, IPMI and Redfish, hardware lifecycle, KVM, QEMU and nested virtualization, Metal3 and Ironic, GPU infrastructure, device plugins, NVIDIA GPU Operator, Container Toolkit and DCGM, GPU discovery and scheduling, Dynamic Resource Allocation, NUMA and topology awareness, and RDMA and InfiniBand fundamentals.
+---
+
+import Question from '../../../components/Question.astro';
+import { Steps } from '@astrojs/starlight/components';
+
+## Learning Objectives
+
+前面的章節假設 node 是「已經存在的 VM」。這章往下一層：**node 怎麼從一台裸機變成 Kubernetes node**，以及 GPU、NUMA、RDMA 這類特殊硬體如何被 Kubernetes 發現、排程與隔離。面試會考：
+
+- Bare-metal provisioning 的開機鏈：BMC → PXE / iPXE → OS 安裝 → 加入叢集；IPMI 與 Redfish 的差異；Metal3 / Ironic 如何把這些變成 Kubernetes API。
+- 虛擬化基礎：KVM 與 QEMU 的分工、nested virtualization 的代價。
+- GPU 從硬體到 container 的完整路徑：driver → container toolkit → device plugin → kubelet → scheduler，以及 NVIDIA GPU Operator 如何管理這整條鏈。
+- Device plugin 與 Dynamic Resource Allocation（DRA，v1.34 GA）的模型差異。
+- NUMA 與 Topology Manager：為什麼 scheduler 看不到 NUMA，以及 `single-numa-node` 造成的 `TopologyAffinityError`。
+- DCGM 監控與 GPU 故障判讀；RDMA / InfiniBand 的基本原理與在 Kubernetes 中的接法。
+
+:::caution[驗證範圍]
+本章的 Kubernetes 部分（device plugins、Topology / CPU / Memory Manager、DRA、GPU 排程規則）已對照 v1.37 的 upstream 文件與原始碼。**Bare-metal 工具（PXE、IPMI、Redfish、Metal3、Ironic）、KVM / QEMU、NVIDIA 軟體堆疊（GPU Operator、Container Toolkit、DCGM）與 RDMA / InfiniBand** 的內容來自各專案的公開文件與一般知識，本 repo 未鏡像其原始碼或文件，屬**未驗證**；細節以各專案的版本文件為準。
+:::
+
+## Mental Model
+
+> **Kubernetes 只認得「可數的資源」與「node 上的 labels」。** 一切特殊硬體都要被轉譯成這兩種形式：device plugin 把 GPU 變成 `nvidia.com/gpu: 8` 這樣的整數 extended resource；feature discovery 把 GPU 型號、driver 版本變成 node labels；DRA 則用更豐富的 `ResourceSlice` 描述裝置屬性。在這之下的一切（韌體、driver、kernel module、container runtime hook）都是 node 自己的事，Kubernetes 不知道也不管。
+
+| 層                         | 負責                                     | Kubernetes 看得到嗎？                              |
+| -------------------------- | ---------------------------------------- | -------------------------------------------------- |
+| 硬體 + BMC                 | 電源、韌體、開機順序、遠端 console       | 否（Metal3 / Ironic 透過 CRD 間接管理）            |
+| OS + kernel driver         | NVIDIA kernel module、RDMA drivers       | 否                                                 |
+| Container runtime hook     | 把裝置與 driver libraries 注入 container | 否                                                 |
+| Device plugin / DRA driver | 回報裝置、分配時告訴 kubelet 要注入什麼  | **是**：extended resources、ResourceSlices         |
+| Feature discovery          | 偵測硬體屬性                             | **是**：node labels                                |
+| kubelet resource managers  | CPU、memory、裝置的 NUMA 對齊            | 部分（Pod 被拒絕時看得到 `TopologyAffinityError`） |
+| kube-scheduler             | 依 extended resources 與 labels 排程     | **是**，但**看不到 NUMA 拓撲**                     |
+
+## Architecture
+
+```mermaid
+flowchart TB
+  accTitle: From bare metal to a GPU Pod
+  accDescr: A management cluster runs Metal3 and Ironic. Ironic talks to each server's BMC over Redfish or IPMI to power it on and set PXE boot. The server network-boots through DHCP and PXE or iPXE, installs an OS image, and joins the workload cluster as a node. On that node, the NVIDIA GPU Operator deploys the driver, the container toolkit, the device plugin, GPU feature discovery and the DCGM exporter as DaemonSets. The device plugin registers with the kubelet and advertises GPUs as an extended resource, feature discovery adds node labels, and the kube-scheduler places a GPU Pod using both. The kubelet asks the device plugin to allocate devices, and the container runtime, through the container toolkit, injects the GPU devices and driver libraries into the container.
+  subgraph mgmt["Management cluster"]
+    m3["Metal3 BareMetalHost<br/>+ Ironic"]:::cp
+  end
+  bmc["Server BMC"]:::ext
+  m3 -->|"Redfish / IPMI:<br/>power, boot device"| bmc
+  bmc --> boot["DHCP → PXE / iPXE →<br/>OS image install"]:::net
+  boot --> node["New node joins<br/>workload cluster"]:::node
+  subgraph gpunode["GPU node"]
+    op["GPU Operator DaemonSets:<br/>driver, toolkit, device plugin,<br/>GFD, DCGM exporter"]:::node
+    kubelet["kubelet<br/>device manager"]:::node
+    rt["containerd + NVIDIA<br/>container toolkit / CDI"]:::node
+  end
+  node --> op
+  op -->|"Register + ListAndWatch<br/>(Unix socket)"| kubelet
+  api["kube-apiserver"]:::cp
+  kubelet -->|"capacity nvidia.com/gpu,<br/>labels from GFD"| api
+  sched["kube-scheduler"]:::cp -. watch .-> api
+  kubelet -->|"Allocate → device specs"| rt
+  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
+  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
+  classDef net fill:#ffedd5,stroke:#ea580c,color:#0f172a
+  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
+```
+
+這張圖有兩個不同的控制迴圈：**管理叢集**透過 BMC 管理實體機器的生命週期；**工作叢集**內，GPU Operator 管理 node 上的軟體堆疊，device plugin 把結果回報給 kubelet。兩者唯一的交集是「node 加入叢集」這一刻。
+
+## Internal Mechanism
+
+### Bare-metal provisioning architecture
+
+雲端 VM 由雲端 API 一次建立；bare metal 必須自己完成「開機 → 安裝 → 設定 → 加入」的每一步：
+
+<Steps>
+
+1. **Out-of-band 控制**：透過伺服器的 BMC（獨立於主機 OS 的管理控制器）開機、設定下次從網路開機。
+2. **網路開機**：NIC 韌體發 DHCP，取得 IP 與開機檔位置，下載並執行 bootloader（PXE / iPXE）。
+3. **安裝 OS**：bootloader 載入一個安裝環境（ramdisk），把 OS image 寫入本機磁碟，或直接以映像方式部署。
+4. **首次設定**：cloud-init / Ignition 寫入 hostname、網路、kubelet 設定與加入叢集的憑證。
+5. **加入叢集**：kubelet 以 TLS bootstrap 註冊（[Ch.06](/k8s-handbook/chapters/06-kubelet/#node-registration-and-tls-bootstrap)）；CNI 與其他 DaemonSets 就緒後 node 變成 `Ready`。
+
+</Steps>
+
+### PXE and iPXE
+
+| 面向 | PXE                                              | iPXE                                           |
+| ---- | ------------------------------------------------ | ---------------------------------------------- |
+| 來源 | NIC 韌體內建（或 UEFI 網路堆疊）                 | 開源 bootloader，常由 PXE 先載入（chainload）  |
+| 傳輸 | DHCP 取得 `next-server` 與檔名，以 **TFTP** 下載 | 支援 **HTTP(S)**、iSCSI 等；可執行腳本         |
+| 適合 | 載入一個小的 bootloader                          | 下載大型 kernel / initrd、依機器動態選擇 image |
+| 問題 | TFTP 慢、不可靠、沒有加密                        | 需要先能被載入；HTTPS 需要嵌入憑證             |
+
+典型流程：PXE 用 TFTP 載入 iPXE → iPXE 透過 HTTP 下載 kernel 與 initrd → 啟動安裝或部署 agent。UEFI 與 legacy BIOS 需要不同的開機檔，DHCP 依 client architecture 回應不同的檔名。
+
+**常見故障**：DHCP relay 沒設定（跨網段時）、多個 DHCP server 互相干擾、UEFI / BIOS 模式與開機檔不符、TFTP 被防火牆擋、Secure Boot 拒絕未簽章的 bootloader。
+
+### BMC, IPMI and Redfish
+
+**BMC（Baseboard Management Controller）** 是主機板上的獨立小電腦，有自己的網路介面與電源，主機 OS 當機或關機時仍可運作。它提供：電源控制、開機裝置設定、遠端 console（Serial-over-LAN、虛擬 KVM）、硬體感測器（溫度、風扇、電源）、事件紀錄（SEL）、韌體更新。
+
+| 面向        | IPMI                                           | Redfish                                                            |
+| ----------- | ---------------------------------------------- | ------------------------------------------------------------------ |
+| 年代 / 協定 | 1998 年起；二進位協定，透過 UDP 623（RMCP+）   | DMTF 標準；**RESTful HTTPS + JSON**                                |
+| 資料模型    | 固定的命令集、感測器資料記錄                   | 可擴充的資源樹（Systems、Chassis、Managers…），含 schema           |
+| 安全性      | 歷史上有嚴重的設計弱點（例如密碼雜湊可被取得） | 基於 TLS 與標準 HTTP 驗證；仍取決於實作品質                        |
+| 自動化      | 用 `ipmitool` 等 CLI                           | 任何 HTTP client；適合 API 驅動的 provisioning（例如虛擬媒體開機） |
+
+**實務重點**：BMC 網路應該在**獨立且受限的管理網路**上；能存取 BMC 就等於能控制機器（開關機、掛載開機媒體、修改韌體）。Redfish 的**虛擬媒體**（把 ISO 掛成虛擬光碟）可以取代 PXE，避免 DHCP / TFTP 的網路依賴。
+
+### Hardware lifecycle management
+
+Bare-metal 叢集的 node 生命週期比 VM 長且複雜：
+
+| 階段            | 工作                                                                               |
+| --------------- | ---------------------------------------------------------------------------------- |
+| 上架 / 註冊     | 記錄 BMC 位址與憑證、MAC 位址；硬體檢查（inspection：CPU、memory、磁碟、NIC、GPU） |
+| 韌體 / BIOS     | 統一韌體版本、BIOS 設定（虛擬化、SR-IOV、NUMA、IOMMU、效能模式）                   |
+| Provisioning    | 部署 OS image、設定、加入叢集                                                      |
+| 運作            | 監控硬體健康（BMC 感測器、ECC 錯誤、GPU Xid、磁碟 SMART）                          |
+| 維護            | Cordon / drain → 韌體更新或硬體更換 → 重新驗證 → uncordon                          |
+| 退役 / 重新部署 | 清除磁碟（cleaning）、解除註冊或重新 provisioning                                  |
+
+與 Kubernetes 的連接點：**維護時必須先 drain**（[Ch.13 Graceful node shutdown](/k8s-handbook/chapters/13-reliability-lifecycle/#graceful-node-shutdown)），並在硬體故障時把 node 標成不可排程。GPU、高速網路卡等昂貴硬體的故障率與更換流程，往往決定了叢集的實際可用容量。
+
+### KVM, QEMU and nested virtualization
+
+| 元件     | 位置                | 角色                                                                                                                   |
+| -------- | ------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| **KVM**  | Linux kernel module | 利用 CPU 的硬體虛擬化（Intel VT-x / AMD-V）執行 guest 指令；提供 `/dev/kvm`；處理 vCPU 排程與記憶體虛擬化（EPT / NPT） |
+| **QEMU** | User space process  | 模擬裝置（磁碟、網卡、BIOS / UEFI）、管理 VM 生命週期；搭配 KVM 時 guest 程式碼在硬體上直接執行，QEMU 只處理 I/O 模擬  |
+| virtio   | Guest + host        | 半虛擬化裝置：guest 知道自己在 VM 中，用高效率的共享記憶體佇列取代完整的硬體模擬                                       |
+| libvirt  | User space          | 管理 VM 的 API 與工具（KubeVirt 等專案在 Pod 內執行 libvirt + QEMU）                                                   |
+
+**Nested virtualization**：在 VM 裡再跑 VM（L0 實體 host → L1 VM → L2 VM）。L1 的 hypervisor 需要 L0 把硬體虛擬化功能暴露給它。代價：
+
+- **效能**：L2 的每個敏感操作都可能要經過 L1 與 L0 兩層處理，I/O 密集與頻繁 VM exits 的工作負載下降最明顯。
+- **支援度**：雲端供應商只在特定 instance 類型上提供；某些功能（例如裝置直通）在 nested 環境中受限。
+- **用途**：CI 環境測試虛擬化軟體、在雲端 VM 上執行 KubeVirt 或 Kata Containers、實驗室環境。生產環境的 VM 工作負載通常跑在 bare metal 上。
+
+**PCIe passthrough 與 SR-IOV**：把實體裝置（GPU、NIC）或其虛擬功能（VF）直接交給 VM，需要 IOMMU（VT-d / AMD-Vi）提供 DMA 隔離。這也是 GPU 與高速網路在虛擬化環境中達到接近原生效能的方式。
+
+### Metal3 and Ironic fundamentals
+
+**Ironic**（OpenStack 專案）是 bare-metal provisioning 服務：透過 BMC driver（IPMI、Redfish、廠商專屬）控制機器，執行 inspection、cleaning、deploy 等流程。**Metal3** 把 Ironic 包裝成 Kubernetes 原生 API：
+
+| 物件 / 元件                 | 作用                                                                                             |
+| --------------------------- | ------------------------------------------------------------------------------------------------ |
+| `BareMetalHost`（CRD）      | 一台實體機器：BMC 位址與憑證 Secret、開機 MAC、要部署的 image、目前狀態                          |
+| Baremetal Operator          | Controller：reconcile `BareMetalHost`，呼叫 Ironic API 執行 inspection、provisioning、power 管理 |
+| Ironic                      | 實際與 BMC 溝通、提供 PXE / iPXE 與 image 服務                                                   |
+| Cluster API Provider Metal3 | 讓 Cluster API 的 `Machine` 對應到一台 `BareMetalHost`，以宣告式方式建立整個 bare-metal 叢集     |
+
+`BareMetalHost` 的狀態大致是：registering → inspecting → available → provisioning → provisioned →（deprovisioning）。這是 [Ch.05](/k8s-handbook/chapters/05-controllers/) 的 controller 模式應用在實體世界：期望狀態是「這台機器部署了 image X」，controller 透過 BMC 讓實際狀態收斂。差別在於實體操作慢（一次開機數分鐘）、會失敗（韌體、網路），而且某些失敗需要人工介入。
+
+### GPU infrastructure overview
+
+GPU 從硬體到 container 的路徑上，每一層都可能是故障點：
+
+| 層                     | 元件                                                 | 故障時的症狀                                                   |
+| ---------------------- | ---------------------------------------------------- | -------------------------------------------------------------- |
+| 硬體                   | GPU、PCIe、NVLink / NVSwitch                         | Xid 錯誤、GPU 從 PCIe bus 消失、ECC 錯誤                       |
+| Kernel driver          | NVIDIA kernel modules                                | `nvidia-smi` 失敗；driver 與 kernel 版本不符                   |
+| Container toolkit      | 把 `/dev/nvidia*` 與 driver libraries 注入 container | Container 內找不到 GPU 或 `libcuda`                            |
+| Device plugin          | 回報 `nvidia.com/gpu` 數量；分配時回傳要注入的裝置   | Node 的 GPU capacity / allocatable 為 0 或減少                 |
+| kubelet device manager | 記錄分配、checkpoint、處理 plugin 註冊               | Pod 卡在 `UnexpectedAdmissionError`、kubelet 重啟後 GPU 數為 0 |
+| Scheduler              | 依 extended resources 與 labels 排程                 | Pod Pending：`Insufficient nvidia.com/gpu`                     |
+| 應用                   | CUDA runtime、NCCL                                   | CUDA 版本與 driver 不相容、多 GPU 通訊失敗                     |
+
+### NVIDIA Device Plugin and GPU resource discovery
+
+Device plugin 是 kubelet 的擴充點（`concepts/extend-kubernetes/compute-storage-net/device-plugins.md`）：
+
+<Steps>
+
+1. Plugin 在 `/var/lib/kubelet/device-plugins/` 下建立自己的 Unix socket，並呼叫 kubelet 的 `Registration` service（`/var/lib/kubelet/device-plugins/kubelet.sock`），提供 resource 名稱（例如 `nvidia.com/gpu`）。
+2. kubelet 連到 plugin 的 socket，呼叫 **`ListAndWatch`**：plugin 串流回報裝置清單與健康狀態，裝置狀態改變時再送一次。
+3. kubelet 把健康裝置的數量寫入 `node.status.capacity` 與 `allocatable`。
+4. Pod 被排到這台 node 後，kubelet 在建立 container 時選擇裝置（可先呼叫 **`GetPreferredAllocation`** 取得 plugin 偏好的組合，例如 NVLink 相連的 GPUs），再呼叫 **`Allocate`**，plugin 回傳要注入 container 的裝置節點、環境變數、mounts 或 CDI 裝置名稱。
+5. kubelet 把分配結果 checkpoint 到本機，container runtime 依結果建立 container。
+
+</Steps>
+
+關鍵行為：
+
+- **Extended resources 只能是整數，不能 overcommit**（文件原文）。GPU 只能在 `limits` 指定；只寫 limits 時 requests 自動等於 limits；兩者都寫時必須相等（`tasks/manage-gpus/scheduling-gpus.md`）。所以預設**一個 GPU 只能給一個 container**。
+- **kubelet 重啟時，plugin 必須重新註冊**：kubelet 重啟後 plugin 需要偵測到（例如 `kubelet.sock` 被重新建立）並重新註冊，否則該 resource 的 capacity 會變成 0（[GPU unavailable](/k8s-handbook/troubleshooting/lifecycle-infra/#gpu-unavailable)）。
+- **Unhealthy 裝置**：plugin 透過 `ListAndWatch` 回報某個裝置不健康時，kubelet 減少 **allocatable**，但 **capacity 不變**；已分配到該裝置的 Pods **不會被自動移走**，應用通常會開始失敗。
+- **GPU 共享**：time-slicing（同一 GPU 回報為多個「副本」，沒有記憶體隔離）與 MIG（Multi-Instance GPU，硬體切割成獨立的 GPU instances，有記憶體與運算隔離）是 NVIDIA device plugin 的設定，不是 Kubernetes 本身的功能（**未驗證**，依 NVIDIA 文件）。
+
+**GPU resource discovery**：device plugin 只回報「有幾個」。GPU 型號、記憶體大小、driver / CUDA 版本、MIG 設定等屬性由 **GPU Feature Discovery**（搭配 Node Feature Discovery）寫成 node labels（例如 `nvidia.com/gpu.product`），讓 workloads 用 `nodeSelector` / affinity 選擇特定 GPU 型號。
+
+### NVIDIA GPU Operator and Container Toolkit
+
+GPU Operator 以 Operator 模式管理 GPU node 上的整個軟體堆疊（以下依 NVIDIA 文件，**未驗證**）：
+
+| 元件（多為 DaemonSets） | 作用                                                                      |
+| ----------------------- | ------------------------------------------------------------------------- |
+| Driver                  | 以 container 方式安裝 NVIDIA kernel driver（也可使用 host 預裝的 driver） |
+| Container Toolkit       | 設定 container runtime，讓 containers 能使用 GPU                          |
+| Device Plugin           | 回報 `nvidia.com/gpu`                                                     |
+| GPU Feature Discovery   | 產生 GPU 屬性的 node labels                                               |
+| DCGM / DCGM Exporter    | GPU 健康與效能監控，匯出 Prometheus metrics                               |
+| MIG Manager             | 依設定切割 MIG                                                            |
+| Validator               | 依序驗證 driver、toolkit、CUDA 可用後，才讓後續元件啟動                   |
+
+**依賴順序是關鍵**：driver 就緒 → toolkit 設定 runtime → device plugin 才能正確回報。任何一步失敗，後面都會連鎖失敗；排查時從最底層往上看。
+
+**Container Toolkit 的機制**：runc 本身不知道 GPU。Toolkit 透過 runtime hook 或 **CDI（Container Device Interface）** 規格，在 container 建立時注入 `/dev/nvidia*` 裝置節點與 host 上 driver 對應的 user-space libraries（`libcuda.so` 等）。這是為什麼 **container image 不需要（也不應該）包含 driver**：driver 的 user-space 部分必須與 host 的 kernel module 版本一致。Image 只需要 CUDA runtime，且其版本必須被 host driver 支援。
+
+### GPU workload scheduling
+
+| 需求                                   | 機制                                                                                                                                                                                                                                                                 |
+| -------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 要幾個 GPU                             | `limits: nvidia.com/gpu: N`                                                                                                                                                                                                                                          |
+| 特定 GPU 型號 / 記憶體                 | Node labels（GFD）+ `nodeSelector` / node affinity                                                                                                                                                                                                                   |
+| 只讓 GPU workloads 使用 GPU nodes      | Taint GPU nodes（例如 `nvidia.com/gpu=present:NoSchedule`），GPU workloads 加 toleration                                                                                                                                                                             |
+| 多 GPU 之間的拓撲（NVLink）            | Device plugin 的 `GetPreferredAllocation`；Topology Manager 對齊 NUMA                                                                                                                                                                                                |
+| 分散式訓練（需要同時啟動所有 workers） | **Gang scheduling**：所有 Pods 一起排上或都不排。預設 scheduler 逐一排程，可能只排上一部分並占住 GPU；需要 Kueue、Volcano 等；in-tree 的 gang scheduling（Workload / PodGroup API，KEP-4671）在 v1.37 由 `GenericWorkload` feature gate 控制，為 **beta 但預設關閉** |
+| 更細的裝置描述與共享                   | DRA（下節）                                                                                                                                                                                                                                                          |
+
+**常見陷阱**：
+
+- **GPU 碎片化**：8-GPU nodes 上散落的 1-GPU Pods 讓需要 8 GPUs 的訓練 job 無處可去（與 [Ch.12 Resource fragmentation](/k8s-handbook/chapters/12-resources-autoscaling/#capacity-planning-and-fragmentation) 同理，但 GPU 更昂貴）。
+- **Taint 沒有對應的 toleration**：DaemonSets（例如 CNI、監控 agent）缺少對 GPU node taint 的 toleration，導致 GPU node 上沒有網路或監控。
+- **Autoscaler 與 GPU**：node autoscaler 需要知道新 node 會有 GPU（在 device plugin 回報之前），否則會誤判；node 開機後 GPU 堆疊就緒也需要時間。
+
+### Dynamic Resource Allocation
+
+Device plugin 模型只有「整數數量」，無法表達「要一張至少 40 GB 記憶體、支援某功能的 GPU」或「兩個 Pods 共用同一張 GPU」。**DRA**（`DynamicResourceAllocation`，**v1.34 GA**）提供更豐富的模型（`concepts/resource-management/dynamic-resource-allocation/`）：
+
+| 物件                                      | 誰建立                | 意義                                                        |
+| ----------------------------------------- | --------------------- | ----------------------------------------------------------- |
+| `DeviceClass`                             | 管理者 / driver       | 一類裝置與選擇條件（例如「NVIDIA GPU」）                    |
+| `ResourceSlice`                           | DRA driver（每 node） | 這台 node 上有哪些裝置，以及它們的屬性與容量                |
+| `ResourceClaim` / `ResourceClaimTemplate` | 使用者                | 「我需要什麼樣的裝置」，用 CEL 表達條件；可被多個 Pods 共用 |
+
+流程：driver 發布 ResourceSlices → 使用者的 Pod 引用 ResourceClaim → **scheduler** 在 ResourceSlices 中找出能滿足 claim 的裝置並在排程時分配（因此 scheduler 知道具體是哪個裝置）→ kubelet 呼叫 DRA driver 準備裝置。
+
+v1.37 相關狀態（`pkg/features/kube_features.go`）：`DRAPrioritizedList`（多個備選裝置需求）與 `DRAResourceClaimDeviceStatus` **GA**；`DRAExtendedResource` **GA**，讓 DRA 管理的裝置也能以 extended resource 名稱被請求，便於從 device plugin 遷移；`DRADeviceTaints` GA；`DRAPartitionableDevices`、`DRAConsumableCapacity` 為 beta。
+
+### NUMA and topology awareness
+
+多 socket 伺服器的 memory 與 PCIe 裝置都**屬於某個 NUMA node**。跨 NUMA 存取 memory 或與另一個 socket 上的 GPU / NIC 通訊，延遲與頻寬都明顯較差。對 GPU 訓練、高頻交易、NFV 等工作負載，CPU、memory、GPU、NIC 落在同一個 NUMA node 上可能是數十個百分點的效能差異。
+
+kubelet 用三個 resource managers 加上 **Topology Manager** 協調對齊：
+
+| Manager                 | 作用（啟用對應 policy 時）                                                                                                                                            |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| CPU Manager `static`    | **Guaranteed** Pod 中 **整數 CPU request** 的 containers 獨佔指定 CPUs（`cpuset`）；其他 containers 用共享池（`tasks/administer-cluster/cpu-management-policies.md`） |
+| Memory Manager `Static` | 為 Guaranteed Pods 保證 memory 與 hugepages 從特定 NUMA nodes 分配                                                                                                    |
+| Device Manager          | 依裝置的 NUMA 位置提供 hints                                                                                                                                          |
+| **Topology Manager**    | 收集上述 hint providers 的 NUMA hints，依 policy 決定是否接受 Pod                                                                                                     |
+
+Topology Manager policies（`tasks/administer-cluster/topology-manager.md`）：
+
+| Policy             | 行為                                                          |
+| ------------------ | ------------------------------------------------------------- |
+| `none`（預設）     | 不做對齊                                                      |
+| `best-effort`      | 盡量對齊；無法對齊仍接受 Pod                                  |
+| `restricted`       | 只接受能取得「偏好」對齊的 Pod；否則**拒絕**                  |
+| `single-numa-node` | 只接受所有資源都能放在**單一 NUMA node** 的 Pod；否則**拒絕** |
+
+Scope：`container`（預設，每個 container 各自對齊）或 `pod`（整個 Pod 的所有 containers 對齊到同一組 NUMA nodes）。Policy options 包括 `prefer-closest-numa-nodes`（考慮 NUMA 距離）與 `max-allowable-numa-nodes`（預設 8 個 NUMA nodes 以上時 kubelet 不允許啟用 Topology Manager，可用此選項放寬）。
+
+:::caution[Scheduler 看不到 NUMA]
+**kube-scheduler 不知道 node 內部的 NUMA 拓撲。** 它只看 node 總共還有多少 CPU / GPU。Scheduler 可能把 Pod 排到一台「總量足夠，但沒有任何單一 NUMA node 放得下」的 node；kubelet 的 Topology Manager 在 admission 時拒絕，Pod 進入 **`Terminated` 狀態並帶有 `TopologyAffinityError`**。文件明確指出：**scheduler 不會重新排程這個 Pod**，需要由 ReplicaSet / Deployment 建立新的 Pod，或由外部控制迴圈處理。若新的 Pod 又被排到同一台 node，就會反覆失敗。
+
+緩解：讓 node 的規格與 workload 匹配（例如每個 Pod 剛好用一個 NUMA node 的資源）、使用 NUMA-aware 的排程擴充（社群的 topology-aware scheduling plugin）、或在 DRA 中以裝置屬性表達拓撲需求。
+:::
+
+CPU Manager `static` 的其他要點：
+
+- 共享池 = 全部 CPUs − 保留的 CPUs（`--reserved-cpus` 或由 `kubeReserved` / `systemReserved` 換算的整數 CPUs）− 被獨佔的 CPUs。BestEffort、Burstable 與 Guaranteed 但非整數 CPU 的 containers 都在共享池執行。
+- 狀態存在 `/var/lib/kubelet/cpu_manager_state`；**變更 policy 需要 drain node 並刪除這個檔案**，否則 kubelet 啟動失敗（訊息指出 policy 與 checkpoint 不符）。
+- Policy options（例如 `full-pcpus-only` 避免 SMT siblings 被不同 containers 分享）微調分配方式。
+
+### DCGM monitoring
+
+DCGM（Data Center GPU Manager）是 NVIDIA 的 GPU 監控與診斷工具；DCGM Exporter 把它的 fields 匯出成 Prometheus metrics（**未驗證**，依 NVIDIA 文件）。值得監控的類別：
+
+| 類別        | 代表性 fields（DCGM 命名）                        | 用途                                                                |
+| ----------- | ------------------------------------------------- | ------------------------------------------------------------------- |
+| 使用率      | `DCGM_FI_DEV_GPU_UTIL`、`DCGM_FI_PROF_SM_ACTIVE`  | 前者只表示「有 kernel 在跑」，後者更能反映 SM 實際忙碌程度          |
+| 記憶體      | `DCGM_FI_DEV_FB_USED`、`DCGM_FI_DEV_FB_FREE`      | GPU 記憶體使用，判斷 OOM 風險                                       |
+| 溫度 / 功耗 | `DCGM_FI_DEV_GPU_TEMP`、`DCGM_FI_DEV_POWER_USAGE` | Thermal / power throttling 會降低效能                               |
+| 錯誤        | `DCGM_FI_DEV_XID_ERRORS`、ECC 相關 fields         | **Xid 錯誤**是 driver 回報的 GPU 錯誤碼，部分代表需要重置或更換硬體 |
+| 互連        | NVLink / PCIe 頻寬 fields                         | 多 GPU 訓練的通訊瓶頸                                               |
+
+**「GPU utilization 100%」不代表 GPU 被有效使用**：`GPU_UTIL` 衡量的是取樣期間是否有任何 kernel 在執行，一個只用少數 SM 的 kernel 也會讓它顯示 100%。效能分析要看 SM activity、tensor core 使用率與記憶體頻寬。
+
+把 metrics 對應到 Pods：DCGM Exporter 透過 kubelet 的 **PodResources API**（`KubeletPodResourcesGet` v1.36 GA）查詢哪個 GPU 分配給哪個 Pod，在 metrics 上加上 Pod / namespace labels。
+
+### RDMA and InfiniBand fundamentals
+
+**RDMA**（Remote Direct Memory Access）讓一台機器的 NIC 直接讀寫另一台機器的記憶體，**繞過遠端 CPU 與 kernel 網路堆疊**：低延遲（微秒級）、高頻寬、低 CPU 使用。分散式訓練（NCCL all-reduce）與高效能儲存依賴它（以下為一般知識，**未驗證**）。
+
+| 技術           | 傳輸                                     | 特性                                                                                           |
+| -------------- | ---------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| **InfiniBand** | 專用的 IB 網路（交換器、Subnet Manager） | 原生 RDMA、lossless、極低延遲；需要獨立的網路與管理                                            |
+| **RoCE v2**    | 以太網路上的 RDMA（UDP 封裝，可路由）    | 使用既有以太網路基礎設施；需要 lossless 設定（PFC / ECN），否則丟包時效能崩潰                  |
+| GPUDirect RDMA | NIC 直接讀寫 GPU 記憶體                  | 跳過 host 記憶體複製；需要 NIC 與 GPU 在合適的 PCIe 拓撲（最好在同一 PCIe switch / NUMA node） |
+
+在 Kubernetes 中接入 RDMA：
+
+- **裝置**：RDMA NIC（或其 SR-IOV VFs）透過 device plugin 或 DRA 以 extended resource 提供給 Pods。
+- **網路**：Pod 的主要網路（CNI，[Ch.08](/k8s-handbook/chapters/08-networking/)）走一般以太網路；RDMA 網路通常是**第二個介面**，透過 Multus 等 meta-CNI 附加（SR-IOV CNI、host-device 等）。
+- **拓撲**：GPU 與 RDMA NIC 要在同一個 NUMA node / PCIe switch 下，GPUDirect 才有效；這又回到 Topology Manager 的對齊問題。
+- **權限**：RDMA 需要存取 `/dev/infiniband` 與鎖定記憶體（`memlock` ulimit / `IPC_LOCK` capability）。
+
+## Component Interactions
+
+| 互動                                        | 介面                                                    | 失敗時的表現                                                              |
+| ------------------------------------------- | ------------------------------------------------------- | ------------------------------------------------------------------------- |
+| Ironic → BMC                                | Redfish（HTTPS）/ IPMI（UDP 623）                       | BMC 不可達或憑證錯誤：機器無法開機或部署；`BareMetalHost` 停在錯誤狀態    |
+| Server → DHCP / TFTP / HTTP                 | PXE / iPXE                                              | 開機失敗、停在 PXE 畫面；需要 BMC console 才能看到                        |
+| Device plugin → kubelet                     | gRPC over Unix socket（`Registration`、`ListAndWatch`） | 未重新註冊：capacity 0；裝置不健康：allocatable 減少                      |
+| kubelet → device plugin                     | `Allocate`、`GetPreferredAllocation`                    | Allocate 失敗：Pod `UnexpectedAdmissionError` 或 container 建立失敗       |
+| kubelet → container runtime → toolkit / CDI | CRI + runtime hooks                                     | Container 內沒有 GPU 或 driver libraries                                  |
+| Topology Manager → Pod admission            | kubelet 內部                                            | 無法對齊：Pod `Terminated`，`TopologyAffinityError`，scheduler 不重新排程 |
+| Scheduler → DRA ResourceSlices              | Watch                                                   | Driver 未發布 slices：claims 無法分配，Pod Pending                        |
+| DCGM Exporter → kubelet PodResources API    | gRPC（本機）                                            | 無法對應 Pod：metrics 缺少 Pod labels                                     |
+
+## Design Trade-offs
+
+| 選擇       | 選項 A                       | 選項 B                         | 取捨                                                                                                      |
+| ---------- | ---------------------------- | ------------------------------ | --------------------------------------------------------------------------------------------------------- |
+| 基礎設施   | 雲端 VM / 託管 GPU instances | Bare metal                     | 雲端彈性高、免管硬體；bare metal 效能（無虛擬化開銷）、成本可預測，但要承擔整個硬體生命週期               |
+| 開機方式   | PXE / iPXE                   | Redfish 虛擬媒體               | PXE 普遍但依賴 DHCP / TFTP 網路；虛擬媒體不依賴開機網路，但依賴 BMC 的實作品質                            |
+| GPU driver | Host 預裝                    | GPU Operator 以 container 安裝 | 預裝簡單、少一個依賴；Operator 統一管理版本與升級，但增加啟動依賴鏈                                       |
+| GPU 共享   | 獨占（整數 GPU）             | Time-slicing / MIG             | 獨占最可預測；time-slicing 提高利用率但沒有隔離；MIG 有隔離但切割固定、只支援特定型號                     |
+| 裝置模型   | Device plugin                | DRA                            | Device plugin 成熟、簡單；DRA 能表達屬性、共享與拓撲，但需要支援 DRA 的 driver                            |
+| NUMA 對齊  | `best-effort`                | `single-numa-node`             | best-effort 不拒絕 Pod 但可能跨 NUMA；single-numa-node 保證效能，但 scheduler 看不到 NUMA，Pod 可能被拒絕 |
+| RDMA 網路  | InfiniBand                   | RoCE v2                        | IB 原生 lossless、延遲最低但需要獨立網路；RoCE 用以太網路但 lossless 設定複雜                             |
+
+## Failure Modes
+
+| 故障                     | 機制                                                         | 症狀                                                           | Troubleshooting                                                                   |
+| ------------------------ | ------------------------------------------------------------ | -------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| GPU capacity 為 0        | kubelet 重啟後 device plugin 未重新註冊；driver 未就緒       | `nvidia.com/gpu` capacity / allocatable 為 0；GPU Pods Pending | [GPU unavailable](/k8s-handbook/troubleshooting/lifecycle-infra/#gpu-unavailable) |
+| GPU 硬體錯誤             | Xid 錯誤、ECC、GPU 從 bus 消失                               | Allocatable 減少；已分配的 Pods 失敗或 CrashLoop               | DCGM / `nvidia-smi`、kernel log 的 Xid                                            |
+| Container 內沒有 GPU     | Toolkit / CDI 未設定、runtime 不是 NVIDIA 設定的 handler     | 應用找不到 CUDA 裝置                                           | 檢查 runtime 設定與 RuntimeClass                                                  |
+| CUDA 版本不相容          | Image 的 CUDA runtime 比 host driver 支援的新                | 應用啟動時 CUDA 初始化失敗                                     | 對照 driver 與 CUDA 相容表                                                        |
+| `TopologyAffinityError`  | Scheduler 不知道 NUMA；node 沒有單一 NUMA node 放得下        | Pod `Terminated`，不會被重新排程                               | 調整 node 規格或 workload 大小；topology-aware scheduling                         |
+| 分散式訓練卡住           | 沒有 gang scheduling，只排上部分 workers 並占住 GPU          | 一部分 Pods Running 等待其他 workers，另一部分 Pending         | Gang scheduling（Kueue、Volcano 等）                                              |
+| DaemonSet 不在 GPU nodes | GPU node taint 沒有對應 toleration                           | GPU node 沒有 CNI / 監控 / device plugin                       | [CNI failure](/k8s-handbook/troubleshooting/networking/#cni-failure)              |
+| Bare-metal 部署失敗      | BMC 不可達、PXE / DHCP 問題、韌體設定                        | `BareMetalHost` 停在 inspecting / provisioning 錯誤            | BMC console、DHCP / TFTP logs、Ironic logs                                        |
+| RDMA 效能差              | RoCE 未設定 lossless、NIC 與 GPU 不在同一 NUMA / PCIe switch | 訓練的通訊時間占比高、頻寬遠低於預期                           | 檢查 PFC / ECN、拓撲（`nvidia-smi topo -m`）                                      |
+
+## Troubleshooting
+
+### GPU node shows no GPUs
+
+由下往上逐層確認：
+
+<Steps>
+
+1. **硬體與 driver**：在 node 上（或透過 driver container）執行 `nvidia-smi`。失敗 → driver 問題：kernel 升級後 module 未重建、driver container 失敗、GPU 從 PCIe 消失（`dmesg` 中的 Xid 或 `lspci` 看不到裝置）。
+2. **GPU Operator 元件**：`kubectl get pods -n <gpu-operator-namespace> -o wide` 過濾該 node：driver、toolkit、device plugin、validator 是否都 Running；validator 失敗會阻止後續元件。
+3. **Device plugin 註冊**：device plugin logs 是否有成功註冊；kubelet 最近是否重啟（重啟後需要重新註冊）。
+4. **Node 狀態**：`kubectl get node <node> -o jsonpath='{.status.capacity}'` 與 `allocatable`：capacity 正常但 allocatable 減少 → 有裝置被回報為不健康；兩者都是 0 → plugin 未註冊。
+5. **Container 內**：Pod 已排上但應用看不到 GPU → runtime / toolkit 設定、RuntimeClass、CUDA 與 driver 版本相容性。
+
+</Steps>
+
+```text
+# 模擬 (simulated) — kubelet 重啟後，device plugin 沒有重新註冊
+$ kubectl get node gpu-07 -o jsonpath='{.status.capacity.nvidia\.com/gpu}{" / "}{.status.allocatable.nvidia\.com/gpu}{"\n"}'
+0 / 0
+$ kubectl -n gpu-operator logs ds/nvidia-device-plugin-daemonset --tail=3   # 只看 gpu-07 上的 Pod
+I1207 02:14:51.006  main.go: Registered device plugin for 'nvidia.com/gpu' with Kubelet
+(之後沒有新的註冊紀錄；kubelet 於 03:02 重啟)
+```
+
+讀法：kubelet 在 03:02 重啟，但 device plugin 最後一次註冊在 02:14，之後沒有偵測到 kubelet socket 重新建立。重啟 device plugin Pod 會重新註冊；長期修正是確認 plugin 版本能正確偵測 kubelet 重啟（[GPU unavailable](/k8s-handbook/troubleshooting/lifecycle-infra/#gpu-unavailable) 有完整情境）。
+
+### Pod rejected with TopologyAffinityError
+
+- `kubectl get pod` 顯示 `Terminated` 或 `Failed`，events 中有 `TopologyAffinityError`；ReplicaSet 會建立新 Pod，但可能又被排到同一台 node。
+- 比較 Pod 的需求與 node 每個 NUMA node 的容量（CPU 數、GPU 與 NIC 的 NUMA 位置），確認是否根本放不進單一 NUMA node。
+- 檢查 kubelet 設定：`topologyManagerPolicy`、`topologyManagerScope`、`cpuManagerPolicy`、`memoryManagerPolicy` 是否一致；混用不同設定的 node 應以 labels 區分並讓 workloads 選擇。
+
+## Interview Questions
+
+<Question id="infra-001">
+<Fragment slot="answer">
+
+It starts out of band. The server's BMC — a separate controller with its own network that works even when the host is off — is used over Redfish or IPMI to power the machine on and set the next boot to network. The NIC firmware does DHCP, gets a boot file location, and PXE downloads a small bootloader over TFTP, typically iPXE, which then fetches a kernel and initrd over HTTP. That environment writes the OS image to disk or deploys an agent, then first-boot configuration like cloud-init or Ignition sets the hostname, network and kubelet configuration with join credentials. The kubelet registers through TLS bootstrap, the CNI and other DaemonSets come up, and the node becomes Ready. Metal3 and Ironic wrap this as Kubernetes objects: a BareMetalHost per server, reconciled by an operator that drives Ironic. Common failures are DHCP relay, UEFI-versus-BIOS boot file mismatches, TFTP blocked by firewalls, and Secure Boot rejecting unsigned loaders.
+
+</Fragment>
+
+按開機順序講：**BMC → DHCP → PXE → iPXE → OS → cloud-init → kubelet**，最後補 Metal3 的宣告式包裝與常見故障。
+
+**Visual:** [Architecture](#architecture)、[Bare-metal provisioning architecture](#bare-metal-provisioning-architecture)
+
+**Follow-ups:** 為什麼要 chainload iPXE 而不是直接用 PXE？· Redfish 虛擬媒體與 PXE 的取捨？· BMC 網路的安全要求？
+
+**Common mistakes:** 把 BMC 與主機 OS 混為一談；忘記 UEFI 與 BIOS 的開機檔不同。
+
+**Sources:** Metal3、Ironic、iPXE、DMTF Redfish 文件（未鏡像，未驗證）· [Ch.06 TLS bootstrap](/k8s-handbook/chapters/06-kubelet/#node-registration-and-tls-bootstrap)
+
+</Question>
+
+<Question id="infra-002">
+<Fragment slot="answer">
+
+IPMI is the older standard: a binary protocol, usually over UDP port 623, with a fixed command set for power, boot device, sensors, event logs and serial-over-LAN. It's everywhere and works with simple tools, but it has well-known security weaknesses in its design. Redfish is the DMTF's modern replacement: a RESTful API over HTTPS with JSON and a schema-described resource tree of systems, chassis and managers. It's extensible and easy to automate with any HTTP client, and it supports things like virtual media, where you attach an ISO remotely and boot from it without PXE. For automation I'd choose Redfish wherever the hardware supports it, falling back to IPMI for older machines. Either way, the BMC network belongs on an isolated, tightly restricted management network, because anyone who reaches a BMC can power-cycle the machine, mount boot media, and change firmware.
+
+</Fragment>
+
+對比 **協定、資料模型、安全性、自動化**，最後強調 BMC 網路隔離。
+
+**Visual:** [BMC, IPMI and Redfish](#bmc-ipmi-and-redfish)
+
+**Follow-ups:** 虛擬媒體開機的好處？· 怎麼大規模管理 BMC 憑證？· 硬體感測器資料怎麼進入監控系統？
+
+**Common mistakes:** 說 Redfish 只是 IPMI 的新版本號；忽略 BMC 的安全風險。
+
+**Sources:** DMTF Redfish 規格、IPMI v2.0 規格（未鏡像，未驗證）
+
+</Question>
+
+<Question id="infra-003">
+<Fragment slot="answer">
+
+KVM is a Linux kernel module that uses the CPU's hardware virtualization, VT-x or AMD-V, to run guest code directly on the processor, and it handles vCPUs and memory virtualization through EPT or NPT. QEMU is the user-space process that emulates devices — disks, NICs, firmware — and manages the VM's lifecycle; with KVM, QEMU mostly handles I/O while guest instructions run natively. Virtio devices make I/O faster because the guest knows it's virtualized and uses shared-memory queues instead of emulated hardware. Nested virtualization means running a hypervisor inside a VM, which needs the outer host to expose virtualization extensions. It costs performance, especially for I/O-heavy workloads and frequent VM exits, because sensitive operations go through two layers, and features like device passthrough are often limited. It's great for CI or for running KubeVirt or Kata on cloud VMs, but production VM workloads usually run on bare metal.
+
+</Fragment>
+
+**KVM = CPU 與記憶體虛擬化（kernel）；QEMU = 裝置模擬與生命週期（user space）**；nested 的代價與適用情境。
+
+**Visual:** [KVM, QEMU and nested virtualization](#kvm-qemu-and-nested-virtualization)
+
+**Follow-ups:** virtio 為什麼比完整模擬快？· PCIe passthrough 需要什麼？（IOMMU）· KubeVirt 如何在 Pod 中跑 VM？
+
+**Common mistakes:** 說 QEMU 與 KVM 是同一個東西；說 nested virtualization 沒有效能損失。
+
+**Sources:** KVM、QEMU 文件（未鏡像，未驗證）
+
+</Question>
+
+<Question id="infra-004">
+<Fragment slot="answer">
+
+A device plugin runs on the node and registers with the kubelet over a Unix socket, giving a resource name like nvidia.com/gpu. The kubelet calls ListAndWatch, and the plugin streams its devices and their health; the kubelet publishes the count of healthy devices as the node's capacity and allocatable. The scheduler treats it like any other resource, but extended resources are integers and can't be overcommitted, so you set GPUs in limits only, and requests equal limits. When a Pod lands, the kubelet optionally asks for a preferred allocation — for example GPUs connected by NVLink — then calls Allocate, and the plugin returns the device nodes, environment variables, mounts or CDI device names to inject. The kubelet checkpoints that, and the runtime builds the container. Two operational gotchas: after a kubelet restart the plugin must re-register or capacity drops to zero, and an unhealthy device lowers allocatable but leaves already-assigned Pods running on it.
+
+</Fragment>
+
+講出 **Registration → ListAndWatch → capacity → Allocate** 的流程，再補兩個運維陷阱。
+
+**Visual:** [NVIDIA Device Plugin and GPU resource discovery](#nvidia-device-plugin-and-gpu-resource-discovery)
+
+**Follow-ups:** 為什麼 GPU 不能 overcommit？· GPU 型號等屬性怎麼讓 scheduler 知道？（GFD labels）· Time-slicing 與 MIG 的差別？
+
+**Common mistakes:** 說 scheduler 直接和 device plugin 溝通；說 GPU 可以只寫 requests。
+
+**Sources:** [Device Plugins](https://kubernetes.io/docs/concepts/extend-kubernetes/compute-storage-net/device-plugins/) · [Schedule GPUs](https://kubernetes.io/docs/tasks/manage-gpus/scheduling-gpus/)
+
+</Question>
+
+<Question id="infra-005">
+<Fragment slot="answer">
+
+The GPU Operator manages the whole GPU software stack on each node as DaemonSets: a containerized driver, or the host's preinstalled driver; the container toolkit that configures the runtime; the device plugin; GPU feature discovery for labels; DCGM and its exporter for monitoring; a MIG manager; and validators that gate each step. The order matters — driver ready, then toolkit, then device plugin — so troubleshooting goes bottom-up. The container toolkit exists because runc knows nothing about GPUs. Through a runtime hook or CDI specs, it injects the /dev/nvidia device nodes and the host driver's user-space libraries, like libcuda, into the container at creation. That's why images shouldn't contain the driver: its user-space part must match the host kernel module version. Images carry only the CUDA runtime, which must be a version the host driver supports — mismatches there are a classic startup failure.
+
+</Fragment>
+
+兩個重點：**依賴順序**（driver → toolkit → plugin）與 **為什麼 image 不含 driver**。
+
+**Visual:** [NVIDIA GPU Operator and Container Toolkit](#nvidia-gpu-operator-and-container-toolkit)
+
+**Follow-ups:** CDI 解決什麼問題？· Kernel 升級後 GPU 消失的原因？· 預裝 driver 與 Operator 管理 driver 怎麼選？
+
+**Common mistakes:** 把 driver 打包進應用 image；忽略 validator 的角色。
+
+**Sources:** NVIDIA GPU Operator、Container Toolkit 文件（未鏡像，未驗證）· [Device Plugins](https://kubernetes.io/docs/concepts/extend-kubernetes/compute-storage-net/device-plugins/)
+
+</Question>
+
+<Question id="infra-006">
+<Fragment slot="answer">
+
+Memory and PCIe devices belong to NUMA nodes, and crossing sockets costs latency and bandwidth, which matters a lot for GPU training and latency-critical work. The kubelet aligns resources with hint providers — the CPU Manager, whose static policy gives exclusive cores to integer-CPU containers in Guaranteed Pods, the Memory Manager, and the device manager — and the Topology Manager combines their hints under a policy: none, best-effort, restricted, or single-numa-node, at container or pod scope. The catch is that the scheduler doesn't see NUMA at all. It places a Pod on a node with enough total CPUs and GPUs, and then the kubelet's Topology Manager may reject it at admission because no single NUMA node fits. The Pod ends up Terminated with a TopologyAffinityError, and the scheduler doesn't reschedule it — a controller must create a new Pod, which can land on the same node again. Fixes are node shapes matched to workloads, topology-aware scheduling plugins, or DRA.
+
+</Fragment>
+
+核心是 **「scheduler 看不到 NUMA」** 與 **`TopologyAffinityError` 不會被重新排程**。
+
+**Visual:** [NUMA and topology awareness](#numa-and-topology-awareness)
+
+**Follow-ups:** `container` 與 `pod` scope 的差別？· 為什麼 CPU Manager 只給 Guaranteed + 整數 CPU？· 變更 CPU Manager policy 要注意什麼？
+
+**Common mistakes:** 以為 scheduler 會考慮 NUMA；以為被拒絕的 Pod 會自動重新排程。
+
+**Sources:** [Control Topology Management Policies on a node](https://kubernetes.io/docs/tasks/administer-cluster/topology-manager/) · [Control CPU Management Policies on the Node](https://kubernetes.io/docs/tasks/administer-cluster/cpu-management-policies/) · [Utilizing the NUMA-aware Memory Manager](https://kubernetes.io/docs/tasks/administer-cluster/memory-manager/)
+
+</Question>
+
+<Question id="infra-007">
+<Fragment slot="answer">
+
+The device plugin model only exposes an integer count. You can't ask for a GPU with at least 40 gigabytes of memory, share one device between Pods, or express topology between devices — that's pushed into node labels and vendor-specific plugin settings. Dynamic Resource Allocation, GA since 1.34, adds a richer model. Drivers publish ResourceSlices describing each node's devices and their attributes and capacity. Admins define DeviceClasses. Users create ResourceClaims, or templates, with CEL selectors for what they need, and a claim can be shared by several Pods. The scheduler matches claims to devices in the ResourceSlices during scheduling, so it knows exactly which device a Pod gets, and the kubelet then calls the DRA driver to prepare it. In 1.37, prioritized lists of alternatives and extended-resource names backed by DRA are GA, which eases migration from device plugins; partitionable devices and consumable capacity are beta.
+
+</Fragment>
+
+用「**device plugin 只有數量**」引出 DRA 的三個物件與 **scheduler 知道具體裝置** 這個關鍵差異。
+
+**Visual:** [Dynamic Resource Allocation](#dynamic-resource-allocation)
+
+**Follow-ups:** DRA 怎麼表達裝置共享？· 從 device plugin 遷移到 DRA 的路徑？· DRA 對 NUMA 問題有什麼幫助？
+
+**Common mistakes:** 說 DRA 仍是 alpha；說 DRA 只是 device plugin 改名。
+
+**Sources:** [Dynamic Resource Allocation](https://kubernetes.io/docs/concepts/resource-management/dynamic-resource-allocation/) · `pkg/features/kube_features.go`（`DynamicResourceAllocation`、`DRAExtendedResource`、`DRAPrioritizedList`）
+
+</Question>
+
+<Question id="infra-008">
+<Fragment slot="answer">
+
+I monitor GPUs through DCGM, usually via the DCGM exporter into Prometheus, which uses the kubelet's PodResources API to label each GPU's metrics with the Pod that owns it. I watch utilization, memory used and free, temperature and power for throttling, NVLink and PCIe bandwidth for multi-GPU jobs, and errors: ECC errors and Xid codes, which the driver reports and some of which mean the GPU needs a reset or replacement. The common misreading is GPU utilization: it only says whether any kernel was running during the sample, so a kernel using a handful of SMs still shows 100 percent. For real efficiency I look at SM activity, tensor core activity and memory bandwidth. Operationally, error signals should feed node health: cordon a node with fatal Xids or rising uncorrectable ECC errors, drain it, and run diagnostics before putting it back.
+
+</Fragment>
+
+關鍵洞見：**`GPU_UTIL` 100% 不代表 GPU 被有效使用**；以及錯誤訊號要連到 node 維護流程。
+
+**Visual:** [DCGM monitoring](#dcgm-monitoring)
+
+**Follow-ups:** Xid 錯誤怎麼分級處理？· 如何把 GPU metrics 對應到 Pod？· 如何偵測 thermal throttling？
+
+**Common mistakes:** 只看 GPU utilization；不把硬體錯誤連到 cordon / drain 流程。
+
+**Sources:** NVIDIA DCGM、DCGM Exporter 文件（未鏡像，未驗證）· `pkg/features/kube_features.go`（`KubeletPodResourcesGet`）
+
+</Question>
+
+<Question id="infra-009">
+<Fragment slot="answer">
+
+RDMA lets a NIC read and write another machine's memory directly, bypassing the remote CPU and kernel network stack, which gives microsecond latency, high bandwidth and low CPU use — what NCCL collectives in distributed training and high-performance storage rely on. InfiniBand is a dedicated fabric with native RDMA, lossless by design, managed by a subnet manager. RoCE v2 carries RDMA over routable Ethernet, reusing existing infrastructure, but it needs lossless configuration with PFC and ECN or performance collapses under loss. GPUDirect RDMA lets the NIC access GPU memory directly, which only works well when the NIC and GPU share a PCIe switch or NUMA node. In Kubernetes, the Pod's primary network still comes from the normal CNI. The RDMA NIC or its SR-IOV virtual functions are exposed as an extended resource through a device plugin or DRA and attached as a second interface through Multus. Topology alignment and locked-memory limits matter too.
+
+</Fragment>
+
+先說 RDMA 是什麼，再比較 IB 與 RoCE，最後講 **Kubernetes 的接法（第二介面 + 裝置資源 + 拓撲）**。
+
+**Visual:** [RDMA and InfiniBand fundamentals](#rdma-and-infiniband-fundamentals)
+
+**Follow-ups:** 為什麼 RoCE 需要 lossless？· GPUDirect 為什麼依賴 PCIe 拓撲？· Multus 的角色？
+
+**Common mistakes:** 說 RDMA 走 Pod 的主要 CNI 網路；忽略 NUMA / PCIe 拓撲。
+
+**Sources:** NVIDIA networking、Multus、SR-IOV network device plugin 文件（未鏡像，未驗證）
+
+</Question>
+
+<Question id="infra-010">
+<Fragment slot="answer">
+
+I'd go bottom-up because each layer depends on the one below. First the hardware and driver: does nvidia-smi work on the node, are there Xid errors in the kernel log, is the device still visible on the PCIe bus, did a kernel upgrade break the driver module. Then the operator components on that node — driver, toolkit, device plugin and validators — because a failed validator blocks everything after it. Then the node object: if capacity and allocatable are both zero, the device plugin isn't registered, and a common cause is a kubelet restart the plugin didn't notice; if capacity is fine but allocatable is lower, some devices were reported unhealthy. If GPUs are advertised but Pods still don't see them, I check the runtime configuration and RuntimeClass, and whether the image's CUDA version is supported by the host driver. Pending Pods with enough GPUs elsewhere point to taints, selectors, or fragmentation.
+
+</Fragment>
+
+**由下往上**：硬體 / driver → Operator 元件 → node capacity vs allocatable → container 內 → 排程。
+
+**Visual:** [GPU node shows no GPUs](#gpu-node-shows-no-gpus)
+
+**Follow-ups:** Capacity 正常但 allocatable 減少代表什麼？· 怎麼自動化 GPU node 的健康檢查？· GPU 碎片化怎麼處理？
+
+**Common mistakes:** 直接重啟整台 node；不區分 capacity 與 allocatable。
+
+**Sources:** [Device Plugins — unhealthy devices, kubelet restarts](https://kubernetes.io/docs/concepts/extend-kubernetes/compute-storage-net/device-plugins/) · [GPU unavailable scenario](/k8s-handbook/troubleshooting/lifecycle-infra/#gpu-unavailable)
+
+</Question>
+
+## Common Misconceptions
+
+| 錯誤說法                                         | 正確理解                                                                              |
+| ------------------------------------------------ | ------------------------------------------------------------------------------------- |
+| Scheduler 會考慮 NUMA 拓撲                       | Scheduler 只看 node 總量；NUMA 對齊由 kubelet 的 Topology Manager 在 admission 時處理 |
+| 被 `TopologyAffinityError` 拒絕的 Pod 會重新排程 | Scheduler 不會重新排程；需要 controller 建立新 Pod                                    |
+| GPU 可以像 CPU 一樣 overcommit                   | Extended resources 只能是整數且不能 overcommit                                        |
+| Container image 應該包含 NVIDIA driver           | Driver 的 user-space 部分由 toolkit 從 host 注入，必須與 kernel module 版本一致       |
+| GPU utilization 100% 代表 GPU 很忙               | 只表示取樣期間有 kernel 在執行；要看 SM activity 等                                   |
+| 裝置不健康時 Pods 會被移走                       | Allocatable 減少，但已分配的 Pods 不會自動移走                                        |
+| DRA 還是實驗功能                                 | `DynamicResourceAllocation` 在 v1.34 GA                                               |
+| RDMA 走 Pod 的主要網路                           | 通常是透過 Multus 附加的第二個介面                                                    |
+| BMC 只是另一個網路介面                           | 能存取 BMC 就能控制整台機器；必須在隔離的管理網路                                     |
+| Nested virtualization 沒有成本                   | 敏感操作經過兩層處理，I/O 與 VM exit 密集的工作負載下降明顯                           |
+
+## References
+
+- Kubernetes docs: [Device Plugins](https://kubernetes.io/docs/concepts/extend-kubernetes/compute-storage-net/device-plugins/) · [Schedule GPUs](https://kubernetes.io/docs/tasks/manage-gpus/scheduling-gpus/) · [Control Topology Management Policies on a node](https://kubernetes.io/docs/tasks/administer-cluster/topology-manager/) · [Control CPU Management Policies on the Node](https://kubernetes.io/docs/tasks/administer-cluster/cpu-management-policies/) · [Utilizing the NUMA-aware Memory Manager](https://kubernetes.io/docs/tasks/administer-cluster/memory-manager/) · [Dynamic Resource Allocation](https://kubernetes.io/docs/concepts/resource-management/dynamic-resource-allocation/)
+- Source (v1.37.3): `pkg/features/kube_features.go`（`DynamicResourceAllocation`、`DRAExtendedResource`、`DRAPrioritizedList`、`DRAResourceClaimDeviceStatus`、`DRADeviceTaints`、`DRAPartitionableDevices`、`DRAConsumableCapacity`、`KubeletPodResourcesGet`）
+- KEPs: KEP-3573 Device plugin · KEP-4009 CDI devices in the device plugin API · KEP-693 Topology Manager · KEP-1769 Memory Manager · KEP-4622 Topology Manager `max-allowable-numa-nodes` · KEP-3063 Dynamic Resource Allocation · KEP-4381 DRA structured parameters · KEP-5004 DRA extended resource · KEP-4671 Gang scheduling
+- External（未在本 repo `sources/` 中鏡像，未驗證）: [Metal3](https://metal3.io/) · [OpenStack Ironic](https://docs.openstack.org/ironic/latest/) · [iPXE](https://ipxe.org/) · [DMTF Redfish](https://www.dmtf.org/standards/redfish) · [KVM](https://linux-kvm.org/) · [QEMU](https://www.qemu.org/docs/master/) · [NVIDIA GPU Operator](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/) · [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/) · [NVIDIA DCGM](https://docs.nvidia.com/datacenter/dcgm/latest/) · [Container Device Interface](https://github.com/cncf-tags/container-device-interface) · [Multus CNI](https://github.com/k8snetworkplumbingwg/multus-cni)

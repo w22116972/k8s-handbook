@@ -1,0 +1,659 @@
+---
+title: 08 · Kubernetes Networking
+description: The Pod network model, network namespaces, veth pairs, bridges and routing tables, CNI architecture and invocation lifecycle, IPAM, same-node and cross-node packet flow, VXLAN overlay vs native routing, MTU, NAT, connection tracking, NetworkPolicy and CNI failures.
+---
+
+import Question from '../../../components/Question.astro';
+import { Steps } from '@astrojs/starlight/components';
+
+## Learning Objectives
+
+這章只談 **Pod-to-Pod** 網路（Service、DNS、Ingress 在 [Ch.09](/k8s-handbook/chapters/09-service-networking/)；eBPF datapath 在 [Ch.10](/k8s-handbook/chapters/10-cilium-ebpf/)）。面試會考：
+
+- Kubernetes network model 的三個要求，以及「誰實作哪一段」：Kubernetes 只定義 API，真正接線的是 container runtime + CNI。
+- 從 `RunPodSandbox` 到 `status.podIPs` 的完整 CNI 呼叫流程，以及 IPAM 從哪裡拿位址。
+- 同 node（veth + bridge 或 L3 routed）與跨 node（VXLAN overlay vs native routing）的封包路徑，能逐跳講出 routing table 的決策。
+- MTU、分片、SNAT、conntrack 這些「Linux 網路」問題在 Kubernetes 裡長什麼樣子。
+- NetworkPolicy 的語意（additive、雙向都要允許、stateful）與實作邊界；CNI 故障如何讓 Node NotReady、Pod 卡在 `ContainerCreating`。
+
+## Mental Model
+
+> **Pod IP 是真的、Service IP 是假的。** Pod IP 綁在 Pod network namespace 裡一張真實的介面（通常是 veth 的一端）上，封包靠 routing 送達；Service ClusterIP 沒有綁在任何介面上，是 kube-proxy / eBPF 在封包路徑上改寫出來的（[Ch.09](/k8s-handbook/chapters/09-service-networking/)）。
+
+Kubernetes network model 只規定結果，不規定做法：
+
+| 要求                                                | 意義                                     | 實作者                                                               |
+| --------------------------------------------------- | ---------------------------------------- | -------------------------------------------------------------------- |
+| 每個 Pod 有自己的 cluster-wide 唯一 IP              | Pod 內容器共用一個 network namespace     | Container runtime 建 netns；CNI plugin 配 IP                         |
+| Pod 之間可以直接互通，**不經 NAT**                  | 對方看到的 source IP 就是你的 Pod IP     | CNI 的 datapath：bridge、routes、overlay、BGP、雲端 VPC              |
+| Node 上的 agent（kubelet 等）能連到該 node 上的 Pod | 讓 probes、`kubectl port-forward` 可運作 | CNI（host 端 route 指向 Pod）                                        |
+| Pod、Service、Node 的 IP 範圍不重疊                 | Routing 決策才不會混淆                   | CNI / IPAM（Pod）、kube-apiserver（Service）、kubelet 或 CCM（Node） |
+
+依 upstream 文件（`concepts/services-networking/_index.md`、`cluster-administration/networking.md`），**Pod network namespace 由實作 CRI 的 runtime 建立，Pod network 本身由網路外掛實作**。kubelet 從 v1.24 起就不再管理 CNI（`--network-plugin`、`--cni-bin-dir` 已移除）。
+
+:::note[不同實作，不同封包路徑]
+Flannel（VXLAN）、Calico（BGP / IP-in-IP / VXLAN、iptables 或 eBPF）、Cilium（VXLAN / Geneve / native routing、eBPF）、AWS VPC CNI（Pod 直接拿 VPC IP）都符合同一個 network model，但封包經過的介面、是否封裝、在哪裡做 policy 完全不同。面試時先問「用哪個 CNI、什麼模式」再畫封包路徑。
+:::
+
+## Architecture
+
+```mermaid
+flowchart TB
+  accTitle: Who configures the Pod network
+  accDescr: Optionally, the nodeipam controller in kube-controller-manager writes a podCIDR to each Node through the API server. The kubelet asks containerd to run a Pod sandbox over CRI. containerd executes the CNI plugin chain with a JSON config on stdin; the main plugin calls an IPAM plugin and configures the node datapath. A CNI agent DaemonSet watches Nodes, Pods and NetworkPolicies through the API server and programs routes, tunnels and policy into the same datapath. The kubelet reports the Pod IP back to the API server.
+  kcm["kube-controller-manager<br/>nodeipam (optional)"]:::cp -->|"PATCH node.spec.podCIDRs"| api[kube-apiserver]:::cp
+  agent["CNI agent DaemonSet<br/>Cilium / Calico / Flannel"]:::net -. "watch Nodes, Pods,<br/>NetworkPolicies" .-> api
+  kubelet[kubelet]:::node -->|"CRI RunPodSandbox<br/>gRPC, Unix socket"| ctrd[containerd CRI plugin]:::node
+  kubelet -->|"PATCH pod status.podIPs"| api
+  ctrd -->|"exec binary<br/>env + JSON stdin"| cni["CNI plugin chain<br/>/opt/cni/bin"]:::net
+  cni -->|exec| ipam["IPAM plugin"]:::store
+  cni -->|"netns, veth, IP, routes"| dp["Node datapath<br/>veth · bridge or routes · VXLAN<br/>netfilter or eBPF"]:::net
+  agent -->|"routes, tunnels, policy"| dp
+  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
+  classDef store fill:#ede9fe,stroke:#7c3aed,color:#0f172a
+  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
+  classDef net fill:#ffedd5,stroke:#ea580c,color:#0f172a
+```
+
+兩條路徑要分開看：
+
+| 路徑                       | 觸發時機                 | 做什麼                                                                                      |
+| -------------------------- | ------------------------ | ------------------------------------------------------------------------------------------- |
+| **Per-Pod（同步）**        | 每次 `RunPodSandbox`     | containerd exec CNI binary：建 veth、配 IP、加 route、接上 bridge / BPF；失敗就沒有 sandbox |
+| **Cluster-wide（非同步）** | Node / Pod / Policy 變化 | CNI agent watch API，程式化跨 node routes、VXLAN FDB、BGP、NetworkPolicy 規則               |
+
+CNI binary 是「被叫起來、做完就結束」的短命 process；大多數 CNI 的長駐邏輯在 DaemonSet agent 裡，binary 只是透過 Unix socket 把請求轉給本機 agent（例如 Cilium 的 `cilium-cni`）。
+
+## Internal Mechanism
+
+### Network namespaces and veth pairs
+
+- **Network namespace** 隔離一整套網路堆疊：介面、IP、routing table、netfilter 規則、socket、port 空間。Pod 的 netns 由 sandbox 持有（[Ch.07](/k8s-handbook/chapters/07-linux-runtime/#namespaces-and-the-pod-sandbox)），所以容器重啟不改變 Pod IP。
+- containerd 2.x 會把 netns bind-mount 到 `/var/run/netns/cni-<id>`（`internal/cri/server/sandbox_run.go`），讓它在沒有任何 process 的情況下也能存在，並把這個路徑當作 `CNI_NETNS` 傳給 plugin。
+- **veth pair** 是一條虛擬網路線：從一端送進去的封包從另一端出來。CNI 把一端移進 Pod netns 改名為 `eth0`，另一端留在 host netns（`veth*`、`cali*`、`lxc*` 依實作而異）。
+
+接上 host 的方式有兩種主流：
+
+| 模式          | Host 端長什麼樣                                                           | 代表實作                            | 特性                                                        |
+| ------------- | ------------------------------------------------------------------------- | ----------------------------------- | ----------------------------------------------------------- |
+| **L2 bridge** | 所有 host-side veth 接到一個 Linux bridge（`cni0`），bridge 有 gateway IP | `bridge` plugin、Flannel            | 同 node Pod 走 L2 交換；Pod 的 default gateway 是 bridge IP |
+| **L3 routed** | 沒有 bridge；host 對每個 Pod 有一條 `/32` route 指向它的 veth             | Calico（`cali*`）、Cilium（`lxc*`） | 所有流量都經 host routing / eBPF，policy 掛點單純           |
+
+```mermaid
+flowchart LR
+  accTitle: Same-node Pod attachment, bridge mode versus routed mode
+  accDescr: In bridge mode, Pod A's eth0 connects through a veth pair to the cni0 bridge, which forwards at layer 2 to Pod B's veth and eth0. In routed mode, there is no bridge; each Pod's host-side veth has a /32 route, and the host routing table or eBPF program forwards packets between them at layer 3.
+  subgraph bridge [L2 bridge mode]
+    a1["Pod A eth0<br/>10.244.1.10"]:::node --- v1[vethA]:::net --- br["cni0 bridge<br/>10.244.1.1"]:::net --- v2[vethB]:::net --- b1["Pod B eth0<br/>10.244.1.11"]:::node
+  end
+  subgraph routed [L3 routed mode]
+    a2["Pod A eth0<br/>10.244.1.10"]:::node --- l1[lxcA]:::net --- rt["host routing / eBPF<br/>10.244.1.10/32 dev lxcA<br/>10.244.1.11/32 dev lxcB"]:::net --- l2[lxcB]:::net --- b2["Pod B eth0<br/>10.244.1.11"]:::node
+  end
+  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
+  classDef net fill:#ffedd5,stroke:#ea580c,color:#0f172a
+```
+
+上圖：bridge 模式下同 node 的兩個 Pod 在同一個 L2 網段，封包經過 bridge 交換、不需要 host routing；routed 模式下 host 是一台 router，每個 Pod 一條 `/32` route，所以 Pod 之間的流量一定經過 host 的 L3 決策（也就一定經過 policy 掛點）。
+
+:::caution[br_netfilter]
+Bridge 模式下，同 bridge 的 L2 流量預設**不經過** iptables。kube-proxy（iptables 模式）需要 `net.bridge.bridge-nf-call-iptables=1`（由 `br_netfilter` 模組提供）才能對「同 node Pod 經 Service 打到同 node Pod」做 DNAT。Kubernetes The Hard Way 在 worker 上明確載入 `br-netfilter` 並設定這個 sysctl。
+:::
+
+### Routing tables
+
+Pod 內與 host 上各有一張 routing table，封包路徑就是逐張查表的結果。下面以 bridge + VXLAN overlay、node podCIDR `/24` 為例（**模擬 (simulated)**）：
+
+```text
+# 模擬 (simulated) — Pod A 內：ip route
+default via 10.244.1.1 dev eth0
+10.244.1.0/24 dev eth0 proto kernel scope link src 10.244.1.10
+
+# 模擬 (simulated) — Node A host：ip route
+default via 192.168.10.1 dev ens5
+10.244.1.0/24 dev cni0 proto kernel scope link src 10.244.1.1     # 本機 Pod
+10.244.2.0/24 via 10.244.2.0 dev flannel.1 onlink                 # Node B 的 Pod，走 VXLAN
+192.168.10.0/24 dev ens5 proto kernel scope link src 192.168.10.21
+```
+
+- `ip route get <dst>` 是最快的「這個封包會走哪」工具，在 Pod netns 與 host 各查一次。
+- Native routing 時，第三行會變成 `10.244.2.0/24 via 192.168.10.22 dev ens5`（直接把 Node B 當 next hop），Kubernetes The Hard Way 的 `11-pod-network-routes.md` 就是手動加這種 route。
+- 封包要從 Pod 轉到別的介面，host 必須開 `net.ipv4.ip_forward=1`；CNI 或其 agent 通常會設定。
+
+### CNI architecture
+
+CNI（Container Network Interface）是一份規格，不是 daemon：
+
+| 元素           | 內容                                                                                                                                                                 |
+| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Network config | `/etc/cni/net.d/` 下的 `.conf` / `.conflist`（JSON）。containerd 預設 `max_conf_num = 1`，只載入一個 network config                                                  |
+| Plugin binary  | `/opt/cni/bin/` 下的可執行檔。`type` 欄位決定要 exec 哪個 binary                                                                                                     |
+| 呼叫方式       | Runtime exec binary：參數放環境變數（`CNI_COMMAND`、`CNI_CONTAINERID`、`CNI_NETNS`、`CNI_IFNAME`、`CNI_ARGS`、`CNI_PATH`），config 從 stdin 傳入，結果從 stdout 回傳 |
+| Verbs          | `ADD`、`DEL`、`CHECK`、`VERSION`；CNI spec v1.1.0 另外加入 `STATUS` 與 `GC`                                                                                          |
+| Chaining       | `.conflist` 依序呼叫多個 plugin，前一個的結果以 `prevResult` 傳給下一個，例如 main plugin → `portmap` → `bandwidth`                                                  |
+| IPAM           | Main plugin 再 exec 一個 IPAM plugin（`host-local`、`dhcp` 或 CNI 自帶的 IPAM）                                                                                      |
+
+containerd 傳給 plugin 的 `CNI_ARGS` 包含 `K8S_POD_NAMESPACE`、`K8S_POD_NAME`、`K8S_POD_INFRA_CONTAINER_ID`、`K8S_POD_UID` 與 `IgnoreUnknown=1`（`internal/cri/server/sandbox_run.go`），讓 plugin 能回頭向 API 查 Pod labels 以套用 policy。
+
+containerd 用 fsnotify 監看 conf dir（`internal/cri/server/cni_conf_syncer.go`），config 檔被寫入或修改時重新載入。這就是 CNI DaemonSet 啟動後「放一個 config 檔」就能讓 Node 變 Ready 的機制。
+
+### CNI invocation lifecycle
+
+```mermaid
+sequenceDiagram
+  accTitle: CNI invocation during Pod sandbox creation and teardown
+  accDescr: The kubelet calls RunPodSandbox. containerd creates and pins a network namespace, then executes the main CNI plugin with CNI_COMMAND=ADD. The main plugin executes the IPAM plugin, which returns an address. The main plugin creates the veth pair, moves one end into the Pod namespace as eth0, assigns the IP and routes, and returns a result. containerd runs chained plugins such as portmap, starts the pause container and returns the sandbox ID. The kubelet reads the Pod IP from PodSandboxStatus and reports it. On deletion, containerd calls CNI DEL, which releases the IP.
+  autonumber
+  participant K as kubelet
+  participant C as containerd
+  participant P as CNI main plugin
+  participant I as IPAM plugin
+  participant L as Kernel
+  K->>C: RunPodSandbox (CRI gRPC)
+  C->>L: create netns, bind-mount /var/run/netns/cni-#lt;id#gt;
+  C->>P: exec, CNI_COMMAND=ADD, CNI_NETNS, CNI_IFNAME=eth0<br/>stdin: network config
+  P->>I: exec IPAM ADD
+  I-->>P: 10.244.1.10/24, gateway 10.244.1.1
+  P->>L: create veth pair, move peer into netns as eth0<br/>assign IP, add routes, attach host side
+  P-->>C: result JSON (interfaces, ips, routes)
+  C->>C: chained plugins with prevResult (portmap, bandwidth)
+  C->>C: create + start pause container in that netns
+  C-->>K: sandbox ID
+  K->>C: PodSandboxStatus
+  C-->>K: Pod IPs (cached from CNI result)
+  Note over K: kubelet PATCHes status.podIPs via kube-apiserver
+  Note over C,I: Pod deleted → StopPodSandbox → CNI DEL → IPAM releases IP → netns removed
+```
+
+<Steps>
+
+1. kubelet 呼叫 `RunPodSandbox`。containerd 2.x **先**建立並 pin 住 netns，然後執行 CNI ADD，**之後**才建立 pause container（`sandbox_run.go`：`setupPodNetwork` 在 `CreateSandbox` 之前）。
+2. Main plugin 呼叫 IPAM 拿位址，建立 veth、設定 IP 與 routes，回傳 result。
+3. Chained plugins 依序執行（`portmap` 處理 `hostPort`、`bandwidth` 處理流量整形）。
+4. containerd 從 CNI result 選出 Pod IP（依 `IPPreference`）並快取，之後 `PodSandboxStatus` 直接回傳，不必每次進 netns 查詢。
+5. kubelet 把 IP 寫到 `status.podIPs`。EndpointSlice controller 看到 Pod Ready 後才把這個 IP 放進 Service backend（[Ch.09](/k8s-handbook/chapters/09-service-networking/)）。
+6. Pod 刪除時 `StopPodSandbox` 觸發 CNI `DEL`：IPAM 釋放 IP、移除 veth 與 routes。DEL 必須是冪等的，因為它可能在部分失敗後被重試。
+
+</Steps>
+
+任何一步失敗都會讓 `RunPodSandbox` 失敗：Pod 停在 `ContainerCreating`，Event 是 `FailedCreatePodSandBox`，訊息包含 `failed to setup network for sandbox`。kubelet 會重試，containerd 會先 teardown 已分配的網路資源（`sandbox_run.go` 在 `setupPodNetwork` 之前註冊 `teardownPodNetwork` 的 defer）。
+
+### IPAM: where Pod IPs come from
+
+| 模式                                      | IP 從哪來                                                                                                                                                            | 範例                                                   |
+| ----------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| **Node podCIDR（Kubernetes host-scope）** | kube-controller-manager 的 nodeipam controller（`--allocate-node-cidrs`）從 `--cluster-cidr` 切一段寫進 `node.spec.podCIDRs`；Node 上的 `host-local` IPAM 從這段分配 | Flannel、Calico/Cilium 的 kubernetes IPAM 模式、KTHW   |
+| **CNI 自管 pool（cluster-scope）**        | CNI operator 自己切 per-node CIDR，存在自己的 CRD；**不看** `node.spec.podCIDR`                                                                                      | Cilium cluster-pool（Cilium 預設）、Calico IPAM blocks |
+| **雲端 VPC**                              | 從 VPC subnet 拿真實 IP，掛在 ENI 上（secondary IP 或 prefix）                                                                                                       | AWS VPC CNI、Azure CNI、GKE alias IP                   |
+
+數字要會算（v1.37.3 預設）：
+
+- `--node-cidr-mask-size` 預設 IPv4 `/24`、IPv6 `/64`（`cmd/kube-controller-manager/app/options/nodeipamcontroller.go`）。
+- kubelet `maxPods` 預設 `110`（`pkg/kubelet/apis/config/v1beta1/defaults.go`）。`/24` 有 256 個位址，扣掉 network、gateway 等後約 253 個可用，大約是 110 的兩倍，留給 Pod 快速替換時「舊 IP 尚未釋放、新 IP 已分配」的空間。
+- **Cluster 能容納的 node 數 = 2 的 (node mask − cluster mask) 次方**。`--cluster-cidr=10.244.0.0/16` + `/24` → 最多 256 個 node。第 257 個 node 拿不到 podCIDR，nodeipam 記錄 `CIDRNotAvailable` event（`pkg/controller/nodeipam/ipam/range_allocator.go`）。
+
+`host-local` 把已分配的 IP 存成 node 本機的檔案。如果 CNI `DEL` 沒有被正確呼叫（例如 node 異常重啟、runtime 狀態遺失），IP 會洩漏；長期累積後新 Pod 會出現 `no IP addresses available in range set` 這類錯誤。
+
+### Same-node Pod communication
+
+以 bridge 模式為例，Pod A（10.244.1.10）→ Pod B（10.244.1.11），同一個 node：
+
+<Steps>
+
+1. Pod A 查自己的 routing table：`10.244.1.0/24 dev eth0`，目的地在同一網段，送 ARP 問 10.244.1.11 的 MAC。
+2. 封包從 Pod A 的 `eth0` 出去，從 host 端 `vethA` 出來，進入 `cni0` bridge。
+3. Bridge 依 MAC 表把 frame 轉到 `vethB`，從 Pod B 的 `eth0` 進入 Pod B 的 netns。
+4. 若 `br_netfilter` 開啟，frame 在 bridge 上也會經過 iptables（NetworkPolicy、kube-proxy 規則可以生效）。
+
+</Steps>
+
+Routed 模式下，Pod 的 default gateway 是一個 link-local 或假的 gateway 位址，host 端 veth 回應 ARP（proxy ARP 或 eBPF），所以**所有**封包（含同 node）都先到 host，再依 `/32` route 或 BPF program 轉給目的 veth。
+
+### Cross-node Pod communication
+
+跨 node 的核心問題是：**底層網路（underlay）不認識 Pod IP**。解法有三類：
+
+| 方式                          | 怎麼讓封包到達另一個 node                                                       | Underlay 需要知道 Pod CIDR？ |
+| ----------------------------- | ------------------------------------------------------------------------------- | ---------------------------- |
+| **Overlay**（VXLAN / Geneve） | 把整個 Pod 封包包在 node-to-node 的 UDP 封包裡                                  | 否                           |
+| **Native routing**            | 不封裝；依 routing table 直接把 node 當 next hop（static routes、BGP、同一 L2） | 是（或 node 都在同一 L2）    |
+| **VPC-native**                | Pod IP 本身就是 underlay（VPC）的 IP                                            | 是，因為 Pod IP 就是 VPC IP  |
+
+```mermaid
+sequenceDiagram
+  accTitle: Cross-node Pod packet with a VXLAN overlay
+  accDescr: Pod A on node A sends a packet to Pod B on node B. Pod A's default route sends it to the host. Node A's routing table points node B's Pod CIDR at the VXLAN device, which wraps the original packet in an outer Ethernet, IP and UDP header addressed from node A's IP to node B's IP on UDP port 8472. The underlay network routes the outer packet by node IPs. Node B's VXLAN device removes the outer headers, and node B's routing table delivers the inner packet to Pod B's veth.
+  autonumber
+  participant PA as Pod A 10.244.1.10
+  participant NA as Node A host 192.168.10.21
+  participant U as Underlay network
+  participant NB as Node B host 192.168.10.22
+  participant PB as Pod B 10.244.2.20
+  PA->>NA: 10.244.1.10 → 10.244.2.20 (via default gw, veth)
+  NA->>NA: route 10.244.2.0/24 dev vxlan device<br/>FDB: Node B VTEP = 192.168.10.22
+  NA->>U: outer IP 192.168.10.21 → 192.168.10.22, UDP 8472<br/>inner: 10.244.1.10 → 10.244.2.20
+  U->>NB: routed by node IPs only
+  NB->>NB: decapsulate, route 10.244.2.0/24 dev cni0 / lxc
+  NB->>PB: 10.244.1.10 → 10.244.2.20 (source unchanged, no NAT)
+  PB-->>PA: reply takes the mirror path
+```
+
+逐跳說明：
+
+- **第 2 步**是關鍵：Node A 的 routing table 把 Node B 的 podCIDR 指向 VXLAN 介面（Flannel 的 `flannel.1`、Cilium 的 `cilium_vxlan`），VXLAN 介面用 FDB / neighbor 表找到對方 node 的 VTEP IP。這些表由 CNI agent 依 Node 物件預先寫好，不靠 flood-and-learn。
+- **第 3 步**：外層是 node IP 對 node IP 的 UDP。Cilium 預設 VXLAN `8472/UDP`、Geneve `6081/UDP`（Cilium docs `network/concepts/routing.rst`）；IANA 標準 VXLAN port 是 4789，所以**防火牆 / security group 要開的是 CNI 實際使用的那個 port**。
+- **第 6 步**：Pod B 看到的 source 仍是 10.244.1.10，這就是「Pod-to-Pod 不經 NAT」。
+
+**Native routing** 時第 2 步變成 `10.244.2.0/24 via 192.168.10.22 dev ens5`，第 3 步沒有外層 header，underlay 必須知道 `10.244.2.0/24` 在 Node B：靠 cloud route table、BGP（Calico、Cilium BGP control plane）、或 node 都在同一個 L2（Cilium `auto-direct-node-routes`、Flannel `host-gw`）。
+
+### MTU and fragmentation
+
+封裝會吃掉 header 空間。Cilium 文件指出 VXLAN 每個封包有 **50 bytes** overhead（IPv4 underlay：外層 Ethernet 14 + IP 20 + UDP 8 + VXLAN 8）。
+
+| Underlay MTU              | 封裝          | Pod `eth0` MTU 應設為      |
+| ------------------------- | ------------- | -------------------------- |
+| 1500                      | 無（native）  | 1500                       |
+| 1500                      | VXLAN（IPv4） | 1450                       |
+| 1500                      | Geneve        | 1450 再扣掉 Geneve options |
+| 9001（雲端 jumbo frames） | VXLAN         | 8951，overhead 比例小很多  |
+
+Pod MTU 設得比路徑能承載的大時：
+
+:::caution[簡化模型]
+實際行為取決於 CNI、kernel 與中間設備。常見的兩種結果是：
+
+1. TCP 預設設定 DF（Don't Fragment）。過大的封包被丟棄並回送 ICMP "Fragmentation Needed" / ICMPv6 "Packet Too Big"；如果這個 ICMP 被 security group 或防火牆擋掉，Path MTU Discovery 失效，連線形成 **PMTUD black hole**。
+2. 外層封包在 underlay 上被分片：連線能通，但吞吐下降，而且有些網路設備會丟棄分片。
+   :::
+
+典型症狀：**ping、TCP handshake、小的 HTTP 請求都正常，大回應或 TLS handshake（憑證鏈很大）卡住直到 timeout**。驗證方式是帶 DF 的 ping：`ping -M do -s 1422 <pod-ip>`（1422 + 8 ICMP + 20 IP = 1450）。
+
+修法：讓所有 node 上的 CNI MTU 一致並符合 underlay、開放 ICMP type 3 code 4、或在 gateway 做 TCP MSS clamping。
+
+### NAT: where addresses get rewritten
+
+| 流量方向                       | 是否 NAT                                           | 誰做                                               | 細節                                                   |
+| ------------------------------ | -------------------------------------------------- | -------------------------------------------------- | ------------------------------------------------------ |
+| Pod → Pod                      | **否**（network model 要求）                       | —                                                  | 本章                                                   |
+| Pod → Service ClusterIP        | **DNAT** 到某個 backend Pod                        | kube-proxy（iptables / IPVS / nftables）或 eBPF    | [Ch.09](/k8s-handbook/chapters/09-service-networking/) |
+| Pod → cluster 外部             | 通常 **SNAT / masquerade** 成 node IP              | CNI（`ipMasq`、Cilium masquerade）或 ip-masq-agent | 本章                                                   |
+| 外部 → NodePort / LoadBalancer | DNAT，`externalTrafficPolicy: Cluster` 時還會 SNAT | kube-proxy / eBPF                                  | [Ch.09](/k8s-handbook/chapters/09-service-networking/) |
+| 外部 → `hostPort`              | DNAT 到 Pod                                        | CNI `portmap` plugin                               | 本章                                                   |
+
+Masquerade 的副作用：外部系統（資料庫 allowlist、log）看到的是 **node IP**，不是 Pod IP。VPC-native CNI 讓 Pod 直接以 VPC IP 對 VPC 內部通訊時不需要 SNAT，但對 VPC 外部通常仍會 SNAT。NetworkPolicy 的 `ipBlock` 在 NAT 前還是後判斷，upstream 文件明說是 **未定義、依實作而異**。
+
+### Connection tracking
+
+Netfilter conntrack 為每條 flow 維護一筆狀態（`NEW`、`ESTABLISHED`、`RELATED`、`INVALID`）。Kubernetes 網路有三件事依賴它：
+
+1. **NAT 只在第一個封包決策**：Service DNAT、masquerade 的決定存在 conntrack entry 裡，後續封包與回程封包照表改寫。
+2. **Stateful NetworkPolicy**：允許了 A → B 的連線，回程封包也會被允許（upstream 文件："Reply traffic for those allowed connections will also be implicitly allowed"），iptables 型實作靠 conntrack 做到。
+3. **回程對稱**：DNAT 過的連線，回程必須經過同一個 node 才能被反向改寫，否則 client 會收到來源不認得的封包。
+
+kube-proxy 在啟動時調整 `nf_conntrack_max`（`pkg/proxy/conntrack/sysctls.go`、`pkg/proxy/apis/config/v1alpha1/defaults.go`，v1.37.3）：
+
+- `max(conntrack-max-per-core × CPU 數, conntrack-min)`，預設 `32768 × cores` 與 `131072` 取大者；v1.37 的程式碼另外把按核心數計算的值**上限設為 1,048,576**。
+- `tcp-established-timeout` 預設 24h、`tcp-close-wait-timeout` 預設 1h。
+
+Table 滿了以後，kernel 會**丟棄新連線的第一個封包**，dmesg 出現 `nf_conntrack: table full, dropping packet`；已建立的連線不受影響。症狀是隨機的 connect timeout、DNS 查詢失敗，和負載高度相關。檢查 `conntrack -S`（`drop`、`insert_failed`）與 `/proc/sys/net/netfilter/nf_conntrack_count` 對比 `nf_conntrack_max`。
+
+eBPF datapath（Cilium）用自己的 BPF conntrack map 取代部分 netfilter conntrack，但**仍然有 connection tracking 與容量上限**，見 [Ch.10](/k8s-handbook/chapters/10-cilium-ebpf/)。
+
+### NetworkPolicy
+
+NetworkPolicy 是 `networking.k8s.io/v1` 的 API；**kube-apiserver 只負責儲存，執行完全由 network plugin 負責**。沒有實作的 plugin（例如單獨使用 Flannel）時，建立 NetworkPolicy 不會有任何效果，也不會報錯。
+
+```mermaid
+flowchart TD
+  accTitle: NetworkPolicy evaluation for a connection from Pod A to Pod B
+  accDescr: A connection from Pod A to Pod B must pass two independent checks. First, if any policy selects Pod A with Egress in its policyTypes, the connection must match an egress rule of one of those policies. Second, if any policy selects Pod B with Ingress, the connection must come from Pod B's own node or match an ingress rule of one of those policies. If both checks pass, the connection is allowed, and reply packets are allowed implicitly.
+  start([Pod A connects to Pod B]):::ext --> e1{"Any policy selects A<br/>with Egress?"}
+  e1 -- no --> i1
+  e1 -- yes --> e2{"Matches the egress rules<br/>of any such policy?"}
+  e2 -- no --> deny([Dropped]):::fail
+  e2 -- yes --> i1{"Any policy selects B<br/>with Ingress?"}
+  i1 -- no --> allow([Allowed, replies implicit]):::node
+  i1 -- yes --> i2{"From B's node, or matches<br/>the ingress rules of any such policy?"}
+  i2 -- no --> deny
+  i2 -- yes --> allow
+  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
+  classDef fail fill:#fee2e2,stroke:#dc2626,color:#0f172a
+  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
+```
+
+語意重點（`concepts/services-networking/network-policies.md`）：
+
+- **預設不隔離**。只要有任何 policy 以某方向選中一個 Pod，那個方向就變成「只允許列出的流量」。
+- **Additive，沒有 deny rule、沒有順序**。多個 policy 取聯集。
+- **雙向都要允許**：A → B 需要 A 的 egress **和** B 的 ingress 都允許。
+- **Default-deny egress 也會擋 DNS**，必須另外允許到 cluster DNS 的 UDP / TCP 53。
+- 一個 `from` 元素同時寫 `namespaceSelector` + `podSelector` 是 AND；寫成兩個元素是 OR。這是最常見的 YAML 錯誤。
+- 只保證 TCP、UDP、SCTP；ICMP 等其他協定的行為未定義。
+- 從 Pod 所在 node 來的流量永遠允許（讓 kubelet probes 可運作）；`hostNetwork` Pod 的行為未定義，最常見的實作是把它當成 node IP。
+- **時序是 eventual**：新 Pod 可能在 policy 生效前啟動；policy 變更對既有連線的影響由實作決定。
+- 不能做的事：L7、TLS、依 Service 名稱、依 node 身分、明確的 deny 與優先順序。這些靠 CNI 自己的 CRD（例如 CiliumNetworkPolicy）或 service mesh。
+
+實作方式：CNI agent watch NetworkPolicy、Pod、Namespace，把 label selector 轉成 IP 集合或 identity，在 Pod 的 veth（tc / iptables chain）上強制執行。iptables 型（Calico 等）用 ipset + chains；Cilium 把 Pod labels 對應成 security identity，在 eBPF map 中查表。
+
+## Component Interactions
+
+| 互動                                 | 介面                             | 失敗時的表現                                                             |
+| ------------------------------------ | -------------------------------- | ------------------------------------------------------------------------ |
+| nodeipam → API（podCIDR）            | HTTPS PATCH Node                 | 新 node 沒有 podCIDR；`CIDRNotAvailable` event；依賴它的 CNI 無法配 IP   |
+| kubelet → containerd                 | CRI gRPC（Unix socket）          | `FailedCreatePodSandBox`                                                 |
+| containerd → CNI plugin              | exec + env + stdin / stdout JSON | `failed to setup network for sandbox`，Pod 卡在 `ContainerCreating`      |
+| CNI plugin → 本機 agent              | 通常是 Unix socket（依實作）     | Agent 掛掉時新 Pod 無法建立；既有 Pod 的 datapath 通常繼續運作           |
+| CNI agent → API                      | HTTPS watch                      | 新 node / Pod / Policy 不會被程式化；既有規則保留但逐漸過時              |
+| containerd → kubelet（NetworkReady） | CRI `Status`                     | `NetworkReady=false` → Node `Ready=False`，非 hostNetwork Pod 不會被啟動 |
+| kubelet → API（Pod IP）              | HTTPS PATCH pod status           | `status.podIPs` 延遲，EndpointSlice 延遲                                 |
+
+CNI DaemonSet 能在「網路還沒好」的 node 上啟動，是因為它本身是 `hostNetwork: true` 並容忍 `node.kubernetes.io/not-ready` taint。kubelet 在網路未就緒時只會擋下**非** hostNetwork 的 Pod（`pkg/kubelet/kubelet.go`：`If the network plugin is not ready, only start the pod if it uses the host network`）。
+
+## Design Trade-offs
+
+| 選擇           | 選項 A                             | 選項 B                       | 取捨                                                                                                                                                                                 |
+| -------------- | ---------------------------------- | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 跨 node 傳輸   | Overlay（VXLAN / Geneve）          | Native routing               | Overlay 不需要 underlay 配合、Pod CIDR 可任意大，但有 MTU overhead、封裝 CPU 成本、封包擷取較難讀；native 效能好、封包可直接被 underlay 觀測，但 underlay 必須知道 Pod CIDR          |
+| IP 來源        | 獨立 Pod CIDR（overlay / routing） | VPC-native（AWS VPC CNI 等） | VPC-native 讓 Pod 成為 VPC 一等公民（security groups、無 SNAT、可被 VPC 直接路由），代價是消耗 VPC IP、每個 instance 的 Pod 數受 ENI 與 IP 數量限制                                  |
+| Host 端接法    | L2 bridge                          | L3 routed                    | Bridge 簡單、同 node 流量不經 L3；routed 讓所有流量經過同一個 policy 掛點、沒有 ARP flooding                                                                                         |
+| Policy 實作    | iptables / ipset                   | eBPF                         | iptables 規則數量隨 policy 與 Pod 數成長，更新是整批重寫；eBPF 用 map 查表、identity-based，但需要較新的 kernel 與更多 debug 知識（[Ch.10](/k8s-handbook/chapters/10-cilium-ebpf/)） |
+| Node CIDR 大小 | 大（`/24`）                        | 小（`/26`）                  | 大 → 每 node 可跑較多 Pod，但 cluster 能容納的 node 數較少；小則相反                                                                                                                 |
+
+## Failure Modes
+
+| 故障                       | 機制                                                             | 症狀                                                                         | Troubleshooting                                                                              |
+| -------------------------- | ---------------------------------------------------------------- | ---------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| CNI 未安裝 / config 未就緒 | conf dir 沒有可載入的 config → containerd `NetworkReady=false`   | Node `NotReady`，訊息含 `NetworkPluginNotReady`；只有 hostNetwork Pod 能啟動 | [CNI failure](/k8s-handbook/troubleshooting/networking/#cni-failure)                         |
+| CNI ADD 失敗               | Plugin 錯誤、agent 不可用、IPAM 失敗                             | `FailedCreatePodSandBox`，Pod 卡在 `ContainerCreating`                       | [CNI failure](/k8s-handbook/troubleshooting/networking/#cni-failure)                         |
+| Pod IP 耗盡                | Node podCIDR 用完、IPAM 洩漏、VPC subnet / ENI 上限              | `no IP addresses available`、`CIDRNotAvailable`、Pod 無法建立                | [IP exhaustion](/k8s-handbook/troubleshooting/networking/#ip-exhaustion)                     |
+| 跨 node 不通、同 node 正常 | Tunnel port 被擋、routes 缺失、BGP session 斷、source/dest check | 只有跨 node 的 Pod 對連失敗                                                  | [Cross-node connectivity](/k8s-handbook/troubleshooting/networking/#cross-node-connectivity) |
+| MTU 不一致                 | 封裝 overhead 未扣除、ICMP 被擋                                  | 小封包正常、大封包卡住                                                       | [MTU mismatch](/k8s-handbook/troubleshooting/networking/#mtu-mismatch)                       |
+| Conntrack table 滿         | 大量短連線、長 timeout                                           | 隨機 connect timeout、DNS 失敗，dmesg `table full`                           | [Conntrack saturation](/k8s-handbook/troubleshooting/networking/#conntrack-saturation)       |
+| NetworkPolicy 擋掉流量     | Default-deny、漏了 egress 或 DNS、AND / OR selector 寫錯         | 特定流量 timeout（被 drop，不是 reject）                                     | [NetworkPolicy blocking](/k8s-handbook/troubleshooting/networking/#networkpolicy-blocking)   |
+| NetworkPolicy 完全沒效果   | CNI 不支援 NetworkPolicy                                         | 預期被擋的流量仍可通                                                         | 確認 CNI 能力                                                                                |
+| CNI agent 掛掉             | Datapath 通常保留，但不再更新                                    | 既有 Pod 正常；新 Pod 失敗或沒有 policy；node 加入後跨 node 不通             | [CNI failure](/k8s-handbook/troubleshooting/networking/#cni-failure)                         |
+
+## Troubleshooting
+
+### Cross-node Pod connectivity
+
+<Steps>
+
+1. **縮小範圍**：同 node 能通、跨 node 不通 → 問題在 underlay / tunnel / routes；同 node 也不通 → 問題在 veth、Pod 內 routes、policy 或 Pod 本身。
+2. **進入 Pod netns**（不需要 Pod image 內有工具）：`crictl inspectp <sandbox-id>` 找到 netns path 或 PID，再用 `nsenter --net=/var/run/netns/cni-<id>` 或 `nsenter -t <pid> -n` 執行 `ip addr`、`ip route`。
+3. **逐張查 routing table**：Pod 內與 host 各跑一次 `ip route get <dst-pod-ip>`，確認 next hop 是 bridge / veth / VXLAN 介面 / 對方 node。
+4. **在 tunnel 兩端抓封包**：`tcpdump -ni any udp port 8472`（或 6081 / 4789）。Node A 有送、Node B 沒收到 → underlay / security group；Node B 收到但沒送進 Pod → 解封裝、routes 或 policy。
+5. **檢查 policy 與 conntrack**：policy drop 看起來是 timeout；`conntrack -L -d <pod-ip>` 看是否有 flow；`conntrack -S` 看 `drop` / `insert_failed`。
+6. **查 MTU**：`ping -M do -s 1422 <pod-ip>`（VXLAN + 1500 underlay）以及比較各 node 的 `ip link` MTU。
+
+</Steps>
+
+```text
+# 模擬 (simulated) — kubectl describe node node-7
+Conditions:
+  Ready   False   KubeletNotReady   container runtime network not ready: NetworkReady=false
+                                    reason:NetworkPluginNotReady message:Network plugin returns error:
+                                    cni plugin not initialized
+
+# 模擬 (simulated) — kubectl describe pod web-6d8f7 (Events)
+Warning  FailedCreatePodSandBox  kubelet  Failed to create pod sandbox: rpc error: code = Unknown
+         desc = failed to setup network for sandbox "3f9a...": plugin type="bridge" failed (add):
+         failed to allocate for range 0: no IP addresses available in range set: 10.244.1.1-10.244.1.254
+```
+
+讀法：第一段是「整個 node 沒有 CNI config」（看 CNI DaemonSet 是否在這個 node 上跑起來、`/etc/cni/net.d/` 是否有檔案）；第二段是「CNI 有，但 IPAM 沒位址」（比較 node 上實際 Pod 數與 IPAM 已分配數，找洩漏）。
+
+## Interview Questions
+
+<Question id="net-001">
+<Fragment slot="answer">
+
+The model has three requirements. Every Pod gets its own cluster-wide unique IP, shared by all containers in the Pod through one network namespace. All Pods can reach all other Pods directly without NAT, on the same node or across nodes. And agents on a node, like the kubelet, can reach the Pods on that node. Kubernetes itself only defines the APIs. The container runtime creates the Pod's network namespace during RunPodSandbox and calls a CNI plugin, which assigns the IP and wires up the datapath. A CNI agent, usually a DaemonSet, programs cross-node routes or tunnels and enforces NetworkPolicy. kube-apiserver allocates Service IPs, and the kubelet or cloud controller manager sets Node IPs.
+
+</Fragment>
+
+這題的重點是「Kubernetes 只定規格，實作在 runtime + CNI」。一定要講到 **no NAT** 與 **誰負責哪一段**；加分點是指出 kubelet 從 v1.24 起不再呼叫 CNI。
+
+**Visual:** [Mental Model](#mental-model)、[Architecture](#architecture)
+
+**Follow-ups:** 為什麼 Kubernetes 堅持 Pod-to-Pod 不經 NAT？（應用看到的 IP 與自己的 IP 一致，避免 port 協調）· Pod IP 與 Service IP 的本質差異？· Pod、Service、Node 的 IP 範圍為什麼不能重疊？
+
+**Common mistakes:** 說 kubelet 負責配 Pod IP；說 kube-proxy 負責 Pod-to-Pod 連線（kube-proxy 只處理 Service）。
+
+**Sources:** [Services, Load Balancing, and Networking](https://kubernetes.io/docs/concepts/services-networking/) · [Cluster Networking](https://kubernetes.io/docs/concepts/cluster-administration/networking/) · [Network Plugins](https://kubernetes.io/docs/concepts/extend-kubernetes/compute-storage-net/network-plugins/)
+
+</Question>
+
+<Question id="net-002">
+<Fragment slot="answer">
+
+The kubelet calls RunPodSandbox over CRI. In containerd 2.x, the CRI plugin first creates a network namespace and bind-mounts it under /var/run/netns so it exists without a process. It then executes the CNI plugin chain from /etc/cni/net.d, passing CNI_COMMAND=ADD, the netns path, the interface name eth0 and Pod metadata as environment variables, with the network config on stdin. The main plugin calls an IPAM plugin to get an address, creates a veth pair, moves one end into the namespace as eth0, assigns the IP and routes, and returns a JSON result. Chained plugins like portmap run next. Only then does containerd start the pause container in that namespace. containerd caches the IP, the kubelet reads it from PodSandboxStatus and patches status.podIPs. On deletion, CNI DEL releases the IP.
+
+</Fragment>
+
+順序是面試加分點：containerd 2.x 是 **netns → CNI ADD → pause container**，不是先起 pause 再配網路（`internal/cri/server/sandbox_run.go`）。也要知道 CNI plugin 是 **exec 起來的 binary**，不是長駐服務。
+
+**Visual:** [CNI invocation lifecycle](#cni-invocation-lifecycle)
+
+**Follow-ups:** CNI ADD 失敗時 Pod 是什麼狀態？（`ContainerCreating`、`FailedCreatePodSandBox`）· 為什麼 DEL 必須冪等？· 多個 CNI config 時 containerd 用哪一個？（預設 `max_conf_num = 1`，只載入一個）· Multus 怎麼做多網卡？（作為 meta plugin 再呼叫其他 plugin）
+
+**Common mistakes:** 說 kubelet 直接 exec CNI；忘了 IPAM 是另一個 plugin；以為 Pod IP 在 Pod 被 schedule 時就決定。
+
+**Sources:** containerd v2.4.3 `internal/cri/server/sandbox_run.go`、`cni_conf_syncer.go` · `pkg/kubelet/kubelet_network.go` · [CNI Specification](https://www.cni.dev/docs/spec/)
+
+</Question>
+
+<Question id="net-003">
+<Fragment slot="answer">
+
+Each Pod has a veth pair: eth0 inside the Pod's namespace and a peer in the host namespace. With a bridge-based CNI, all host-side veths are attached to a Linux bridge like cni0, which also holds the Pods' gateway IP. Pod A sees Pod B in the same subnet, ARPs for it, and the bridge switches the frame from Pod A's veth to Pod B's veth — pure layer 2, no routing. If br_netfilter is enabled, those frames also traverse iptables, which kube-proxy and some policy engines rely on. With a routed CNI like Calico or Cilium, there's no bridge: the host has a /32 route per Pod pointing at its veth, answers ARP for the gateway, and forwards every packet at layer 3 or in eBPF. Either way, the packet never leaves the node.
+
+</Fragment>
+
+答題時先問「bridge 還是 routed」，再畫路徑。Routed 模式的好處是所有流量都經過 host 的 L3 / eBPF，policy 掛點一致。
+
+**Visual:** [Same-node diagram](#network-namespaces-and-veth-pairs)、[Same-node steps](#same-node-pod-communication)
+
+**Follow-ups:** `bridge-nf-call-iptables` 是什麼，為什麼 kube-proxy 需要它？· 同 node 流量會經過 NetworkPolicy 嗎？（會，policy 在 Pod 的 veth 上強制執行）· Pod 的 default gateway 在 routed 模式下是誰？
+
+**Common mistakes:** 說同 node 流量也會經過 overlay；忘了 Pod 內的 routing table。
+
+**Sources:** Kubernetes The Hard Way `configs/10-bridge.conf`、`docs/09-bootstrapping-kubernetes-workers.md` · [CNI bridge plugin](https://www.cni.dev/plugins/current/main/bridge/)
+
+</Question>
+
+<Question id="net-004">
+<Fragment slot="answer">
+
+Pod A sends to Pod B's IP; its default route sends the packet through its veth to the host. With VXLAN, node A's routing table maps node B's Pod CIDR to a VXLAN device. The CNI agent has already programmed the forwarding entries, so the device knows node B's tunnel endpoint IP. The device wraps the original packet in outer Ethernet, IP and UDP headers — node A's IP to node B's IP, UDP 8472 for Cilium or Flannel by default — which costs about fifty bytes. The underlay routes it by node IPs only. Node B decapsulates and routes the inner packet to Pod B's veth; Pod B sees Pod A's real IP. With native routing there's no encapsulation: node A's route points node B's Pod CIDR at node B's IP as the next hop, so the underlay itself must know Pod CIDRs, through cloud routes, BGP, or a shared layer 2 segment.
+
+</Fragment>
+
+這是本章最核心的題目。逐跳講出 **兩張 routing table**（Pod、host）與 **外層 header 的位址** 就能拿到大部分分數。
+
+**Visual:** [Cross-node VXLAN sequence](#cross-node-pod-communication)、[Routing tables](#routing-tables)
+
+**Follow-ups:** VXLAN 的 overhead 是多少，對 MTU 有什麼影響？· 為什麼 security group 要開 8472 而不是 4789？· Native routing 下 cloud route table 有什麼限制？· 回程封包一定走對稱路徑嗎？
+
+**Common mistakes:** 說所有 CNI 都用 overlay；說跨 node 時會 SNAT 成 node IP（Pod-to-Pod 不 NAT，外層 header 不是 NAT）。
+
+**Sources:** Cilium v1.20 `Documentation/network/concepts/routing.rst` · Kubernetes The Hard Way `docs/11-pod-network-routes.md` · [RFC 7348 (VXLAN)](https://datatracker.ietf.org/doc/html/rfc7348)
+
+</Question>
+
+<Question id="net-005">
+<Fragment slot="answer">
+
+There are three common models. In the Kubernetes host-scope model, the nodeipam controller in kube-controller-manager carves a per-node CIDR out of the cluster CIDR — slash twenty-four by default for IPv4 — and writes it to node.spec.podCIDRs; the host-local IPAM plugin on the node allocates from that range. In the cluster-scope model, the CNI operator manages its own per-node pools in custom resources, which is Cilium's default. And in the VPC-native model, Pods get real VPC addresses from the cloud. Exhaustion happens at different layers: a /16 cluster CIDR with /24 per node allows only 256 nodes, after which new nodes get no CIDR; a node can run out if IPs leak because CNI DEL never ran; and VPC-native setups hit subnet or per-instance ENI limits.
+
+</Fragment>
+
+一定要會算：`2^(node mask − cluster mask)` = node 數上限；`/24` 約 253 個可用位址對上 `maxPods` 110。
+
+**Visual:** [IPAM table](#ipam-where-pod-ips-come-from)
+
+**Follow-ups:** 為什麼預設 `/24` 而 `maxPods` 只有 110？· Cilium cluster-pool 模式下 `node.spec.podCIDR` 還有意義嗎？· EKS 上 Pod 數受什麼限制？（ENI 數 × 每 ENI IP 數，或 prefix delegation）
+
+**Common mistakes:** 以為 Pod IP 由 kube-apiserver 分配（那是 Service IP）；以為所有 CNI 都讀 `node.spec.podCIDR`。
+
+**Sources:** `cmd/kube-controller-manager/app/options/nodeipamcontroller.go` · `pkg/controller/nodeipam/ipam/range_allocator.go` · `pkg/kubelet/apis/config/v1beta1/defaults.go`（`MaxPods`）· Cilium `Documentation/network/concepts/ipam/`
+
+</Question>
+
+<Question id="net-006">
+<Fragment slot="answer">
+
+That pattern points to an MTU problem. Pings, TCP handshakes and small requests fit in one packet, but large responses — or a TLS handshake with a big certificate chain — need full-size packets. If the Pod MTU is 1500 on a 1500-byte underlay with VXLAN, each packet grows by fifty bytes and no longer fits. Linux TCP sets the don't-fragment bit, so the oversized packet is dropped and an ICMP fragmentation-needed message should come back. If a firewall or security group blocks that ICMP, path MTU discovery fails and the connection hangs — a PMTUD black hole. I'd confirm with ping using don't-fragment and a size just over the expected limit, compare interface MTUs across nodes, then fix the CNI MTU — 1450 for VXLAN on 1500 — allow ICMP type 3 code 4, or clamp TCP MSS.
+
+</Fragment>
+
+「小的通、大的卡住」幾乎就是 MTU。說出 50 bytes、DF bit、ICMP 被擋這三個關鍵字。
+
+**Visual:** [MTU table](#mtu-and-fragmentation)
+
+**Follow-ups:** 為什麼 node 之間 MTU 不一致比全部都小更糟？· Jumbo frames 如何降低 overhead 比例？· 加密 tunnel（WireGuard / IPsec）對 MTU 有什麼影響？
+
+**Common mistakes:** 先懷疑 DNS 或應用程式；以為 TCP 會自動分片解決一切。
+
+**Sources:** Cilium `Documentation/network/concepts/routing.rst`（VXLAN 50 bytes）· [RFC 1191 (Path MTU Discovery)](https://datatracker.ietf.org/doc/html/rfc1191) · [RFC 4821 (PLPMTUD)](https://datatracker.ietf.org/doc/html/rfc4821)
+
+</Question>
+
+<Question id="net-007">
+<Fragment slot="answer">
+
+NetworkPolicy is just an API object; the API server stores it, and the network plugin enforces it. If the CNI doesn't implement NetworkPolicy — Flannel alone, for example — creating one has no effect and no error. Semantics: Pods are non-isolated by default. Once any policy selects a Pod for ingress or egress, only the listed traffic is allowed in that direction. Policies are additive allow-lists with no deny rules and no ordering, and replies to allowed connections are implicitly allowed. A connection needs both the source's egress and the destination's ingress to allow it. Common traps: a default-deny egress policy also blocks DNS; and putting namespaceSelector and podSelector in one from-element means AND, while two elements means OR. Enforcement is eventual, so a new Pod may briefly start before rules apply.
+
+</Fragment>
+
+先講「API vs 實作」，再講「additive + 雙向」，最後丟一個陷阱（DNS 或 AND/OR）。面試官很常追問實作在哪一層。
+
+**Visual:** [NetworkPolicy evaluation flow](#networkpolicy)
+
+**Follow-ups:** iptables 型與 eBPF 型實作差在哪？· 為什麼 policy drop 看起來是 timeout 而不是 connection refused？· 怎麼做 cluster-wide 的 baseline policy？（CNI 自己的 CRD，或 sig-network 的 AdminNetworkPolicy 專案）· `ipBlock` 遇到 SNAT 會怎樣？（未定義，依實作）
+
+**Common mistakes:** 以為 policy 有優先順序或能寫 deny；以為只要目的端 ingress 允許就夠；以為 kube-proxy 執行 NetworkPolicy。
+
+**Sources:** [Network Policies](https://kubernetes.io/docs/concepts/services-networking/network-policies/) · [Declare Network Policy](https://kubernetes.io/docs/tasks/administer-cluster/declare-network-policy/)
+
+</Question>
+
+<Question id="net-008">
+<Fragment slot="answer">
+
+Pod-to-Pod traffic has no NAT by design: the model guarantees a Pod sees its peer's real IP, which keeps addressing, logging and policy simple. NAT shows up at the edges. Pod to Service ClusterIP is DNAT to a backend Pod, done by kube-proxy or an eBPF datapath, with the decision stored in conntrack. Pod to outside the cluster is usually SNAT, or masquerade, to the node IP, because the outside network doesn't route Pod CIDRs — done by the CNI or ip-masq-agent. Inbound NodePort or LoadBalancer traffic is DNAT, plus SNAT when externalTrafficPolicy is Cluster, which hides the client IP. hostPort is DNAT by the portmap CNI plugin. The practical consequence: external systems see node IPs, and NetworkPolicy ipBlock behavior around NAT is implementation-defined.
+
+</Fragment>
+
+用表格思維回答：每個方向「是否 NAT、誰做」。VPC-native CNI 是例外情境，可以主動提。
+
+**Visual:** [NAT table](#nat-where-addresses-get-rewritten)
+
+**Follow-ups:** 為什麼 masquerade 需要 conntrack？· 怎麼讓外部資料庫看到 Pod 真實 IP？（VPC-native、關閉特定 CIDR 的 masquerade、egress gateway）· `externalTrafficPolicy: Local` 為什麼能保留 client IP？
+
+**Common mistakes:** 說跨 node 的 Pod 流量會 SNAT；把 VXLAN 封裝當成 NAT。
+
+**Sources:** [Services, Load Balancing, and Networking](https://kubernetes.io/docs/concepts/services-networking/) · [Network Plugins (portmap)](https://kubernetes.io/docs/concepts/extend-kubernetes/compute-storage-net/network-plugins/) · [Network Policies (ipBlock)](https://kubernetes.io/docs/concepts/services-networking/network-policies/)
+
+</Question>
+
+<Question id="net-009">
+<Fragment slot="answer">
+
+Conntrack is the kernel's per-flow state table in netfilter. Kubernetes depends on it in three ways: NAT decisions — Service DNAT and masquerade — are made on the first packet and stored in the entry, so later packets and replies are rewritten consistently; stateful NetworkPolicy allows reply traffic based on it; and replies must return through the node that did the NAT. kube-proxy sizes nf_conntrack_max at startup: thirty-two thousand seven hundred sixty-eight per core, at least one hundred thirty-one thousand seventy-two, and in v1.37 capped at about one million. When the table is full, the kernel drops the first packet of new connections and logs "table full, dropping packet"; existing connections keep working. Symptoms are random connect timeouts and DNS failures under load. I check conntrack -S and nf_conntrack_count against the max.
+
+</Fragment>
+
+把 conntrack 跟「NAT 只決策一次」連起來，就能解釋為什麼 table 滿會影響**新**連線而不是既有連線。
+
+**Visual:** [Connection tracking](#connection-tracking)
+
+**Follow-ups:** 大量短連線（例如沒有 keep-alive 的 HTTP client）如何放大問題？· UDP（DNS）的 conntrack entry 有什麼特殊問題？（見 [Ch.09](/k8s-handbook/chapters/09-service-networking/)）· Cilium 是不是就沒有 conntrack？（不是，它有自己的 BPF CT map，見 [Ch.10](/k8s-handbook/chapters/10-cilium-ebpf/)）
+
+**Common mistakes:** 以為 conntrack 只跟防火牆有關；以為 table 滿會斷掉既有連線；以為換 eBPF CNI 就完全沒有 conntrack。
+
+**Sources:** `pkg/proxy/conntrack/sysctls.go`（`getConntrackMax`）· `pkg/proxy/apis/config/v1alpha1/defaults.go` · [nf_conntrack sysctl](https://docs.kernel.org/networking/nf_conntrack-sysctl.html)
+
+</Question>
+
+<Question id="net-010">
+<Fragment slot="answer">
+
+The kubelet polls the runtime's CRI Status. containerd reports NetworkReady false with reason NetworkPluginNotReady when it has no loadable CNI config in /etc/cni/net.d. The kubelet folds that into the Node's Ready condition and refuses to start any Pod that isn't hostNetwork. The CNI DaemonSet itself still runs, because it's hostNetwork and tolerates the not-ready taint. So I check whether the CNI agent Pod is running on that node and why not — image pull, crash, RBAC, can't reach the API server — then whether it wrote its config file and binary into /etc/cni/net.d and /opt/cni/bin, and the containerd logs. containerd watches the directory, so the node goes Ready as soon as a valid config lands. If the node is Ready but Pods fail with FailedCreatePodSandBox, the plugin is running but ADD fails: read the event message — IPAM exhaustion, agent socket errors, or policy setup.
+
+</Fragment>
+
+把兩種情境分開：**整個 node 沒網路**（`NetworkReady=false`）與 **單一 Pod 的 CNI ADD 失敗**（`FailedCreatePodSandBox`）。這也是 bootstrap 問題：CNI 自己要能在沒有 CNI 的 node 上啟動。
+
+**Visual:** [Component Interactions](#component-interactions)、[模擬輸出](#cross-node-pod-connectivity)
+
+**Follow-ups:** 為什麼 CNI DaemonSet 必須是 hostNetwork？· conf dir 裡有兩個 CNI 的 config 時會發生什麼？· CNI agent 重啟時既有 Pod 會斷線嗎？（通常不會，datapath 留在 kernel）
+
+**Common mistakes:** 重啟 kubelet 當作第一步；以為 Node NotReady 一定是 kubelet 掛掉（`Unknown` 才是失聯）。
+
+**Sources:** containerd v2.4.3 `internal/cri/server/status.go`、`cni_conf_syncer.go` · `pkg/kubelet/kubelet.go`（`updateRuntimeUp`、hostNetwork gating）· `pkg/kubelet/nodestatus/setters.go`
+
+</Question>
+
+<Question id="net-011">
+<Fragment slot="answer">
+
+Overlay encapsulates Pod packets in node-to-node UDP — VXLAN or Geneve. It works on any underlay that connects nodes, so it's the easiest to run anywhere, but you pay MTU overhead, some CPU for encapsulation, and packet captures are harder to read. Native routing skips encapsulation and routes Pod CIDRs directly, with full MTU and better performance, but the underlay must know the Pod CIDRs through BGP, cloud route tables or a shared layer 2. VPC-native, like the AWS VPC CNI, gives Pods real VPC IPs, so they're first-class on the network: security groups, no SNAT inside the VPC, direct load balancer targeting. The cost is VPC address consumption and per-instance Pod limits tied to ENIs. I'd choose overlay for portability, native routing on-prem with BGP, and VPC-native on a cloud where address space allows.
+
+</Fragment>
+
+這題沒有標準答案，重點是說出每種方案「依賴 underlay 的什麼」以及成本落在哪。
+
+**Visual:** [Design Trade-offs](#design-trade-offs)、[Cross-node table](#cross-node-pod-communication)
+
+**Follow-ups:** EKS 上 IP 不夠時有什麼選項？（prefix delegation、secondary CIDR / custom networking、IPv6）· On-prem 用 BGP 時要和網路團隊協調什麼？· Overlay 的 identity metadata（Cilium）有什麼好處？
+
+**Common mistakes:** 說 overlay 一定比較慢到不能用；忽略 VPC-native 的 IP 消耗。
+
+**Sources:** Cilium `Documentation/network/concepts/routing.rst` · [Cluster Networking](https://kubernetes.io/docs/concepts/cluster-administration/networking/) · AWS VPC CNI 文件（vendor docs，未在本 repo `sources/` 中鏡像）
+
+</Question>
+
+<Question id="net-012">
+<Fragment slot="answer">
+
+A hostNetwork Pod skips the Pod network namespace entirely and shares the node's — same IP, same interfaces, same port space. It's needed for components that build the network, like CNI agents and kube-proxy, because they must run before Pod networking exists, and the kubelet still starts hostNetwork Pods when the runtime network isn't ready. The risks: port conflicts with other host processes, full visibility into node traffic, NetworkPolicy behavior that's undefined — most plugins treat it as node traffic — and it needs dnsPolicy ClusterFirstWithHostNet to use cluster DNS. hostPort is different: the Pod keeps its own namespace, and the portmap CNI plugin adds a DNAT from a node port to the Pod. It also limits scheduling to one such Pod per node per port. For regular workloads, prefer a Service.
+
+</Fragment>
+
+兩者最大的差別：hostNetwork **沒有自己的 netns**；hostPort **有自己的 netns，只是加了 DNAT**。
+
+**Visual:** [Component Interactions](#component-interactions)、[NAT table](#nat-where-addresses-get-rewritten)
+
+**Follow-ups:** Pod Security Standards 對 hostNetwork / hostPort 的限制？（`baseline` 就禁止）· scheduler 如何避免 hostPort 衝突？（NodePorts filter plugin，見 [Ch.04](/k8s-handbook/chapters/04-scheduler/)）· hostNetwork Pod 的 readiness probe 打到哪？
+
+**Common mistakes:** 以為 hostPort 會讓 Pod 用 node 的 netns；以為 NetworkPolicy 能可靠地選中 hostNetwork Pod。
+
+**Sources:** [Network Policies (hostNetwork pods)](https://kubernetes.io/docs/concepts/services-networking/network-policies/) · [DNS for Services and Pods](https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/) · [Network Plugins (hostPort)](https://kubernetes.io/docs/concepts/extend-kubernetes/compute-storage-net/network-plugins/) · [Pod Security Standards](https://kubernetes.io/docs/concepts/security/pod-security-standards/)
+
+</Question>
+
+## Common Misconceptions
+
+| 錯誤說法                                         | 正確理解                                                                              |
+| ------------------------------------------------ | ------------------------------------------------------------------------------------- |
+| 所有 Kubernetes 網路實作的封包路徑都一樣         | Network model 只規定結果；bridge / routed、overlay / native / VPC-native 路徑完全不同 |
+| kubelet 呼叫 CNI 並分配 Pod IP                   | containerd（CRI runtime）exec CNI；IP 來自 IPAM plugin                                |
+| kube-proxy 負責 Pod-to-Pod 連線                  | kube-proxy 只處理 Service；Pod-to-Pod 由 CNI datapath 負責                            |
+| 跨 node 的 Pod 流量會 SNAT 成 node IP            | Pod-to-Pod 不 NAT；overlay 是封裝，內層位址不變                                       |
+| Pod IP 由 kube-apiserver 分配                    | kube-apiserver 分配的是 Service ClusterIP；Pod IP 由 CNI / IPAM 分配                  |
+| 建立 NetworkPolicy 一定會生效                    | 需要支援 NetworkPolicy 的 CNI；否則靜默無效                                           |
+| 目的端 ingress 允許就能通                        | 來源的 egress 也必須允許（如果來源被 egress 隔離）                                    |
+| NetworkPolicy 可以寫 deny 和優先順序             | 只有 additive allow-list；deny / 優先順序需要 CNI 專屬 CRD                            |
+| Conntrack table 滿會斷掉既有連線                 | 丟的是**新**連線的封包；既有 entry 不受影響                                           |
+| VXLAN 一定用 UDP 4789                            | 4789 是 IANA 標準；Cilium / Flannel 預設 8472                                         |
+| Node 有 `node.spec.podCIDR` 就代表 Pod 用這段 IP | Cilium cluster-pool 等 CNI 自管 IPAM，不看這個欄位                                    |
+
+## References
+
+- Docs: [Services, Load Balancing, and Networking](https://kubernetes.io/docs/concepts/services-networking/) · [Cluster Networking](https://kubernetes.io/docs/concepts/cluster-administration/networking/) · [Network Plugins](https://kubernetes.io/docs/concepts/extend-kubernetes/compute-storage-net/network-plugins/) · [Network Policies](https://kubernetes.io/docs/concepts/services-networking/network-policies/) · [IPv4/IPv6 dual-stack](https://kubernetes.io/docs/concepts/services-networking/dual-stack/) · [DNS for Services and Pods](https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/)
+- Source (v1.37.3): `pkg/kubelet/kubelet.go`（`updateRuntimeUp`、hostNetwork gating）、`pkg/kubelet/kubelet_network.go`（`updatePodCIDR`）、`pkg/kubelet/nodestatus/setters.go`、`pkg/kubelet/apis/config/v1beta1/defaults.go`（`MaxPods`）、`cmd/kube-controller-manager/app/options/nodeipamcontroller.go`、`pkg/controller/nodeipam/ipam/range_allocator.go`、`pkg/proxy/conntrack/sysctls.go`、`pkg/proxy/apis/config/v1alpha1/defaults.go`
+- containerd v2.4.3: `internal/cri/server/sandbox_run.go`（netns、`setupPodNetwork`、`CNI_ARGS`）、`internal/cri/server/status.go`（`NetworkPluginNotReady`）、`internal/cri/server/cni_conf_syncer.go`、`internal/cri/server/update_runtime_config.go`、`docs/cri/config.md`（CNI 設定）
+- Cilium v1.20.5: `Documentation/network/concepts/routing.rst`（encapsulation、native routing、MTU overhead）、`Documentation/network/concepts/ipam/`
+- Kubernetes The Hard Way: `configs/10-bridge.conf`、`docs/09-bootstrapping-kubernetes-workers.md`（`br-netfilter`）、`docs/11-pod-network-routes.md`
+- Specs（未在本 repo `sources/` 中鏡像）: [CNI Specification](https://www.cni.dev/docs/spec/) · [RFC 7348 VXLAN](https://datatracker.ietf.org/doc/html/rfc7348) · [RFC 1191 PMTUD](https://datatracker.ietf.org/doc/html/rfc1191)
+- Kernel: [nf_conntrack sysctl](https://docs.kernel.org/networking/nf_conntrack-sysctl.html) · man pages `network_namespaces(7)`、`veth(4)`
