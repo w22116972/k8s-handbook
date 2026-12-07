@@ -115,7 +115,7 @@ cgroup v1 自 v1.35 起 deprecated。kubelet 設定 `failCgroupV1` 的預設值�
 | `limits.cpu`      | `quota = milliCPU × period / 1000`，period = 100000 µs   | `cpu.max`：`<quota> <period>` | **絕對上限**：每個 period 內用完 quota 就被 throttle 到下個 period |
 | 未設 `limits.cpu` | —                                                        | `cpu.max = max`               | 不限制                                                             |
 
-kubelet 對自己管理的 cgroup（Pod 層、QoS 層）用線性公式把 shares 轉成 weight：`weight = 1 + ((shares − 2) × 9999) / 262142`（`getCPUWeight`，`pkg/kubelet/cm/cgroup_manager_linux.go`）。例如 1 CPU → 1024 shares → weight 39。容器層的轉換由 OCI runtime 執行；不同 runc 版本是否使用相同公式，本章**未驗證**。
+kubelet 對自己管理的 cgroup（Pod 層、QoS 層）用線性公式把 shares 轉成 weight：`weight = 1 + ((shares − 2) × 9999) / 262142`（`getCPUWeight`，`pkg/kubelet/cm/cgroup_manager_linux.go`）。例如 1 CPU → 1024 shares → weight 39。容器層若使用 **runc v1.6.0**，同樣的 1024 shares 會得到 weight **100**。該版本交由 vendored `opencontainers/cgroups v0.1.2` 轉換：0 表示未設定；非零且 ≤ 2 時直接給 1，≥ 262144 時給 10000。其餘令 `l = log2(shares)`，取 `ceil(10^((l² + 125l) / 612 − 7/34))`。此式對應兩端的 1 與 10000，並保留 1024 shares → 100 的預設權重。
 
 **為什麼平均 CPU 很低也會被 throttle？** Quota 以 100ms 為單位計算，而且是**所有 thread 共用**的：
 
@@ -565,6 +565,8 @@ The entrypoint is PID 1 in its PID namespace, and the kernel treats namespace in
 | cgroup v1 在 v1.37 已被移除                  | v1.35 起 deprecated，`failCgroupV1` 預設 `true`，但仍可明確關閉 |
 
 ## References
+
+- CPU weight: opencontainers/runc@v1.6.0 · `libcontainer/specconv/spec_linux.go`（設定 `Resources.CpuWeight`）· `vendor/github.com/opencontainers/cgroups/utils.go`（`ConvertCPUSharesToCgroupV2Value`）與 `vendor/github.com/opencontainers/cgroups/fs2/cpu.go`（`setCPU`）。
 
 - Docs: [About cgroup v2](https://kubernetes.io/docs/concepts/architecture/cgroups/) · [Resource Management for Pods and Containers](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/) · [Node-pressure Eviction](https://kubernetes.io/docs/concepts/scheduling-eviction/node-pressure-eviction/) · [User Namespaces](https://kubernetes.io/docs/concepts/workloads/pods/user-namespaces/) · [CRI](https://kubernetes.io/docs/concepts/architecture/cri/) · [Container Runtimes](https://kubernetes.io/docs/setup/production-environment/container-runtimes/)
 - Source (v1.37.3): `pkg/kubelet/cm/helpers_linux.go`（CPU shares / quota）、`pkg/kubelet/cm/cgroup_manager_linux.go`（`getCPUWeight`）、`pkg/kubelet/kuberuntime/kuberuntime_container_linux.go`（MemoryQoS、`memory.oom.group`）、`pkg/kubelet/kubelet.go`（`singleProcessOOMKill` 預設）、`pkg/kubelet/qos/policy.go`（`oom_score_adj`）、`pkg/kubelet/apis/config/v1beta1/defaults.go`（`FailCgroupV1`）、`pkg/features/kube_features.go`

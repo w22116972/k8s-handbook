@@ -40,6 +40,8 @@ Kubernetes 只協調 volume 的**生命週期**（建立、掛載、卸載）；
 
 ## PVC Pending
 
+AWS EBS 文件列出建立加密磁碟所需的 `kms:GenerateDataKeyWithoutPlaintext` 權限。下方 event 的 driver 訊息是模擬摘要。[Requirements for Amazon EBS encryption](https://docs.aws.amazon.com/ebs/latest/userguide/ebs-encryption-requirements.html)。
+
 **症狀：** 一個新的 StatefulSet 的第一個 Pod 卡在 `Pending`，它的 PVC 也是 `Pending`。同一個 StorageClass 昨天還能正常建立 volume。
 
 **相關架構：** StorageClass 的 `volumeBindingMode` 決定什麼時候 provision：`Immediate` 在 PVC 建立時就 provision；`WaitForFirstConsumer` 等到使用它的 Pod 被排程後，依 Pod 所在的 node（zone）provision。CSI 的 external-provisioner sidecar watch PVC，呼叫 CSI controller 的 `CreateVolume`，並在 PVC 上記錄 `Provisioning`、`ProvisioningFailed` 等 event。見 [Ch.11 Volume topology and WaitForFirstConsumer](/k8s-handbook/chapters/11-storage/#volume-topology-and-waitforfirstconsumer)。
@@ -77,7 +79,7 @@ Events:
   Normal   WaitForFirstConsumer  waiting for first consumer to be created before binding
   Normal   ExternalProvisioning  Waiting for a volume to be created either by the external provisioner 'ebs.csi.aws.com' or manually by the system administrator. If volume creation is delayed, please verify that the provisioner is running and correctly registered.
   Normal   Provisioning          External provisioner is provisioning volume for claim "db/data-pg-0"
-  Warning  ProvisioningFailed    failed to provision volume with StorageClass "gp3-encrypted": rpc error: code = Internal desc = Could not create volume "pvc-4b1e...": UnauthorizedOperation: not authorized to perform kms:GenerateDataKeyWithoutPlaintext
+  Warning  ProvisioningFailed    rpc error: code = Internal desc = KMS authorization failed while provisioning encrypted volume (kms:GenerateDataKeyWithoutPlaintext)
 
 $ kubectl get sc gp3-encrypted -o jsonpath='{.parameters}{"\n"}'
 {"encrypted":"true","kmsKeyId":"arn:...:key/7c1d...","type":"gp3"}
@@ -124,6 +126,8 @@ event 中的錯誤字串直接來自雲端 API，所以「讀完整的 event」�
 - **StatefulSet 刪除後 PVC 會被刪嗎？** 預設不會（`persistentVolumeClaimRetentionPolicy` 預設 Retain），避免資料遺失。
 
 </details>
+
+**Sources:** kubernetes-csi/external-provisioner@v6.4.1 · `pkg/controller/controller.go`（`csiProvisioner.Provision`）· `vendor/sigs.k8s.io/sig-storage-lib-external-provisioner/v13/controller/controller.go`（`provisionClaimOperation`、`provisionVolumeErrorHandling`）。
 
 ## Volume attachment failure
 
@@ -218,11 +222,13 @@ pvc-91c2...   node-14   true
 
 </details>
 
+**Sources:** kubernetes/kubernetes@v1.37.3 · `pkg/controller/volume/attachdetach/reconciler/reconciler.go`（`reportMultiAttachError`）· `pkg/volume/util/operationexecutor/operation_executor.go`（`VolumeToAttach.GenerateMsg`、`generateVolumeMsg`）。模擬採用 controller 在舊節點已無 Pod 使用該卷、但 attachment 仍存在時的訊息。
+
 ## Volume mount failure
 
 **症狀：** 資料分析團隊為 `notebook` Pod 加上 `securityContext.fsGroup` 後，Pod 每次重建都卡在 `ContainerCreating` 15 到 25 分鐘。Volume 的 attach 很快就完成了。
 
-**相關架構：** Attach 完成後，kubelet 呼叫 CSI node plugin 的 `NodeStageVolume`（格式化、掛載到 node 的全域路徑）與 `NodePublishVolume`（bind mount 到 Pod 目錄）。若 Pod 設定了 `fsGroup` 且 volume 類型支援，kubelet 會在容器啟動前**遞迴修改 volume 中所有檔案的 group 與權限**。`fsGroupChangePolicy: OnRootMismatch` 只在根目錄的擁有者或權限不符時才遞迴修改。
+**相關架構：** Attach 完成後，kubelet 呼叫 CSI node plugin 的 `NodePublishVolume`，將 volume 提供給 Pod。driver 宣告 `STAGE_UNSTAGE_VOLUME` 時，kubelet 會先用 `NodeStageVolume` 準備 node 上共用的 staging path。若 Pod 設定了 `fsGroup` 且 volume 類型支援，kubelet 會在容器啟動前**遞迴修改 volume 中所有檔案的 group 與權限**。`fsGroupChangePolicy: OnRootMismatch` 只在根目錄的擁有者或權限不符時才遞迴修改。
 
 <details class="k-reveal">
 <summary>提示：初步調查策略</summary>
@@ -299,11 +305,13 @@ node-09$ find /var/lib/kubelet/pods/<uid>/volumes/kubernetes.io~csi/pvc-a7e3.../
 <details class="k-reveal">
 <summary>面試追問</summary>
 
-- **`NodeStageVolume` 和 `NodePublishVolume` 為什麼分兩步？** Stage 對每台 node 的每個 volume 只做一次（格式化、掛載到全域路徑）；publish 對每個 Pod 做一次（bind mount 到 Pod 目錄），讓同一 node 上的多個 Pod 能共用一個已 stage 的 volume。
+- **`NodeStageVolume` 和 `NodePublishVolume` 為什麼分兩步？** 支援 staging 的 driver 可以讓同一 node 上的多個 Pods 共用一個 staging path，再為每個 Pod publish 至各自的 target path。
 - **為什麼 Secret / ConfigMap volume 也會出現 `FailedMount`？** 它們也由 kubelet 的 volume manager 掛載；引用的物件不存在時一樣失敗，但與 CSI 無關。
 - **`subPath` 有什麼要注意的？** 使用 `subPath` 掛載的 ConfigMap / Secret 不會隨物件更新而更新。
 
 </details>
+
+**Sources:** container-storage-interface/spec@v1.13.0 · `spec.md`（CreateVolume、ControllerPublishVolume、NodeStageVolume、NodePublishVolume、ControllerExpandVolume、NodeExpandVolume）。
 
 ## Storage I/O latency
 

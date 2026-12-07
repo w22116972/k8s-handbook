@@ -399,7 +399,7 @@ export const failureComponents: FailureComponent[] = [
       label: '單一 node 的 CNI agent 失效',
       affected: ['該 node 上新 Pods 的網路設定', '該 node 上 policy / endpoint 的更新'],
       existing:
-        '通常繼續通訊：routes、veth、eBPF 程式或 iptables 規則留在 kernel 中。但新的 policy 或 endpoint 變更不會被套用（依實作而異）。',
+        '此情境假設既有 datapath 仍可轉送，agent 負責的 policy 或 endpoint 更新暫停。實際影響取決於 CNI 與 proxy 配置。',
       newWork: '在這個 node 卡在 `ContainerCreating`。',
       api: { level: 'ok', text: '正常。' },
       scheduling: {

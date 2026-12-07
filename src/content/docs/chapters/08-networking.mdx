@@ -123,14 +123,16 @@ default via 192.168.10.1 dev ens5
 
 CNI（Container Network Interface）是一份規格，不是 daemon：
 
-| 元素           | 內容                                                                                                                                                                 |
-| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Network config | `/etc/cni/net.d/` 下的 `.conf` / `.conflist`（JSON）。containerd 預設 `max_conf_num = 1`，只載入一個 network config                                                  |
-| Plugin binary  | `/opt/cni/bin/` 下的可執行檔。`type` 欄位決定要 exec 哪個 binary                                                                                                     |
-| 呼叫方式       | Runtime exec binary：參數放環境變數（`CNI_COMMAND`、`CNI_CONTAINERID`、`CNI_NETNS`、`CNI_IFNAME`、`CNI_ARGS`、`CNI_PATH`），config 從 stdin 傳入，結果從 stdout 回傳 |
-| Verbs          | `ADD`、`DEL`、`CHECK`、`VERSION`；CNI spec v1.1.0 另外加入 `STATUS` 與 `GC`                                                                                          |
-| Chaining       | `.conflist` 依序呼叫多個 plugin，前一個的結果以 `prevResult` 傳給下一個，例如 main plugin → `portmap` → `bandwidth`                                                  |
-| IPAM           | Main plugin 再 exec 一個 IPAM plugin（`host-local`、`dhcp` 或 CNI 自帶的 IPAM）                                                                                      |
+| 元素           | 內容                                                                                                                                                                                                    |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Network config | `/etc/cni/net.d/` 下的 `.conf` / `.conflist` / `.json`。containerd v2.4.3 預設 `max_conf_num = 1`，只載入一個 network config                                                                            |
+| Plugin binary  | `/opt/cni/bin/` 下的可執行檔。`type` 欄位決定要 exec 哪個 binary                                                                                                                                        |
+| 呼叫方式       | Runtime exec binary：參數放環境變數（`CNI_COMMAND`、`CNI_CONTAINERID`、`CNI_NETNS`、`CNI_IFNAME`、`CNI_ARGS`、`CNI_PATH`），所需變數依 verb 而異，設定從 stdin 傳入，ADD / VERSION 的結果從 stdout 回傳 |
+| Verbs          | `ADD`、`DEL`、`CHECK`、`VERSION`；CNI spec v1.1.0 也定義 `STATUS`（檢查是否可提供 ADD）與 `GC`（清理過期 attachment）                                                                                   |
+| Chaining       | `.conflist` 依序呼叫多個 plugin，前一個的結果以 `prevResult` 傳給下一個，例如 main plugin → `portmap` → `bandwidth`                                                                                     |
+| IPAM           | Main plugin 再 exec 一個 IPAM plugin（`host-local`、`dhcp` 或 CNI 自帶的 IPAM）                                                                                                                         |
+
+containerd v2.4.3 使用 go-cni v1.1.14。go-cni 將符合副檔名的檔案按檔名做字典序排序。預設 `max_conf_num = 1` 只解析第一個，若該檔無效便回報載入錯誤。設為 0 可載入所有匹配檔案。
 
 containerd 傳給 plugin 的 `CNI_ARGS` 包含 `K8S_POD_NAMESPACE`、`K8S_POD_NAME`、`K8S_POD_INFRA_CONTAINER_ID`、`K8S_POD_UID` 與 `IgnoreUnknown=1`（`internal/cri/server/sandbox_run.go`），讓 plugin 能回頭向 API 查 Pod labels 以套用 policy。
 
@@ -210,6 +212,10 @@ Routed 模式下，Pod 的 default gateway 是一個 link-local 或假的 gatewa
 
 ### Cross-node Pod communication
 
+Flannel v0.27.4 的 Linux VXLAN backend 預設用 UDP 8472，文件要求 Windows 用 4789。Calico 文件中的 routed workload 以 host-side veth 與 host route 連接，預設命名可見 `cali…`。AWS VPC CNI v1.9.0 起支援 IPv4 prefix delegation，可把 `/28` prefix 配到 ENI，再從中分配 Pod IP。
+
+**Sources:** [Flannel v0.27.4 VXLAN backend](https://github.com/flannel-io/flannel/blob/v0.27.4/Documentation/backends.md#vxlan) · [Calico Data Path](https://docs.tigera.io/calico/latest/reference/architecture/data-path) · [Calico Felix InterfacePrefix](https://docs.tigera.io/calico/latest/reference/felix/configuration#interfaceprefix) · [Amazon EKS Prefix Mode for Linux](https://docs.aws.amazon.com/eks/latest/best-practices/prefix-mode-linux.html)。
+
 跨 node 的核心問題是：**底層網路（underlay）不認識 Pod IP**。解法有三類：
 
 | 方式                          | 怎麼讓封包到達另一個 node                                                       | Underlay 需要知道 Pod CIDR？ |
@@ -261,9 +267,11 @@ Pod MTU 設得比路徑能承載的大時：
 :::caution[簡化模型]
 實際行為取決於 CNI、kernel 與中間設備。常見的兩種結果是：
 
-1. TCP 預設設定 DF（Don't Fragment）。過大的封包被丟棄並回送 ICMP "Fragmentation Needed" / ICMPv6 "Packet Too Big"；如果這個 ICMP 被 security group 或防火牆擋掉，Path MTU Discovery 失效，連線形成 **PMTUD black hole**。
-2. 外層封包在 underlay 上被分片：連線能通，但吞吐下降，而且有些網路設備會丟棄分片。
+1. IPv4 封包若設了 DF（Don't Fragment）且超過下一跳 MTU，router 丟棄封包並回 ICMP Fragmentation Needed。IPv6 router 遇到過大的封包會丟棄並回 ICMPv6 Packet Too Big。ICMP 被擋可能形成 **PMTUD black hole**。
+2. 外層 IPv4 封包若允許分片，underlay router 可以把它切成 fragments；通不通也取決於路徑是否轉送這些 fragments。IPv6 只由來源端執行分片。
    :::
+
+**Sources:** [RFC 1191 §4](https://www.rfc-editor.org/rfc/rfc1191#section-4) · [RFC 8200 §4.5](https://www.rfc-editor.org/rfc/rfc8200#section-4.5) · [RFC 8900 §3](https://www.rfc-editor.org/rfc/rfc8900#section-3)。
 
 典型症狀：**ping、TCP handshake、小的 HTTP 請求都正常，大回應或 TLS handshake（憑證鏈很大）卡住直到 timeout**。驗證方式是帶 DF 的 ping：`ping -M do -s 1422 <pod-ip>`（1422 + 8 ICMP + 20 IP = 1450）。
 
@@ -341,7 +349,7 @@ flowchart TD
 | nodeipam → API（podCIDR）            | HTTPS PATCH Node                 | 新 node 沒有 podCIDR；`CIDRNotAvailable` event；依賴它的 CNI 無法配 IP   |
 | kubelet → containerd                 | CRI gRPC（Unix socket）          | `FailedCreatePodSandBox`                                                 |
 | containerd → CNI plugin              | exec + env + stdin / stdout JSON | `failed to setup network for sandbox`，Pod 卡在 `ContainerCreating`      |
-| CNI plugin → 本機 agent              | 通常是 Unix socket（依實作）     | Agent 掛掉時新 Pod 無法建立；既有 Pod 的 datapath 通常繼續運作           |
+| CNI plugin → 本機 agent              | 通常是 Unix socket（依實作）     | Agent 掛掉時新 Pod 無法建立；既有 Pod 的轉送依 datapath 是否仍可用       |
 | CNI agent → API                      | HTTPS watch                      | 新 node / Pod / Policy 不會被程式化；既有規則保留但逐漸過時              |
 | containerd → kubelet（NetworkReady） | CRI `Status`                     | `NetworkReady=false` → Node `Ready=False`，非 hostNetwork Pod 不會被啟動 |
 | kubelet → API（Pod IP）              | HTTPS PATCH pod status           | `status.podIPs` 延遲，EndpointSlice 延遲                                 |
@@ -370,7 +378,7 @@ CNI DaemonSet 能在「網路還沒好」的 node 上啟動，是因為它本身
 | Conntrack table 滿         | 大量短連線、長 timeout                                           | 隨機 connect timeout、DNS 失敗，dmesg `table full`                           | [Conntrack saturation](/k8s-handbook/troubleshooting/networking/#conntrack-saturation)       |
 | NetworkPolicy 擋掉流量     | Default-deny、漏了 egress 或 DNS、AND / OR selector 寫錯         | 特定流量 timeout（被 drop，不是 reject）                                     | [NetworkPolicy blocking](/k8s-handbook/troubleshooting/networking/#networkpolicy-blocking)   |
 | NetworkPolicy 完全沒效果   | CNI 不支援 NetworkPolicy                                         | 預期被擋的流量仍可通                                                         | 確認 CNI 能力                                                                                |
-| CNI agent 掛掉             | Datapath 通常保留，但不再更新                                    | 既有 Pod 正常；新 Pod 失敗或沒有 policy；node 加入後跨 node 不通             | [CNI failure](/k8s-handbook/troubleshooting/networking/#cni-failure)                         |
+| CNI agent 掛掉             | Datapath 可能繼續轉送，agent 負責的更新會停滯                    | 既有 Pod 可能正常；新 Pod 失敗或沒有 policy；node 加入後跨 node 不通         | [CNI failure](/k8s-handbook/troubleshooting/networking/#cni-failure)                         |
 
 ## Troubleshooting
 
@@ -434,7 +442,7 @@ The kubelet calls RunPodSandbox over CRI. In containerd 2.x, the CRI plugin firs
 
 **Visual:** [CNI invocation lifecycle](#cni-invocation-lifecycle)
 
-**Follow-ups:** CNI ADD 失敗時 Pod 是什麼狀態？（`ContainerCreating`、`FailedCreatePodSandBox`）· 為什麼 DEL 必須冪等？· 多個 CNI config 時 containerd 用哪一個？（預設 `max_conf_num = 1`，只載入一個）· Multus 怎麼做多網卡？（作為 meta plugin 再呼叫其他 plugin）
+**Follow-ups:** CNI ADD 失敗時 Pod 是什麼狀態？（`ContainerCreating`、`FailedCreatePodSandBox`）· 為什麼 DEL 必須冪等？· 多個 CNI config 時 containerd 用哪一個？（字典序第一個，解析錯誤會讓載入失敗）· Multus 怎麼做多網卡？（作為 meta plugin 再呼叫其他 plugin）
 
 **Common mistakes:** 說 kubelet 直接 exec CNI；忘了 IPAM 是另一個 plugin；以為 Pod IP 在 Pod 被 schedule 時就決定。
 
@@ -586,7 +594,7 @@ The kubelet polls the runtime's CRI Status. containerd reports NetworkReady fals
 
 **Visual:** [Component Interactions](#component-interactions)、[模擬輸出](#cross-node-pod-connectivity)
 
-**Follow-ups:** 為什麼 CNI DaemonSet 必須是 hostNetwork？· conf dir 裡有兩個 CNI 的 config 時會發生什麼？· CNI agent 重啟時既有 Pod 會斷線嗎？（通常不會，datapath 留在 kernel）
+**Follow-ups:** 為什麼 CNI DaemonSet 必須是 hostNetwork？· conf dir 裡有兩個 CNI 的 config 時會發生什麼？· CNI agent 重啟時既有 Pod 會斷線嗎？（依 datapath 與 proxy 配置）
 
 **Common mistakes:** 重啟 kubelet 當作第一步；以為 Node NotReady 一定是 kubelet 掛掉（`Unknown` 才是失聯）。
 
@@ -649,6 +657,8 @@ A hostNetwork Pod skips the Pod network namespace entirely and shares the node's
 | Node 有 `node.spec.podCIDR` 就代表 Pod 用這段 IP | Cilium cluster-pool 等 CNI 自管 IPAM，不看這個欄位                                    |
 
 ## References
+
+- CNI 規格與設定檔選擇：containernetworking/cni@v1.3.1 · `SPEC.md`（Execution Protocol，規格 v1.1.0）· `libcni/conf.go`（`ConfFiles`）與 `libcni/api.go`（`GetStatusNetworkList`、`GCNetworkList`）。containerd/go-cni@v1.1.14 · `opts.go`（`WithDefaultConf`、`loadFromConfDir`）。containerd/containerd@v2.4.3 · `internal/cri/server/service_linux.go`（`cniLoadOptions`）與 `internal/cri/config/config_unix.go`（`DefaultRuntimeConfig`）。
 
 - Docs: [Services, Load Balancing, and Networking](https://kubernetes.io/docs/concepts/services-networking/) · [Cluster Networking](https://kubernetes.io/docs/concepts/cluster-administration/networking/) · [Network Plugins](https://kubernetes.io/docs/concepts/extend-kubernetes/compute-storage-net/network-plugins/) · [Network Policies](https://kubernetes.io/docs/concepts/services-networking/network-policies/) · [IPv4/IPv6 dual-stack](https://kubernetes.io/docs/concepts/services-networking/dual-stack/) · [DNS for Services and Pods](https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/)
 - Source (v1.37.3): `pkg/kubelet/kubelet.go`（`updateRuntimeUp`、hostNetwork gating）、`pkg/kubelet/kubelet_network.go`（`updatePodCIDR`）、`pkg/kubelet/nodestatus/setters.go`、`pkg/kubelet/apis/config/v1beta1/defaults.go`（`MaxPods`）、`cmd/kube-controller-manager/app/options/nodeipamcontroller.go`、`pkg/controller/nodeipam/ipam/range_allocator.go`、`pkg/proxy/conntrack/sysctls.go`、`pkg/proxy/apis/config/v1alpha1/defaults.go`

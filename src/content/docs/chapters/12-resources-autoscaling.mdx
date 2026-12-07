@@ -192,7 +192,7 @@ flowchart TB
 
 VPA 由三個元件組成（`concepts/workloads/autoscaling/vertical-pod-autoscale.md`）：
 
-- **Recommender**：分析目前與歷史的 CPU / memory 使用量，產生推薦值（lower bound、target、upper bound），寫入 VPA 物件的 `status.recommendation`。
+- **Recommender**：VPA v1.8.1 按 container 聚合 CPU usage 與 memory peaks 的衰減直方圖。Recommender 以可設定的 percentiles 為基礎估算 lower bound、target、upper bound，寫入 `status.recommendation`。
 - **Updater**：比較執行中 Pods 的 requests 與推薦值，差距超過門檻時**驅逐** Pods（重建時套用新值）或**就地調整**（叢集支援 in-place resize 時）。Updater 會尊重 PDB。
 - **Admission controller**（webhook）：在 Pod 建立時把 requests 改成推薦值。
 
@@ -209,21 +209,21 @@ HPA 以 `usage / request` 擴縮；VPA 依 usage 調整 request。兩者同時�
 
 ### Cluster Autoscaler
 
-Cluster Autoscaler（CA）以 **node group**（例如 AWS Auto Scaling Group、GCP MIG）為單位調整 node 數量。以下行為來自 CA 專案文件，本 repo 未鏡像其原始碼（**未驗證**）：
+Cluster Autoscaler（CA）以 **node group**（例如 AWS Auto Scaling Group、GCP MIG）為單位調整 node 數量。以下以 CA v1.37.0 為準。
 
-- **Scale up**：發現 `PodScheduled=False, reason=Unschedulable` 的 Pods 後，以 scheduler 的邏輯**模擬**「如果某個 node group 多一台 node，這些 Pods 能不能排上」，選出能讓 Pods 排上的 node group（由 expander 策略決定：`least-waste`、`priority`、`random` 等），再提高該 group 的目標大小。無法透過任何 node group 解決時，Pod 上會出現 `NotTriggerScaleUp` event。
+- **Scale up**：發現 `PodScheduled=False, reason=Unschedulable` 的 Pods 後，以 scheduler 的邏輯**模擬**「如果某個 node group 多一台 node，這些 Pods 能不能排上」，選出能讓 Pods 排上的 node group（可用 `--expander` 指定）。例如 `least-waste` 最小化剩餘 CPU、memory 各自比例的總和，`priority` 則依設定的優先序篩選。CA 可串多個 expander，最後仍並列時用隨機策略選出，再提高 group 的目標大小。此輪未嘗試擴容時，CA 可在仍不可排程的 Pods 上記錄 `NotTriggerScaleUp`，並彙總被拒絕或略過的 node group 原因。
 - **Scale down**：node 的 requests 使用率低於門檻（預設 50%）持續一段時間（預設 10 分鐘），且上面的 Pods 都能移到其他 node 時，CA 透過 Eviction API drain 並刪除該 node。
 - **阻擋縮容的因素**：PDB 不允許驅逐、Pod 使用 local storage、沒有 controller 管理的 Pod、帶 `cluster-autoscaler.kubernetes.io/safe-to-evict: "false"` annotation 的 Pod，以及（預設）`kube-system` 中沒有 PDB 的 Pods。
 - **限制**：同一 node group 的所有 node 必須是相同（或相容）規格，CA 才能正確模擬；要支援多種 instance type 就要建立多個 node group。
 
 ### Karpenter
 
-Karpenter 不使用固定的 node group，而是針對 pending Pods **直接選擇 instance 並建立 node**。以下來自 Karpenter 專案文件，本 repo 未鏡像（**未驗證**）：
+Karpenter v1.15.2 的動態 NodePool 依 pending Pods 的需求建立 NodeClaims，將可接受的 instance types 交給 provider 啟動 node。
 
 - **API**：`NodePool`（限制：允許的 instance 類型、zones、capacity type、taints、總資源上限、disruption 設定）、雲端專屬的 node class（AWS 為 `EC2NodeClass`：AMI、subnets、security groups）、`NodeClaim`（每台要建立的 node）。
-- **Provisioning**：把一批 pending Pods 的 requests、node selectors、affinity、topology spread、tolerations 合併計算，從允許的 instance types 中挑出符合且成本較低的組合，直接呼叫雲端 API 建立。
-- **Disruption / consolidation**：`consolidationPolicy: WhenEmpty` 只回收空的 node；`WhenEmptyOrUnderutilized` 也會在 Pods 可以搬到其他 node（或換成更便宜的 node）時主動替換。另有因 drift（設定改變）與 expiration 造成的替換。NodePool 的 disruption budgets 限制同時被中斷的 node 數；Pod 上的 `karpenter.sh/do-not-disrupt: "true"` annotation 阻止其 node 被自願性中斷。
-- **與 CA 的差異**：CA 問「哪個 node group 加一台能解決？」；Karpenter 問「什麼樣的 node 能最便宜地裝下這批 Pods？」。
+- **Provisioning**：把一批 pending Pods 的 requests、node selectors、affinity、topology spread、tolerations 合併計算，依資源、限制與可用 offerings 篩選 instance types，按價格排序後把候選寫進動態 NodeClaim 的 requirements。實際啟動由 cloud provider 的 `Create` 決定。
+- **Disruption / consolidation**：`consolidationPolicy: WhenEmpty` 只回收空的 node；`WhenEmptyOrUnderutilized` 也會在 Pods 能搬到現有容量時移除 node，或在可行時以較便宜的 node 替換。v1.15.2 的 API 也列出 `Balanced` 策略。另有因 drift（設定改變）與 expiration 造成的替換。NodePool 的 disruption budgets 限制同時被中斷的 node 數；Pod 上的 `karpenter.sh/do-not-disrupt: "true"` annotation 阻止其 node 被自願性中斷。
+- **與 CA 的差異**：CA 問「哪個 node group 加一台能解決？」；Karpenter 問「這批 Pods 能放進哪些 instance types？」。
 
 ### PodDisruptionBudget
 
@@ -479,11 +479,11 @@ VPA is an add-on with three parts: a recommender that analyzes current and histo
 <Question id="res-006">
 <Fragment slot="answer">
 
-Cluster Autoscaler works with node groups like Auto Scaling Groups. When it sees unschedulable Pods, it simulates the scheduler to find a node group where one more node would let them schedule, picks one with an expander strategy, and raises that group's size. It removes nodes whose requested utilization stays below a threshold when their Pods can move elsewhere. Because it simulates per group, each group needs uniform instance shapes, so diversity means many groups. Karpenter skips node groups: it batches pending Pods, combines their requests, selectors, affinity, spread and tolerations, and picks the cheapest instance types allowed by a NodePool, creating machines directly. It also consolidates actively, removing empty nodes or replacing underused or expensive ones, limited by disruption budgets and do-not-disrupt annotations. Both use the Eviction API, so PDBs apply. CA is conservative and portable; Karpenter is faster, more cost-efficient, and more disruptive.
+Cluster Autoscaler works with node groups like Auto Scaling Groups. When it sees unschedulable Pods, it simulates the scheduler to find a node group where one more node would let them schedule, picks one with an expander strategy, and raises that group's size. It removes nodes whose requested utilization stays below a threshold when their Pods can move elsewhere. Because it simulates per group, each group needs uniform instance shapes, so diversity means many groups. Karpenter skips node groups: it batches pending Pods, combines their requests, selectors, affinity, spread and tolerations, and filters and price-orders the compatible instance types allowed by a dynamic NodePool, then passes the resulting NodeClaim to the provider, which chooses and launches an offering. It also consolidates actively, removing empty nodes or replacing underused or expensive ones, limited by disruption budgets and do-not-disrupt annotations. Both use the Eviction API, so PDBs apply. Their disruption and cost depend on the workloads, provider, and configured policies.
 
 </Fragment>
 
-一句話對比：**CA 問「哪個 node group 加一台能解決」；Karpenter 問「什麼 node 能最便宜地裝下這批 Pods」**。
+一句話對比：**CA 問「哪個 node group 加一台能解決」；Karpenter 問「哪些 instance types 能裝下這批 Pods」**。
 
 **Visual:** [Cluster Autoscaler](#cluster-autoscaler)、[Karpenter](#karpenter)
 
@@ -491,7 +491,7 @@ Cluster Autoscaler works with node groups like Auto Scaling Groups. When it sees
 
 **Common mistakes:** 說 CA 看實際 CPU 使用率決定擴容（看的是 unschedulable Pods）；說 Karpenter 不受 PDB 限制。
 
-**Sources:** [Node Autoscaling](https://kubernetes.io/docs/concepts/cluster-administration/node-autoscaling/) · Cluster Autoscaler FAQ · Karpenter docs（未鏡像，行為未於本 repo 驗證）
+**Sources:** [Node Autoscaling](https://kubernetes.io/docs/concepts/cluster-administration/node-autoscaling/) · kubernetes/autoscaler@cluster-autoscaler-1.37.0 · `cluster-autoscaler/FAQ.md`（How does scale-up work?、What are Expanders?）與 `cluster-autoscaler/go.mod`。kubernetes-sigs/cluster-autoscaler@v0.0.0-k8s.v1.37.1 · `pkg/core/scaleup/orchestrator/orchestrator.go`（`ScaleUp`、`prepareScaleUp`）· `pkg/expander/factory/chain.go`（`BestOption`）· `pkg/expander/waste/waste.go`（`BestOptions`）· `pkg/config/const.go`（縮容預設值）。 kubernetes-sigs/karpenter@v1.15.2 · `pkg/controllers/provisioning/scheduling/nodeclaim.go`（`CanAdd`）與 `nodeclaimtemplate.go`（`ToNodeClaim`）· `pkg/controllers/nodeclaim/lifecycle/launch.go`（`launchNodeClaim`）· `pkg/controllers/disruption/consolidation.go`（`computeConsolidation`）· `pkg/apis/v1/nodepool.go`（`Disruption`、`ConsolidationPolicy`）。
 
 </Question>
 
@@ -593,4 +593,6 @@ Allocatable is capacity minus kube-reserved, system-reserved and the hard evicti
 - Docs: [Resource Management for Pods and Containers](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/) · [Pod Quality of Service Classes](https://kubernetes.io/docs/concepts/workloads/pods/pod-qos/) · [Reserve Compute Resources for System Daemons](https://kubernetes.io/docs/tasks/administer-cluster/reserve-compute-resources/) · [Resource Quotas](https://kubernetes.io/docs/concepts/policy/resource-quotas/) · [Limit Ranges](https://kubernetes.io/docs/concepts/policy/limit-range/) · [Horizontal Pod Autoscaling](https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/) · [Vertical Pod Autoscaling](https://kubernetes.io/docs/concepts/workloads/autoscaling/vertical-pod-autoscale/) · [Resize CPU and Memory Resources assigned to Containers](https://kubernetes.io/docs/tasks/configure-pod-container/resize-container-resources/) · [Disruptions](https://kubernetes.io/docs/concepts/workloads/pods/disruptions/) · [Specifying a Disruption Budget](https://kubernetes.io/docs/tasks/run-application/configure-pdb/) · [Node Autoscaling](https://kubernetes.io/docs/concepts/cluster-administration/node-autoscaling/)
 - Source (v1.37.3): `pkg/features/kube_features.go`（`HPAConfigurableTolerance`、`HPAScaleToZero`、`InPlacePodVerticalScaling`、`PodLevelResources`、`InPlacePodLevelResourcesVerticalScaling`）· `pkg/controller/podautoscaler/`
 - KEPs: KEP-853 Configurable HPA scale velocity · KEP-4951 Configurable HPA tolerance · KEP-1287 In-place Pod vertical scaling · KEP-2837 Pod-level resources · KEP-3017 PodHealthyPolicy for PDB
-- External（未在本 repo `sources/` 中鏡像，行為未驗證）: [Cluster Autoscaler FAQ](https://github.com/kubernetes/autoscaler/blob/master/cluster-autoscaler/FAQ.md) · [Karpenter docs](https://karpenter.sh/docs/) · [VPA repository](https://github.com/kubernetes/autoscaler/tree/master/vertical-pod-autoscaler)
+- Cluster Autoscaler: kubernetes/autoscaler@cluster-autoscaler-1.37.0 · `cluster-autoscaler/FAQ.md`（How does scale-up work?、What are Expanders?）與 `cluster-autoscaler/go.mod`。kubernetes-sigs/cluster-autoscaler@v0.0.0-k8s.v1.37.1 · `pkg/core/scaleup/orchestrator/orchestrator.go`（`ScaleUp`、`prepareScaleUp`）· `pkg/expander/factory/chain.go`（`BestOption`）· `pkg/expander/waste/waste.go`（`BestOptions`）· `pkg/config/const.go`（縮容預設值）。 kubernetes-sigs/cluster-autoscaler@v0.0.0-k8s.v1.37.1 · `pkg/processors/status/eventing_scale_up_processor.go`（`Process`、`ReasonsMessages`）。
+- VPA: kubernetes/autoscaler@vertical-pod-autoscaler-1.8.1 · `vertical-pod-autoscaler/pkg/recommender/logic/estimator.go`（`GetCPUEstimation`、`GetMemoryEstimation`）、`logic/recommender.go`（`estimateContainerResources`）、`routines/recommender.go`（`processVPAUpdate`）與 `vertical-pod-autoscaler/docs/flags.md`（Recommender）。
+- Karpenter: kubernetes-sigs/karpenter@v1.15.2 · `pkg/controllers/provisioning/scheduling/nodeclaim.go`（`CanAdd`）與 `nodeclaimtemplate.go`（`ToNodeClaim`）· `pkg/controllers/nodeclaim/lifecycle/launch.go`（`launchNodeClaim`）· `pkg/controllers/disruption/consolidation.go`（`computeConsolidation`）· `pkg/apis/v1/nodepool.go`（`Disruption`、`ConsolidationPolicy`）。

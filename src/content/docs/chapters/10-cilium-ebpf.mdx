@@ -82,12 +82,14 @@ flowchart LR
 
 </Steps>
 
-**Verifier 檢查什麼**（kernel 行為，本 repo 未鏡像 kernel 原始碼，屬一般知識）：
+**Verifier 檢查什麼**（以 Linux v6.12 的 verifier 為例）：
 
 - 程式必定終止：迴圈必須有可證明的上界；總指令與分析的狀態數有上限。
 - 記憶體安全：每次存取封包或 map 值之前，必須先證明在邊界內（例如先比較 `data + len <= data_end`）。
 - 只能呼叫該程式類型允許的 **helper functions**；不能呼叫任意 kernel 函式。
-- Stack 大小有限（512 bytes）。
+- 一般 BPF stack 上限為 512 bytes。Cilium v1.20.5 列出的基本 kernel 要求是 5.10 或具等效功能的發行版 kernel，例如 RHEL 8.10 的 4.18。個別功能可有額外要求。
+
+**Sources:** [Linux v6.12 bpf_verifier.h，分支、迴圈與分析上限](https://github.com/torvalds/linux/blob/v6.12/include/linux/bpf_verifier.h#L385-L410) · [Linux kernel eBPF verifier](https://docs.kernel.org/bpf/verifier.html) · [Cilium v1.20.5 System Requirements](https://docs.cilium.io/en/stable/operations/system_requirements/)。
 
 **為什麼重要**：verifier 讓「在 kernel 裡執行使用者提供的程式」不需要 kernel module 的信任等級；代價是複雜邏輯必須拆成多個程式，用 **tail calls** 串接。Cilium 的 datapath 就是一組透過 tail call 與 map 連接的程式。新 kernel 放寬了 verifier 限制、增加 helpers，因此 Cilium 會**探測 kernel 功能**並自動使用可用的新功能（`overview/component-overview.rst`）。
 
@@ -209,7 +211,7 @@ Hubble server 內嵌在 agent 中，從 datapath 的事件取得每個 flow 的�
 一筆 flow 包含：來源/目的的 Pod、namespace、labels 與 **identity**，L4 資訊，**verdict**（`FORWARDED`、`DROPPED`…），drop 時的 **drop reason**，以及啟用 L7 visibility 時的 HTTP / DNS / Kafka 細節。
 
 ```text
-# 模擬 (simulated) — hubble observe --namespace shop --verdict DROPPED
+# 模擬 (simulated) — hubble observe --namespace shop --verdict DROPPED -o compact
 Dec  7 10:12:03.112: shop/web-6c9f7d-2kq9x:51544 (ID:21877) <> shop/db-0:5432 (ID:8812) Policy denied DROPPED (TCP Flags: SYN)
 Dec  7 10:12:04.118: shop/web-6c9f7d-2kq9x:51544 (ID:21877) <> shop/db-0:5432 (ID:8812) Policy denied DROPPED (TCP Flags: SYN)
 ```
@@ -246,7 +248,7 @@ Cluster ID 被編進 identity（`bpf/lib/identity.h` 中 cluster ID 與 local id
 | Hubble relay → Hubble servers    | gRPC（mTLS）                    | 只影響可觀測性，不影響轉送                                                                                                              |
 | clustermesh-apiserver ↔ 其他叢集 | etcd over mTLS（LB / NodePort） | 失聯：遠端 backends / identities 停止更新；已知狀態繼續被使用                                                                           |
 
-**Agent 與 datapath 的解耦**：eBPF 程式與 maps 屬於 kernel，agent 重啟時它們不會消失，所以既有連線通常不受影響；agent 啟動後會從 kernel 讀回狀態再接手。但在 agent 不在的期間，**沒有人更新 maps**：新 Pod 無法建立網路，被刪除的 backend 不會移除。
+**Agent 與 datapath 的解耦**：eBPF 程式與 maps 由 kernel 執行與保存。Agent 不可用時，endpoint 與 policy 更新可能停滯。既有流量是否能跨重啟維持取決於路由、datapath 與 proxy 的配置。Cilium v1.20.5 的 BGP 文件明確說明 peer 撤路可能造成中斷。[Cilium v1.20.5 BGP Control Plane，Restarting an Agent](https://docs.cilium.io/en/stable/network/bgp-control-plane/bgp-control-plane-operation/#restarting-an-agent)。見 [Cilium datapath failure](/k8s-handbook/troubleshooting/networking/#cilium-datapath-failure)。
 
 ## Design Trade-offs
 
@@ -280,7 +282,7 @@ Cluster ID 被編進 identity（`bpf/lib/identity.h` 中 cluster ID 與 local id
 <Steps>
 
 1. **先確認是不是 Cilium 丟的**：`hubble observe --verdict DROPPED`（或對特定 Pod `--pod`）。有 drop → 看 drop reason；沒有任何紀錄 → 封包可能沒到 Cilium（security group、底層網路、MTU），或在 Cilium 之外被丟。
-2. **讀 drop reason**：reason 碼定義在 `bpf/lib/drop_reasons.h`，Hubble / monitor 顯示對應的文字。`DROP_POLICY` / `DROP_POLICY_DENY`（顯示為 `Policy denied`）→ policy；`DROP_CT_CREATE_FAILED` → CT map 無法建立 entry（map 壓力）；`DROP_NAT_NO_MAPPING` / `DROP_SNAT_NO_MAP_FOUND` → NAT map；`DROP_UNROUTABLE` → ipcache / routing 不一致；`DROP_NO_SERVICE` → Service map 中沒有對應 frontend。
+2. **讀 drop reason**：v1.20.5 的 Hubble drop flow 與 monitor 使用同一份 reason 對照表。`DROP_POLICY` 顯示為 `Policy denied`，`DROP_POLICY_DENY` 顯示為 `Policy denied by denylist`。`DROP_CT_CREATE_FAILED` 對應 `CT: Map insertion failed`，可再查 map pressure。`DROP_NAT_NO_MAPPING` 對應 `No mapping for NAT masquerade`，`DROP_SNAT_NO_MAP_FOUND` 對應 `No nat map found`。`DROP_UNROUTABLE` 對應 `Stale or unroutable IP`，`DROP_NO_SERVICE` 對應 `Service backend not found`。
 3. **Policy 問題**：比對兩端的 identity（`cilium-dbg endpoint list`、`cilium-dbg identity get <id>`），確認是哪個 policy 選中了目的 endpoint，以及它是否允許該 identity + port。
 4. **Map 問題**：`cilium_bpf_map_pressure` metric、`cilium-dbg bpf ct list global | wc -l` 對照上限；看是否集中在特定 node（記憶體較小）。
 5. **Service 問題**：`cilium-dbg service list` 確認 frontend → backends；用 socket-LB 時在 Pod 內抓到的目的地是 backend IP。
@@ -290,8 +292,8 @@ Cluster ID 被編進 identity（`bpf/lib/identity.h` 中 cluster ID 與 local id
 
 ```text
 # 模擬 (simulated) — cilium-dbg monitor --type drop（node 記憶體 4 GiB，CT map 接近上限）
-xx drop (CT: Map insertion failed) flow 0x8d1c2b ... to endpoint 0, ifindex 9, file bpf_lxc.c, , identity 21877->world: 10.244.3.17:40112 -> 52.84.10.20:443 tcp SYN
-xx drop (CT: Map insertion failed) flow 0x1e77f0 ... to endpoint 0, ifindex 9, file bpf_lxc.c, , identity 21877->world: 10.244.3.17:40114 -> 52.84.10.20:443 tcp SYN
+xx drop (CT: Map insertion failed) flow 0x8d1c2b to endpoint 0, ifindex 9, file bpf_lxc.c:1234, , identity 21877->world: 10.244.3.17:40112 -> 52.84.10.20:443 tcp SYN
+xx drop (CT: Map insertion failed) flow 0x1e77f0 to endpoint 0, ifindex 9, file bpf_lxc.c:1234, , identity 21877->world: 10.244.3.17:40114 -> 52.84.10.20:443 tcp SYN
 ```
 
 讀法：drop 發生在 `bpf_lxc`（Pod 送出的方向），原因是 CT map 無法插入新 entry，所以只有**新連線**（SYN）失敗。對照 [Cilium datapath failure](/k8s-handbook/troubleshooting/networking/#cilium-datapath-failure) 的完整情境。
@@ -339,7 +341,7 @@ XDP runs in the NIC driver at the earliest point on receive, before the kernel a
 <Question id="ebpf-003">
 <Fragment slot="answer">
 
-The agent runs on every node. It watches the Kubernetes API for Pods, Services, EndpointSlices and policies, allocates or resolves security identities, compiles and loads the eBPF programs, and keeps the BPF maps up to date. It also embeds the Hubble server and the DNS proxy. The CNI plugin is called by the container runtime when a Pod is created and asks the local agent to set up the endpoint. The operator runs once per cluster for cluster-wide work such as IPAM in some modes and garbage collection of identities. The key point is that none of them sits on the packet path: forwarding, load balancing and policy happen in the kernel. If the agent restarts, existing connections keep working because programs and maps stay in the kernel, but new Pods can't get networking and changes aren't applied until it's back. If the operator is down, forwarding continues, but new IP allocation may stall.
+The agent runs on every node. It watches the Kubernetes API for Pods, Services, EndpointSlices and policies, allocates or resolves security identities, compiles and loads the eBPF programs, and keeps the BPF maps up to date. It also embeds the Hubble server and the DNS proxy. The CNI plugin is called by the container runtime when a Pod is created and asks the local agent to set up the endpoint. The operator runs once per cluster for cluster-wide work such as IPAM in some modes and garbage collection of identities. The key point is that none of them sits on the packet path: forwarding, load balancing and policy happen in the kernel. If the agent is unavailable, new endpoint setup and updates can stall. Existing forwarding can continue if the relevant datapath state and any proxies it uses stay available. If the operator is down, forwarding continues, but new IP allocation may stall.
 
 </Fragment>
 
@@ -349,7 +351,7 @@ The agent runs on every node. It watches the Kubernetes API for Pods, Services, 
 
 **Follow-ups:** Agent 是怎麼知道新 Pod 的？（CNI 呼叫 + API watch）· Identity 存在哪裡？· Hubble relay 掛掉會影響流量嗎？
 
-**Common mistakes:** 說 operator 在轉送路徑上；說 agent 掛掉時所有流量中斷。
+**Common mistakes:** 說 operator 在轉送路徑上；假設所有部署在 agent 重啟時都有相同的流量表現。
 
 **Sources:** `sources/cilium/Documentation/overview/component-overview.rst`
 
@@ -415,7 +417,7 @@ BPF maps are fixed-size kernel data structures created when the agent starts, an
 <Question id="ebpf-007">
 <Fragment slot="answer">
 
-First I confirm whether Cilium dropped the packet at all with Hubble, filtering by Pod and verdict DROPPED. If there's a drop, the drop reason tells me where to go. Policy denied means I compare the source and destination identities and find which policy selects the destination and whether it allows that identity and port. A conntrack or NAT map insertion failure means map pressure, so I check the map pressure metric and entry counts per node. No service, or stale or unroutable addresses, point to Service map or IP cache state. If Hubble shows nothing, the packet probably never reached Cilium or was dropped outside it — a cloud security group, MTU, or the underlay — so I fall back to segment-by-segment checks with tcpdump on the veth and the node interface. Throughout, cilium-dbg status tells me whether the agent and its controllers are healthy.
+First I confirm whether Cilium dropped the packet at all with Hubble, filtering by Pod and verdict DROPPED. If there's a drop, the drop reason tells me where to go. Policy denied means I compare the source and destination identities and find which policy selects the destination and whether it allows that identity and port. A conntrack map insertion failure prompts me to check map pressure and entry counts per node. Service backend not found or stale or unroutable IP points me toward Service maps, routing, or IP cache state. If Hubble shows nothing, the packet probably never reached Cilium or was dropped outside it — a cloud security group, MTU, or the underlay — so I fall back to segment-by-segment checks with tcpdump on the veth and the node interface. Throughout, cilium-dbg status tells me whether the agent and its controllers are healthy.
 
 </Fragment>
 
@@ -505,6 +507,8 @@ Cluster Mesh connects multiple Cilium clusters into one network: Pod-to-Pod conn
 | 調大 Service LB map 不影響服務   | 建立後調整並重啟 agent 會造成連線中斷                                         |
 
 ## References
+
+- Drop 顯示格式：cilium/cilium@v1.20.5 · `pkg/monitor/api/drop.go`（`errors`、`DropReasonExt`）· `pkg/monitor/datapath_drop.go`（`DropNotify.DumpInfo`）· `hubble/pkg/printer/printer.go`（`GetFlowType`、`WriteProtoFlow` 的 compact 格式） · `bpf/lib/drop_reasons.h`（reason 常數）。
 
 - Cilium docs（v1.20.5，`sources/cilium/Documentation/`）：`overview/component-overview.rst` · `network/ebpf/intro.rst` · `network/ebpf/maps.rst` · `network/kubernetes/kubeproxy-free.rst` · `network/concepts/routing.rst` · `security/network/identity.rst` · `security/network/policyenforcement.rst` · `security/policy/layer3.rst` · `observability/hubble/hubble-cli.rst` · `network/clustermesh/intro.rst` · `network/clustermesh/setup.rst` · `network/clustermesh/global-services.rst`
 - Cilium source（v1.20.5）：`bpf/bpf_lxc.c` · `bpf/bpf_host.c` · `bpf/lib/identity.h`（identity 與 cluster ID 編碼）· `bpf/lib/drop_reasons.h`（drop reason 碼）

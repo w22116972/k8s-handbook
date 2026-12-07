@@ -266,13 +266,15 @@ flowchart LR
 
 **Version skew 規則**：
 
-| 規則                                                                                                 | 來源 / 驗證狀態                                                                 |
-| ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
-| 一次只升一個 minor 版本，**不能跳過 minor**                                                          | kubeadm upgrade 文件：「Skipping MINOR versions when upgrading is unsupported」 |
-| kubeadm 可搭配同版本或**舊 1 版**的控制平面元件                                                      | kubeadm 文件（`create-cluster-kubeadm.md`）                                     |
-| kubeadm 可搭配同版本或**舊 3 版**的 kubelet                                                          | kubeadm 文件（`create-cluster-kubeadm.md`）                                     |
-| kubelet **不能比** kube-apiserver 新；最多舊 3 個 minor                                              | Version Skew Policy 頁面（本 repo 的 sparse checkout 未包含，**未驗證**）       |
-| KCM / scheduler 不能比 kube-apiserver 新，最多舊 1 個 minor；HA 時 API servers 之間最多差 1 個 minor | 同上，**未驗證**                                                                |
+| 規則                                                                                                 | 來源 / 驗證狀態                                                                                                                                    |
+| ---------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 一次只升一個 minor 版本，**不能跳過 minor**                                                          | kubeadm upgrade 文件：「Skipping MINOR versions when upgrading is unsupported」                                                                    |
+| kubeadm 可搭配同版本或**舊 1 版**的控制平面元件                                                      | kubeadm 文件（`create-cluster-kubeadm.md`）                                                                                                        |
+| kubeadm 可搭配同版本或**舊 3 版**的 kubelet                                                          | kubeadm 文件（`create-cluster-kubeadm.md`）                                                                                                        |
+| kubelet **不能比** kube-apiserver 新；最多舊 3 個 minor（kubelet v1.25 起適用三版範圍）              | [Version Skew Policy（Kubernetes Authors，CC BY 4.0）](https://kubernetes.io/releases/version-skew-policy/#supported-version-skew) 的 kubelet 小節 |
+| KCM / scheduler 不能比 kube-apiserver 新，最多舊 1 個 minor；HA 時 API servers 之間最多差 1 個 minor | 同頁的 kube-apiserver 與 kube-controller-manager 等元件小節                                                                                        |
+
+HA 升級期間要符合每一台可能連到的 API server 的版本範圍。例如 API servers 同時有 v1.36 與 v1.37 時，kubelet 支援 v1.34–v1.36，KCM / scheduler 若能連到兩版 API server 則只能用 v1.36。
 
 這些規則的根本原因：**API server 必須先懂新的 API**，其他元件才能使用它。所以永遠是 API server 先升、kubelet 最後升；也因此升級過程中的回滾通常只能回到「API server 的前一版」，而且要注意 etcd 中已用新格式寫入的物件。
 
@@ -328,7 +330,7 @@ flowchart LR
 - Snapshot 之後建立的 Pods、Deployments、Secrets 不存在了；但 node 上可能還在執行它們的 containers（kubelet 會清掉 API 中不存在的 Pods）。
 - Snapshot 之後刪除的物件又回來了；controllers 會依據「舊的期望狀態」重新 reconcile。
 - Snapshot 之後動態建立的 PVs 在 API 中消失，但**雲端磁碟還在**（孤兒資源）。
-- Clients 與 controllers 手上的 resourceVersion 可能比還原後的 etcd 更新，watch cache 與 informers 需要重新同步；etcd 的 `etcdutl snapshot restore --bump-revision --mark-compacted` 選項就是為了讓還原後的 revision 往前跳並強制 clients 重新 LIST（etcd 文件，本 repo 未鏡像，**未驗證**）。
+- Clients 與 controllers 手上的 resourceVersion 可能比還原後的 etcd 更新，watch cache 與 informers 需要重新同步；etcd v3.7 的 `--bump-revision` 把指定的增量加到 snapshot revision，增量應覆蓋可能已發出的較新 revisions。`--mark-compacted` 將結果標成已 compacted，使嘗試從這些舊 revisions 續接的 watchers 重新同步。
 
 **etcd 以外必須另外備份的東西**：
 
@@ -506,7 +508,7 @@ kubeadm uses several independent trust roots. The cluster CA signs the API serve
 <Question id="rel-004">
 <Fragment slot="answer">
 
-Order matters because the API server has to understand an API before anything uses it. Before starting, I read the release notes for removed APIs and feature gates, check that add-ons like the CNI, CSI drivers and admission webhooks support the target version, scan for clients using deprecated APIs, and take an etcd backup. Then I upgrade the control plane one node at a time — with kubeadm, upgrade apply on the first node and upgrade node on the rest — then the kubelets on control plane nodes, then workers in batches: drain, upgrade, uncordon. You go one minor at a time; skipping minors isn't supported. The kubelet must never be newer than the API server, and it can lag by up to three minors, so workers can trail behind. Afterwards I validate each layer: readyz, etcd health, nodes, networking, storage, deprecated API usage, and app smoke tests.
+Order matters because the API server has to understand an API before anything uses it. Before starting, I read the release notes for removed APIs and feature gates, check that add-ons like the CNI, CSI drivers and admission webhooks support the target version, scan for clients using deprecated APIs, and take an etcd backup. Then I upgrade the control plane one node at a time — with kubeadm, upgrade apply on the first node and upgrade node on the rest — then the kubelets on control plane nodes, then workers in batches: drain, upgrade, uncordon. You go one minor at a time; skipping minors isn't supported. The kubelet must never be newer than the API server, and it can lag by up to three minors in Kubernetes 1.37. During an HA rollout, the kubelet must fit the skew window of every API server it can reach. Afterwards I validate each layer: readyz, etcd health, nodes, networking, storage, deprecated API usage, and app smoke tests.
 
 </Fragment>
 
@@ -518,14 +520,14 @@ Order matters because the API server has to understand an API before anything us
 
 **Common mistakes:** 先升 kubelet；以為可以直接從 1.35 跳到 1.37。
 
-**Sources:** [Upgrading kubeadm clusters](https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-upgrade/) · [Creating a cluster with kubeadm — version skew](https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/create-cluster-kubeadm/) · [Version Skew Policy](https://kubernetes.io/releases/version-skew-policy/)（未鏡像）
+**Sources:** [Upgrading kubeadm clusters](https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-upgrade/) · [Creating a cluster with kubeadm — version skew](https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/create-cluster-kubeadm/) · [Version Skew Policy（Kubernetes Authors，CC BY 4.0）](https://kubernetes.io/releases/version-skew-policy/#supported-version-skew)（kubernetes/website@ee8a16e892f40c5da58832f70c85c5cc31f852ca · `content/en/releases/version-skew-policy.md`，Supported version skew）
 
 </Question>
 
 <Question id="rel-005">
 <Fragment slot="answer">
 
-An etcd snapshot restores the entire cluster state to one point in time, so it's for when etcd itself is lost — data destroyed or quorum unrecoverable — not for a deleted namespace. The procedure is: stop all API servers, restore every etcd member from the same snapshot, which creates a new cluster identity, restart the API servers, and restart the scheduler, controller manager and kubelets so they don't act on stale data. Side effects come from time travel. Objects created after the snapshot vanish while their containers or cloud disks may still exist. Deleted objects come back and controllers act on them. Clients may hold resource versions newer than the restored store. And a snapshot doesn't cover everything: PV data needs storage snapshots, and you also need the CA and service account keys and the encryption-at-rest keys, otherwise you can't read the restored Secrets. For most incidents, GitOps rebuild plus resource-level backups is the better tool.
+An etcd snapshot restores the entire cluster state to one point in time, so it's for when etcd itself is lost — data destroyed or quorum unrecoverable — not for a deleted namespace. The procedure is: stop all API servers, restore every etcd member from the same snapshot, which creates a new cluster identity, restart the API servers, and restart the scheduler, controller manager and kubelets so they don't act on stale data. Side effects come from time travel. Objects created after the snapshot vanish while their containers or cloud disks may still exist. Deleted objects come back and controllers act on them. Clients may hold resource versions newer than the snapshot. In etcd 3.7, restore with a sufficient revision bump and mark it compacted so old watches have to resync. And a snapshot doesn't cover everything: PV data needs storage snapshots, and you also need the CA and service account keys and the encryption-at-rest keys, otherwise you can't read the restored Secrets. For most incidents, GitOps rebuild plus resource-level backups is the better tool.
 
 </Fragment>
 
@@ -537,7 +539,7 @@ An etcd snapshot restores the entire cluster state to one point in time, so it's
 
 **Common mistakes:** 說 etcd snapshot 包含 PV 資料；在 API server 執行中還原 etcd；只還原部分 members。
 
-**Sources:** [Operating etcd clusters for Kubernetes — Restoring](https://kubernetes.io/docs/tasks/administer-cluster/configure-upgrade-etcd/#restoring-an-etcd-cluster) · [Encrypting Confidential Data at Rest](https://kubernetes.io/docs/tasks/administer-cluster/encrypt-data/) · [Ch.03 WAL, snapshots and recovery](/k8s-handbook/chapters/03-etcd/#wal-snapshots-and-recovery)
+**Sources:** [Operating etcd clusters for Kubernetes — Restoring](https://kubernetes.io/docs/tasks/administer-cluster/configure-upgrade-etcd/#restoring-an-etcd-cluster) · [etcd v3.7 Disaster recovery（etcd Authors，CC BY 4.0）](https://etcd.io/docs/v3.7/op-guide/recovery/#restoring-with-revision-bump) · etcd-io/website@61bbfdf6a9df2cccb2de7e8fd33f0f8877ba3ae1 · `content/en/docs/v3.7/op-guide/recovery.md`（Restoring with revision bump）。 [Encrypting Confidential Data at Rest](https://kubernetes.io/docs/tasks/administer-cluster/encrypt-data/) · [Ch.03 WAL, snapshots and recovery](/k8s-handbook/chapters/03-etcd/#wal-snapshots-and-recovery)
 
 </Question>
 
@@ -655,7 +657,9 @@ I start by asking why multiple clusters: blast radius, regional redundancy, tena
 
 ## References
 
-- Docs: [Options for Highly Available Topology](https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/ha-topology/) · [Creating Highly Available Clusters with kubeadm](https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/high-availability/) · [Node Shutdowns](https://kubernetes.io/docs/concepts/cluster-administration/node-shutdown/) · [Taints and Tolerations](https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/) · [PKI certificates and requirements](https://kubernetes.io/docs/setup/best-practices/certificates/) · [Certificate Management with kubeadm](https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-certs/) · [Upgrading kubeadm clusters](https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-upgrade/) · [Compatibility Version](https://kubernetes.io/docs/concepts/cluster-administration/compatibility-version/) · [Operating etcd clusters for Kubernetes](https://kubernetes.io/docs/tasks/administer-cluster/configure-upgrade-etcd/) · [Encrypting Confidential Data at Rest](https://kubernetes.io/docs/tasks/administer-cluster/encrypt-data/)
+- Docs: [Options for Highly Available Topology](https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/ha-topology/) · [Creating Highly Available Clusters with kubeadm](https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/high-availability/) · [Node Shutdowns](https://kubernetes.io/docs/concepts/cluster-administration/node-shutdown/) · [Taints and Tolerations](https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/) · [PKI certificates and requirements](https://kubernetes.io/docs/setup/best-practices/certificates/) · [Certificate Management with kubeadm](https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-certs/) · [Upgrading kubeadm clusters](https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-upgrade/) · [Compatibility Version](https://kubernetes.io/docs/concepts/cluster-administration/compatibility-version/) · [Operating etcd clusters for Kubernetes](https://kubernetes.io/docs/tasks/administer-cluster/configure-upgrade-etcd/) · [etcd v3.7 Disaster recovery（etcd Authors，CC BY 4.0）](https://etcd.io/docs/v3.7/op-guide/recovery/#restoring-with-revision-bump) · etcd-io/website@61bbfdf6a9df2cccb2de7e8fd33f0f8877ba3ae1 · `content/en/docs/v3.7/op-guide/recovery.md`（Restoring with revision bump）。 [Encrypting Confidential Data at Rest](https://kubernetes.io/docs/tasks/administer-cluster/encrypt-data/)
 - Source (v1.37.3): `pkg/controller/nodelifecycle/node_lifecycle_controller.go`（`ComputeZoneState`、`setLimiterInZone`、master disruption mode）· `pkg/controller/nodelifecycle/config/v1alpha1/defaults.go`（50s / 60s）· `cmd/kube-controller-manager/app/options/nodelifecyclecontroller.go`（eviction rates、thresholds）
 - KEPs: KEP-589 Efficient node heartbeats · KEP-2000 Graceful node shutdown · KEP-2268 Non-graceful node shutdown · KEP-4330 Compatibility versions
-- External（未在本 repo `sources/` 中鏡像）: [Version Skew Policy](https://kubernetes.io/releases/version-skew-policy/) · [etcd disaster recovery](https://etcd.io/docs/current/op-guide/recovery/)（`--bump-revision`、`--mark-compacted`）· [Cluster API](https://cluster-api.sigs.k8s.io/) · [Velero](https://velero.io/docs/)
+- Docs: [Version Skew Policy（Kubernetes Authors，CC BY 4.0）](https://kubernetes.io/releases/version-skew-policy/#supported-version-skew)（kubernetes/website@ee8a16e892f40c5da58832f70c85c5cc31f852ca · `content/en/releases/version-skew-policy.md`，Supported version skew）
+- etcd: [etcd v3.7 Disaster recovery（etcd Authors，CC BY 4.0）](https://etcd.io/docs/v3.7/op-guide/recovery/#restoring-with-revision-bump) · etcd-io/website@61bbfdf6a9df2cccb2de7e8fd33f0f8877ba3ae1 · `content/en/docs/v3.7/op-guide/recovery.md`（Restoring with revision bump）。
+- External（未在本 repo `sources/` 中鏡像）: [Cluster API](https://cluster-api.sigs.k8s.io/) · [Velero](https://velero.io/docs/)

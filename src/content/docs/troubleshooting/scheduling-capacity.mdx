@@ -121,6 +121,8 @@ storage-04    Ready,SchedulingDisabled   <none>   3d    v1.36.4
 
 ## Insufficient resources
 
+**Sources:** kubernetes-sigs/cluster-autoscaler@v0.0.0-k8s.v1.37.1 · `pkg/processors/status/eventing_scale_up_processor.go`（`Process`、`ReasonsMessages`）。 kubernetes-sigs/karpenter@v1.15.2 · `pkg/controllers/provisioning/scheduling/nodeclaim.go`（`CanAdd`）與 `nodeclaimtemplate.go`（`ToNodeClaim`）· `pkg/controllers/nodeclaim/lifecycle/launch.go`（`launchNodeClaim`）· `pkg/controllers/disruption/consolidation.go`（`computeConsolidation`）· `pkg/apis/v1/nodepool.go`（`Disruption`、`ConsolidationPolicy`）。
+
 **症狀：** 一個需要 `3500m` CPU 的 ML 推論服務被部署到 4 vCPU 的 node pool。Pod 一直 Pending，而 cluster autoscaler 也**沒有**新增 node，即使 pool 還沒到上限。
 
 **相關架構：** Scheduler 比較的是 Pod 的 requests 和 node 的 **allocatable 減去已排程 Pod 的 requests 總和**。Allocatable = capacity − `kubeReserved` − `systemReserved` − hard eviction threshold。DaemonSet Pod 也佔用 requests。Cluster autoscaler 只有在「新 node 加入後這個 Pod 就能排上去」時才擴展，它用 node 範本模擬這件事。見 [Ch.04 Resource requests and NodeResourcesFit](/k8s-handbook/chapters/04-scheduler/#resource-requests-and-noderesourcesfit)。
@@ -130,7 +132,7 @@ storage-04    Ready,SchedulingDisabled   <none>   3d    v1.36.4
 
 - 用 allocatable，不要用 capacity，也不要用使用率。
 - 計算**一台空的新 node** 能放多少：allocatable 減去每台 node 都會有的 DaemonSet requests。
-- Autoscaler 沒有擴展是一個很強的訊號：它認為「加 node 也沒用」。看它的 event。
+- Autoscaler 未擴展時，先讀 event 的原因。CA v1.37.0 的 `NotTriggerScaleUp` 會區分無法排程與略過 node group 的原因，例如 group 已到上限。
 
 </details>
 
@@ -153,8 +155,8 @@ storage-04    Ready,SchedulingDisabled   <none>   3d    v1.36.4
 $ kubectl describe pod -n ml infer-5f6d-q2wz | grep FailedScheduling
 Warning  FailedScheduling  default-scheduler  0/14 nodes are available: 14 Insufficient cpu. preemption: 0/14 nodes are available: 14 No preemption victims found for incoming pod.
 
-$ kubectl get events -n ml --field-selector involvedObject.name=infer-5f6d-q2wz | grep -i scale
-Normal  NotTriggerScaleUp  cluster-autoscaler  pod didn't trigger scale-up: 1 Insufficient cpu
+$ kubectl describe pod -n ml infer-5f6d-q2wz | grep NotTriggerScaleUp
+Normal  NotTriggerScaleUp  45s  cluster-autoscaler  pod didn't trigger scale-up: 1 Insufficient cpu
 
 $ kubectl get node cpu4-01 -o jsonpath='capacity={.status.capacity.cpu} allocatable={.status.allocatable.cpu}{"\n"}'
 capacity=4 allocatable=3920m
@@ -198,7 +200,7 @@ cilium 100m, kube-proxy 100m, node-exporter 100m, log-agent 150m, csi-node 30m  
 <summary>面試追問</summary>
 
 - **為什麼 scheduler 不看實際使用量？** Requests 是保證：scheduler 必須確保所有 Pod 同時用到 requests 時都放得下。用使用量排程會在尖峰時互相擠壓。
-- **Karpenter 和 cluster autoscaler 對這個情況的反應有什麼不同？** Cluster autoscaler 只能擴展既有 node group 的範本；Karpenter 依 Pod 的需求從允許的 instance type 中挑選，若 NodePool 允許更大的 instance type，它會直接建立一台放得下的 node。見 [Ch.12 Scheduling and autoscaling interactions](/k8s-handbook/chapters/12-resources-autoscaling/#scheduling-and-autoscaling-interactions)。
+- **Karpenter 和 cluster autoscaler 對這個情況的反應有什麼不同？** Cluster autoscaler 只能擴展既有 node group 的範本；Karpenter v1.15.2 會把符合 Pod 需求、且 NodePool 允許的 instance types 列入候選。實際能否啟動較大的 node 仍取決於 provider 的 offerings。見 [Ch.12 Scheduling and autoscaling interactions](/k8s-handbook/chapters/12-resources-autoscaling/#scheduling-and-autoscaling-interactions)。
 - **`No preemption victims found` 是什麼意思？** 即使刪除所有較低 priority 的 Pod，這個 Pod 仍然放不下（或沒有可以被搶佔的 Pod）。
 
 </details>

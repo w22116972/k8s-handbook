@@ -101,7 +101,7 @@ API server 用兩層機制保護自己：
 - 一次全叢集 `LIST pods` 在 150,000 Pods 時要序列化數百 MB 的資料，API server 在送出前要在記憶體中持有它。
 - **一致性 LIST**（未指定 `resourceVersion`）在過去一律打 etcd；`ConsistentListFromCache`（已 GA）讓 API server 在確認 watch cache 已追上 etcd 當前 revision 後，從 cache 回應（[Ch.02 resourceVersion semantics](/k8s-handbook/chapters/02-api-server/#resourceversion-semantics-for-reads)）。
 - **分頁**（`limit` / `continue`）降低單次 response 大小；`ListFromCacheSnapshot`（v1.34 beta 預設啟用）讓 cache 為分頁 LIST 保留快照，使後續頁面也能從 cache 服務。
-- **Label / field selectors 不會讓 LIST 變便宜很多**：API server 仍要掃描該資源的所有物件再過濾（watch cache 只對少數欄位建立索引；哪些欄位有索引依資源而定，pod registry 的原始碼不在本 repo 的 sparse checkout 中，**未驗證**）。
+- **索引可減少 LIST 的候選物件**：v1.37.3 的 Pod storage 為 `spec.nodeName` 註冊欄位索引。從 watch cache 讀取最新快照時，等值條件如 `spec.nodeName=worker-01` 可先用索引取候選物件，再套用完整 selector。沒有命中索引時，cache 按資源或 namespace 的 key prefix 取候選物件再過濾。
 
 **為什麼 watch 相對便宜但仍有上限**：
 
@@ -141,7 +141,7 @@ DB 成長的來源：
 
 ### etcd disk latency
 
-每個寫入在 leader 與 followers 上都要寫 WAL 並 **fsync**，然後 commit 到 bbolt backend。磁碟延遲直接決定寫入延遲（[Ch.03](/k8s-handbook/chapters/03-etcd/)）。
+寫入需要多數成員持久化 Raft log。etcd 也會將已提交的狀態寫到 bbolt backend。WAL 同步與 backend commit 的磁碟延遲會影響寫入表現（[Ch.03](/k8s-handbook/chapters/03-etcd/)）。
 
 | Metric                                          | 健康參考（etcd 社群常用的經驗值） |
 | ----------------------------------------------- | --------------------------------- |
@@ -149,7 +149,7 @@ DB 成長的來源：
 | `etcd_disk_backend_commit_duration_seconds` p99 | < 25ms                            |
 | `etcd_server_leader_changes_seen_total`         | 不應持續增加                      |
 
-經驗值來自 etcd 社群的硬體建議，本 repo 未鏡像 etcd 的效能文件（**未驗證**）。延遲升高的常見原因：共享磁碟或 burst credits 用盡（[etcd disk latency](/k8s-handbook/troubleshooting/control-plane/#etcd-disk-latency)）、同一主機上的其他 I/O（stacked 拓撲時的 API server log、備份）、defrag 期間。延遲持續過高會造成 leader 選舉、API 寫入逾時、controllers 的 Lease 續約失敗。
+10 ms 與 25 ms 是 etcd v3.7 FAQ 排查磁碟是否過慢的 p99 參考值。延遲升高的常見原因：共享磁碟或 burst credits 用盡（[etcd disk latency](/k8s-handbook/troubleshooting/control-plane/#etcd-disk-latency)）、同一主機上的其他 I/O（stacked 拓撲時的 API server log、備份）、defrag 期間。延遲持續過高會造成 leader 選舉、API 寫入逾時、controllers 的 Lease 續約失敗。
 
 ### Scheduler throughput
 
@@ -268,7 +268,7 @@ Churn 的來源與控制：
 
 ### Kubemark and ClusterLoader2
 
-Kubernetes 的規模測試工具都在 `kubernetes/perf-tests` 與主 repo 中，本 repo 未鏡像其原始碼，以下描述來自專案文件（**未驗證**）：
+Kubemark 由 Kubernetes 主 repo 維護，ClusterLoader2 由 `kubernetes/perf-tests` 維護。
 
 | 工具               | 是什麼                                                                                                    | 能測什麼                                                                        | **不能**測什麼                                             |
 | ------------------ | --------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | ---------------------------------------------------------- |
@@ -276,20 +276,20 @@ Kubernetes 的規模測試工具都在 `kubernetes/perf-tests` 與主 repo 中�
 | **ClusterLoader2** | 宣告式的負載測試框架：以設定檔描述要建立的物件與節奏，並在測試中收集 measurements                         | 依 SLO 衡量 API 延遲、Pod startup latency 等；可對真實叢集或 Kubemark 叢集執行  | 本身不決定叢集是真實或模擬；結果的意義取決於跑在哪種叢集上 |
 
 :::caution[模擬的控制平面規模 ≠ 真實的資料平面效能]
-Kubemark 證明的是「控制平面能處理 5,000 個 nodes 的 API 負載」，**不是**「5,000 個 nodes 的叢集網路、DNS、儲存都能正常運作」。Hollow kubelet 不 pull image、不建 sandbox、不呼叫 CNI；hollow kube-proxy 不寫 iptables 規則。真實叢集還要面對：CNI IP 分配速度、雲端 API 速率限制、image registry 頻寬、conntrack 與 iptables 規則數量、DNS QPS。資料平面的規模必須在真實 nodes 上測試。
+Kubemark 可用來測試控制平面承受特定 API 負載的能力。Kubernetes v1.37.3 的 hollow kubelet 使用 fake CRI runtime 模擬 sandbox 與容器操作，但可透過預設開啟的 `--use-host-image-service` 使用 host 的 image service。Hollow kube-proxy 的 `FakeProxier` 不寫 iptables 規則。真實叢集還要面對：CNI IP 分配速度、雲端 API 速率限制、image registry 頻寬、conntrack 與 iptables 規則數量、DNS QPS。資料平面的規模必須在真實 nodes 上測試。
 :::
 
 ### Scalability metrics and SLOs
 
-Kubernetes 的 scalability SIG 以 **SLI / SLO** 定義「叢集在這個規模下是否健康」，而不是只看「元件有沒有掛」。以下 SLO 數值來自 SIG Scalability 的文件（本 repo 未鏡像，**未驗證**），概念重點是：
+Kubernetes 的 scalability SIG 以 **SLI / SLO** 定義「叢集在這個規模下是否健康」，而不是只看「元件有沒有掛」。以下是 SIG Scalability 對預設 Kubernetes 安裝定義的正式 SLO。API SLO 排除 virtual resources、aggregated resources 與 CRDs。SLI 取最近 5 分鐘的 p99，SLO 以 cluster-day 的 p99 判斷。
 
-| SLI                        | 概念                                                                                                    |
-| -------------------------- | ------------------------------------------------------------------------------------------------------- |
-| Mutating API call latency  | 單一物件寫入的 p99 延遲（SLO 約 1 秒）                                                                  |
-| Read-only API call latency | 單一物件 GET 與 LIST 的 p99 延遲；LIST 依範圍（namespace / cluster）有不同的門檻                        |
-| Pod startup latency        | 從 Pod 建立到所有 containers 啟動並被 watch 觀察到的 p99（**不含 image pull** 等可變因素），SLO 約 5 秒 |
+| SLI                        | 概念                                                                                                                         |
+| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| Mutating API call latency  | 單一物件寫入，按 resource、verb 分組，SLO ≤ 1 秒                                                                             |
+| Read-only API call latency | 非串流讀取，按 resource、scope 分組。單一物件 ≤ 1 秒，namespace / cluster 範圍 ≤ 30 秒                                       |
+| Pod startup latency        | 可排程的 stateless Pod，從建立到 watch 觀察到所有 containers 已啟動。扣除 image pull 與 init containers 執行時間，SLO ≤ 5 秒 |
 
-對應的 metrics：`apiserver_request_duration_seconds`（依 verb、resource、scope）、`scheduler_pod_scheduling_sli_duration_seconds`、kubelet 的 Pod 啟動 metrics。用它們建立 dashboard 與告警，比監控「CPU 使用率」更能反映使用者感受到的控制平面健康度。
+相關 metrics 包含 `apiserver_request_duration_seconds`（依 verb、resource、scope）、`scheduler_pod_scheduling_sli_duration_seconds`、kubelet 的 Pod 啟動 metrics。用它們建立 dashboard 與告警，比監控「CPU 使用率」更能反映使用者感受到的控制平面健康度。
 
 ### Capacity planning methodology
 
@@ -393,7 +393,7 @@ There isn't one number — cost is roughly objects times change rate times watch
 <Question id="scale-002">
 <Fragment slot="answer">
 
-A LIST has to gather and serialize every matching object in one response, held in API server memory; a cluster-wide Pod list in a big cluster is hundreds of megabytes. Label selectors don't help much, because the server still scans all objects of that type. Consistent lists used to always hit etcd; now the watch cache serves them once it's confirmed current, and pagination plus cache snapshots let paged lists come from cache too. A watch costs one event per relevant change after the initial state, which is why informers do one LIST and then watch instead of polling. But every watcher gets its own copy of every event, so a DaemonSet that watches all Pods multiplies events by node count — per-node agents should filter by node name like the kubelet does. When the API server restarts, every informer relists at once; streaming lists, on by default since 1.34, send the initial state as watch events instead of one huge response.
+A LIST has to gather and serialize every matching object in one response, held in API server memory; a cluster-wide Pod list in a big cluster is hundreds of megabytes. With Kubernetes 1.37.3, an exact Pod node-name selector can narrow candidates through a watch-cache index. Without a usable index, the cache filters candidates in the requested key range. Consistent lists used to always hit etcd; now the watch cache serves them once it's confirmed current, and pagination plus cache snapshots let paged lists come from cache too. A watch costs one event per relevant change after the initial state, which is why informers do one LIST and then watch instead of polling. But every watcher gets its own copy of every event, so a DaemonSet that watches all Pods multiplies events by node count — per-node agents should filter by node name like the kubelet does. When the API server restarts, every informer relists at once; streaming lists, on by default since 1.34, send the initial state as watch events instead of one huge response.
 
 </Fragment>
 
@@ -507,7 +507,7 @@ Every node renews a small Lease every 10 seconds, so 5,000 nodes means 500 small
 <Question id="scale-008">
 <Fragment slot="answer">
 
-Kubemark runs hollow nodes: fake kubelets and kube-proxies that register with a real control plane and report status but never run containers. So it tells you how the API server, etcd, scheduler and controllers behave with thousands of nodes and Pods — cheaply, without that many machines. ClusterLoader2 is the load-testing framework: you describe the objects to create and the pace declaratively, and it collects measurements like API call latency and Pod startup latency against SLOs. It can run against a real cluster or a Kubemark cluster. The key distinction is that simulated control plane scale isn't real data plane performance. Hollow nodes don't pull images, create sandboxes, call the CNI, or write iptables rules, so Kubemark says nothing about IP allocation speed, cloud API rate limits, registry bandwidth, conntrack, DNS load or storage. Those need real nodes.
+Kubemark runs hollow nodes: fake kubelets and kube-proxies that register with a real control plane and report status but never run containers. So it tells you how the API server, etcd, scheduler and controllers behave with thousands of nodes and Pods — cheaply, without that many machines. ClusterLoader2 is the load-testing framework: you describe the objects to create and the pace declaratively, and it collects measurements like API call latency and Pod startup latency against SLOs. It can run against a real cluster or a Kubemark cluster. The key distinction is that simulated control plane scale isn't real data plane performance. Hollow nodes use a fake CRI runtime and a no-op proxier. They can use the host image service, but measuring registry throughput, CNI, DNS and storage under real workloads requires real nodes. Those need real nodes.
 
 </Fragment>
 
@@ -519,7 +519,7 @@ Kubemark runs hollow nodes: fake kubelets and kube-proxies that register with a 
 
 **Common mistakes:** 把 Kubemark 的結果當成整個叢集的規模證明。
 
-**Sources:** [kubernetes/perf-tests](https://github.com/kubernetes/perf-tests)（未鏡像）· Kubemark 文件（未鏡像）
+**Sources:** kubernetes/kubernetes@v1.37.3 · `cmd/kubemark/app/hollow_node.go`（`run`、`use-host-image-service`）與 `pkg/proxy/kubemark/hollow_proxy.go`（`NewHollowProxy`、`FakeProxier`）。kubernetes/perf-tests@b853d62e6d1fb6c77506faf3d1e041ff25a6bed7 · `clusterloader2/README.md`（Test definition、Flags、Measurement）。
 
 </Question>
 
@@ -538,7 +538,7 @@ I start from SLOs, because "enough capacity" only means something against a targ
 
 **Common mistakes:** 只看 CPU / memory 使用率；沒有 SLO。
 
-**Sources:** [Considerations for large clusters](https://kubernetes.io/docs/setup/best-practices/cluster-large/) · SIG Scalability SLO 文件（未鏡像）
+**Sources:** [Considerations for large clusters](https://kubernetes.io/docs/setup/best-practices/cluster-large/) · kubernetes/community@a049723a0d247dbb5cdc461d92bc929eb0380f01 · `sig-scalability/slos/slos.md`（Steady state SLIs/SLOs）· `sig-scalability/slos/api_call_latency.md` 與 `pod_startup_latency.md`（Definition）· `sig-scalability/configs-and-limits/thresholds.md`（物件數門檻）。
 
 </Question>
 
@@ -567,7 +567,7 @@ A rollout of a thousand replicas isn't one change — it's thousands of Pod crea
 | --------------------------------------- | ---------------------------------------------------------------- |
 | Kubernetes 的規模就是 node 數量         | 物件數 × churn × watchers；clients 的行為往往是第一個瓶頸        |
 | 5,000 nodes 是硬性上限                  | 是經過測試的範圍，且假設合理的 churn 與 client 行為              |
-| Label selector 讓 LIST 在伺服器端很便宜 | 伺服器仍需掃描所有物件再過濾（少數索引欄位例外）                 |
+| Label selector 讓 LIST 在伺服器端很便宜 | 未命中索引時，伺服器仍需過濾請求範圍內的候選物件                 |
 | Watch 沒有成本                          | 每個事件複製給每個 watcher；DaemonSet agent 的扇出隨 node 數成長 |
 | Scheduler 評估所有 nodes                | 找到足夠的可行 nodes 就停止（自適應百分比，最少 100）            |
 | 加 controller workers 一定更快          | API server 是共享瓶頸；先確認它有餘裕                            |
@@ -578,7 +578,11 @@ A rollout of a thousand replicas isn't one change — it's thousands of Pod crea
 
 ## References
 
+- Watch cache: kubernetes/kubernetes@v1.37.3 · `pkg/registry/core/pod/strategy.go`（`MatchPod`、`Indexers`）· `pkg/registry/core/pod/storage/storage.go`（`NewStorage`）· `staging/src/k8s.io/apiserver/pkg/storage/selection_predicate.go`（`MatcherIndex`）· `staging/src/k8s.io/apiserver/pkg/storage/cacher/watch_cache.go`（`waitAndGetLatestSnapshot`）與 `cacher.go`（`GetList`）。
+
 - Docs: [Considerations for large clusters](https://kubernetes.io/docs/setup/best-practices/cluster-large/) · [API Priority and Fairness](https://kubernetes.io/docs/concepts/cluster-administration/flow-control/) · [API Concepts](https://kubernetes.io/docs/reference/using-api/api-concepts/) · [Scheduler Performance Tuning](https://kubernetes.io/docs/concepts/scheduling-eviction/scheduler-perf-tuning/) · [Dynamic Admission Control](https://kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/) · [Admission Webhook Good Practices](https://kubernetes.io/docs/concepts/cluster-administration/admission-webhooks-good-practices/) · [Operating etcd clusters for Kubernetes](https://kubernetes.io/docs/tasks/administer-cluster/configure-upgrade-etcd/) · kube-apiserver / kube-controller-manager / kubelet command-line references（`--event-ttl`、`--kube-api-qps`、`--kube-api-burst`）
 - Source (v1.37.3): `pkg/scheduler/schedule_one.go`（`numFeasibleNodesToFind`、`minFeasibleNodesToFind`）· `pkg/scheduler/apis/config/v1/defaults.go`（parallelism 16、QPS 50 / Burst 100）· `pkg/scheduler/metrics/metrics.go` · `staging/src/k8s.io/apiserver/pkg/server/config.go`（inflight 400 / 200）· `staging/src/k8s.io/apiserver/pkg/util/flowcontrol/metrics/metrics.go` · `staging/src/k8s.io/apiserver/pkg/admission/metrics/metrics.go` · `staging/src/k8s.io/apiserver/pkg/features/kube_features.go`（`WatchList`、`ListFromCacheSnapshot`、`SizeBasedListCostEstimate`）· `pkg/features/kube_features.go`（`SchedulerAsyncPreemption`、`OpportunisticBatching`）· `pkg/controller/*/config/v1alpha1/defaults.go`（concurrent syncs）
 - KEPs: KEP-589 Efficient node heartbeats · KEP-1040 API Priority and Fairness · KEP-2340 Consistent reads from cache · KEP-3157 WatchList
-- External（未在本 repo `sources/` 中鏡像，未驗證）: [kubernetes/perf-tests](https://github.com/kubernetes/perf-tests)（Kubemark、ClusterLoader2）· SIG Scalability SLIs / SLOs 文件 · etcd hardware and tuning guides
+- Scalability tools: kubernetes/kubernetes@v1.37.3 · `cmd/kubemark/app/hollow_node.go`（`run`、`use-host-image-service`）與 `pkg/proxy/kubemark/hollow_proxy.go`（`NewHollowProxy`、`FakeProxier`）。kubernetes/perf-tests@b853d62e6d1fb6c77506faf3d1e041ff25a6bed7 · `clusterloader2/README.md`（Test definition、Flags、Measurement）。
+- SIG Scalability: kubernetes/community@a049723a0d247dbb5cdc461d92bc929eb0380f01 · `sig-scalability/slos/slos.md`（Steady state SLIs/SLOs）· `sig-scalability/slos/api_call_latency.md` 與 `pod_startup_latency.md`（Definition）· `sig-scalability/configs-and-limits/thresholds.md`（物件數門檻）。
+- etcd disk latency: etcd-io/website@61bbfdf6a9df2cccb2de7e8fd33f0f8877ba3ae1 · `content/en/docs/v3.7/faq.md`（apply latency、leader heartbeat）與 `content/en/docs/v3.7/op-guide/hardware.md`（Disks）。[etcd v3.7 FAQ（etcd Authors，CC BY 4.0）](https://etcd.io/docs/v3.7/faq/) · [Hardware recommendations（etcd Authors，CC BY 4.0）](https://etcd.io/docs/v3.7/op-guide/hardware/)。

@@ -18,7 +18,7 @@ import { Steps } from '@astrojs/starlight/components';
 - DCGM 監控與 GPU 故障判讀；RDMA / InfiniBand 的基本原理與在 Kubernetes 中的接法。
 
 :::caution[驗證範圍]
-本章的 Kubernetes 部分（device plugins、Topology / CPU / Memory Manager、DRA、GPU 排程規則）已對照 v1.37 的 upstream 文件與原始碼。**Bare-metal 工具（PXE、IPMI、Redfish、Metal3、Ironic）、KVM / QEMU、NVIDIA 軟體堆疊（GPU Operator、Container Toolkit、DCGM）與 RDMA / InfiniBand** 的內容來自各專案的公開文件與一般知識，本 repo 未鏡像其原始碼或文件，屬**未驗證**；細節以各專案的版本文件為準。
+Kubernetes 行為以 v1.37 為準。Bare-metal、虛擬化、GPU 與 RDMA 行為依各節引用的規格與廠商文件，實際能力取決於硬體、驅動及部署版本。
 :::
 
 ## Mental Model
@@ -187,13 +187,13 @@ Device plugin 是 kubelet 的擴充點（`concepts/extend-kubernetes/compute-sto
 - **Extended resources 只能是整數，不能 overcommit**（文件原文）。GPU 只能在 `limits` 指定；只寫 limits 時 requests 自動等於 limits；兩者都寫時必須相等（`tasks/manage-gpus/scheduling-gpus.md`）。所以預設**一個 GPU 只能給一個 container**。
 - **kubelet 重啟時，plugin 必須重新註冊**：kubelet 重啟後 plugin 需要偵測到（例如 `kubelet.sock` 被重新建立）並重新註冊，否則該 resource 的 capacity 會變成 0（[GPU unavailable](/k8s-handbook/troubleshooting/lifecycle-infra/#gpu-unavailable)）。
 - **Unhealthy 裝置**：plugin 透過 `ListAndWatch` 回報某個裝置不健康時，kubelet 減少 **allocatable**，但 **capacity 不變**；已分配到該裝置的 Pods **不會被自動移走**，應用通常會開始失敗。
-- **GPU 共享**：time-slicing（同一 GPU 回報為多個「副本」，沒有記憶體隔離）與 MIG（Multi-Instance GPU，硬體切割成獨立的 GPU instances，有記憶體與運算隔離）是 NVIDIA device plugin 的設定，不是 Kubernetes 本身的功能（**未驗證**，依 NVIDIA 文件）。
+- **GPU 共享**：time-slicing（同一 GPU 回報為多個「副本」，沒有記憶體隔離）與 MIG（Multi-Instance GPU，硬體切割成獨立的 GPU instances，有記憶體與運算隔離）是 NVIDIA device plugin 的設定，不是 Kubernetes 本身的功能。
 
 **GPU resource discovery**：device plugin 只回報「有幾個」。GPU 型號、記憶體大小、driver / CUDA 版本、MIG 設定等屬性由 **GPU Feature Discovery**（搭配 Node Feature Discovery）寫成 node labels（例如 `nvidia.com/gpu.product`），讓 workloads 用 `nodeSelector` / affinity 選擇特定 GPU 型號。
 
 ### NVIDIA GPU Operator and Container Toolkit
 
-GPU Operator 以 Operator 模式管理 GPU node 上的整個軟體堆疊（以下依 NVIDIA 文件，**未驗證**）：
+GPU Operator 以 Operator 模式管理 GPU node 上的整個軟體堆疊（以下以 NVIDIA GPU Operator 26.7 文件為例）：
 
 | 元件（多為 DaemonSets） | 作用                                                                      |
 | ----------------------- | ------------------------------------------------------------------------- |
@@ -278,7 +278,7 @@ CPU Manager `static` 的其他要點：
 
 ### DCGM monitoring
 
-DCGM（Data Center GPU Manager）是 NVIDIA 的 GPU 監控與診斷工具；DCGM Exporter 把它的 fields 匯出成 Prometheus metrics（**未驗證**，依 NVIDIA 文件）。值得監控的類別：
+DCGM（Data Center GPU Manager）是 NVIDIA 的 GPU 監控與診斷工具；DCGM Exporter 把它的 fields 匯出成 Prometheus metrics。值得監控的類別：
 
 | 類別        | 代表性 fields（DCGM 命名）                        | 用途                                                                |
 | ----------- | ------------------------------------------------- | ------------------------------------------------------------------- |
@@ -294,19 +294,19 @@ DCGM（Data Center GPU Manager）是 NVIDIA 的 GPU 監控與診斷工具；DCGM
 
 ### RDMA and InfiniBand fundamentals
 
-**RDMA**（Remote Direct Memory Access）讓一台機器的 NIC 直接讀寫另一台機器的記憶體，**繞過遠端 CPU 與 kernel 網路堆疊**：低延遲（微秒級）、高頻寬、低 CPU 使用。分散式訓練（NCCL all-reduce）與高效能儲存依賴它（以下為一般知識，**未驗證**）。
+**RDMA**（Remote Direct Memory Access）讓一台機器的 NIC 直接讀寫另一台機器的記憶體，**繞過遠端 CPU 與 kernel 網路堆疊**：低延遲（微秒級）、高頻寬、低 CPU 使用。分散式訓練（例如 NCCL all-reduce）與高效能儲存可用它減少複製和通訊開銷。
 
 | 技術           | 傳輸                                     | 特性                                                                                           |
 | -------------- | ---------------------------------------- | ---------------------------------------------------------------------------------------------- |
 | **InfiniBand** | 專用的 IB 網路（交換器、Subnet Manager） | 原生 RDMA、lossless、極低延遲；需要獨立的網路與管理                                            |
-| **RoCE v2**    | 以太網路上的 RDMA（UDP 封裝，可路由）    | 使用既有以太網路基礎設施；需要 lossless 設定（PFC / ECN），否則丟包時效能崩潰                  |
-| GPUDirect RDMA | NIC 直接讀寫 GPU 記憶體                  | 跳過 host 記憶體複製；需要 NIC 與 GPU 在合適的 PCIe 拓撲（最好在同一 PCIe switch / NUMA node） |
+| **RoCE v2**    | 以太網路上的 RDMA（UDP 封裝，可路由）    | 使用既有以太網路基礎設施；PFC 可降低因佇列壅塞造成的丟包，ECN 可回饋壅塞；具體模式依硬體與部署 |
+| GPUDirect RDMA | NIC 直接讀寫 GPU 記憶體                  | 跳過 host 記憶體複製；NIC 與 GPU 的 PCIe root complex 與路徑影響相容性和頻寬                   |
 
 在 Kubernetes 中接入 RDMA：
 
-- **裝置**：RDMA NIC（或其 SR-IOV VFs）透過 device plugin 或 DRA 以 extended resource 提供給 Pods。
+- **裝置**：RDMA NIC（或其 SR-IOV VFs）透過 device plugin 以 extended resource 提供給 Pods，也可由支援的 DRA driver 以 ResourceClaim 分配。
 - **網路**：Pod 的主要網路（CNI，[Ch.08](/k8s-handbook/chapters/08-networking/)）走一般以太網路；RDMA 網路通常是**第二個介面**，透過 Multus 等 meta-CNI 附加（SR-IOV CNI、host-device 等）。
-- **拓撲**：GPU 與 RDMA NIC 要在同一個 NUMA node / PCIe switch 下，GPUDirect 才有效；這又回到 Topology Manager 的對齊問題。
+- **拓撲**：GPU 與 RDMA NIC 的 PCIe 路徑會影響相容性與頻寬。NVIDIA 列出的主要拓撲條件是共享 PCIe root complex；同一 PCIe switch 通常表現較好。NUMA 對齊可協助配置，但不能單憑 NUMA 判斷 PCIe 路徑。
 - **權限**：RDMA 需要存取 `/dev/infiniband` 與鎖定記憶體（`memlock` ulimit / `IPC_LOCK` capability）。
 
 ## Component Interactions
@@ -398,7 +398,7 @@ It starts out of band. The server's BMC — a separate controller with its own n
 
 **Common mistakes:** 把 BMC 與主機 OS 混為一談；忘記 UEFI 與 BIOS 的開機檔不同。
 
-**Sources:** Metal3、Ironic、iPXE、DMTF Redfish 文件（未鏡像，未驗證）· [Ch.06 TLS bootstrap](/k8s-handbook/chapters/06-kubelet/#node-registration-and-tls-bootstrap)
+**Sources:** [Metal3 Provisioning](https://book.metal3.io/bmo/provisioning) · [Metal3 Supported Hardware](https://book.metal3.io/bmo/supported_hardware.html) · [iPXE Chainloading](https://ipxe.org/howto/chainloading)· [Ch.06 TLS bootstrap](/k8s-handbook/chapters/06-kubelet/#node-registration-and-tls-bootstrap)
 
 </Question>
 
@@ -417,7 +417,7 @@ IPMI is the older standard: a binary protocol, usually over UDP port 623, with a
 
 **Common mistakes:** 說 Redfish 只是 IPMI 的新版本號；忽略 BMC 的安全風險。
 
-**Sources:** DMTF Redfish 規格、IPMI v2.0 規格（未鏡像，未驗證）
+**Sources:** [DMTF Redfish](https://www.dmtf.org/standards/redfish) · [Ironic IPMI driver](https://docs.openstack.org/ironic/latest/admin/drivers/ipmitool.html)
 
 </Question>
 
@@ -436,7 +436,7 @@ KVM is a Linux kernel module that uses the CPU's hardware virtualization, VT-x o
 
 **Common mistakes:** 說 QEMU 與 KVM 是同一個東西；說 nested virtualization 沒有效能損失。
 
-**Sources:** KVM、QEMU 文件（未鏡像，未驗證）
+**Sources:** [Linux KVM API](https://docs.kernel.org/virt/kvm/api.html) · [QEMU System Emulation](https://www.qemu.org/docs/master/system/introduction.html)
 
 </Question>
 
@@ -474,7 +474,7 @@ The GPU Operator manages the whole GPU software stack on each node as DaemonSets
 
 **Common mistakes:** 把 driver 打包進應用 image；忽略 validator 的角色。
 
-**Sources:** NVIDIA GPU Operator、Container Toolkit 文件（未鏡像，未驗證）· [Device Plugins](https://kubernetes.io/docs/concepts/extend-kubernetes/compute-storage-net/device-plugins/)
+**Sources:** [NVIDIA GPU Operator 26.7 Getting Started](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/26.7/getting-started.html) · [NVIDIA Container Toolkit Architecture](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/arch-overview.html) · [NVIDIA GPU time-slicing](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/26.7/gpu-sharing.html)· [Device Plugins](https://kubernetes.io/docs/concepts/extend-kubernetes/compute-storage-net/device-plugins/)
 
 </Question>
 
@@ -531,14 +531,14 @@ I monitor GPUs through DCGM, usually via the DCGM exporter into Prometheus, whic
 
 **Common mistakes:** 只看 GPU utilization；不把硬體錯誤連到 cordon / drain 流程。
 
-**Sources:** NVIDIA DCGM、DCGM Exporter 文件（未鏡像，未驗證）· `pkg/features/kube_features.go`（`KubeletPodResourcesGet`）
+**Sources:** [NVIDIA DCGM Exporter](https://docs.nvidia.com/datacenter/cloud-native/gpu-telemetry/latest/dcgm-exporter.html) · [DCGM Exporter Kubernetes transformation](https://github.com/NVIDIA/dcgm-exporter/blob/main/internal/pkg/transformation/kubernetes.go)· `pkg/features/kube_features.go`（`KubeletPodResourcesGet`）
 
 </Question>
 
 <Question id="infra-009">
 <Fragment slot="answer">
 
-RDMA lets a NIC read and write another machine's memory directly, bypassing the remote CPU and kernel network stack, which gives microsecond latency, high bandwidth and low CPU use — what NCCL collectives in distributed training and high-performance storage rely on. InfiniBand is a dedicated fabric with native RDMA, lossless by design, managed by a subnet manager. RoCE v2 carries RDMA over routable Ethernet, reusing existing infrastructure, but it needs lossless configuration with PFC and ECN or performance collapses under loss. GPUDirect RDMA lets the NIC access GPU memory directly, which only works well when the NIC and GPU share a PCIe switch or NUMA node. In Kubernetes, the Pod's primary network still comes from the normal CNI. The RDMA NIC or its SR-IOV virtual functions are exposed as an extended resource through a device plugin or DRA and attached as a second interface through Multus. Topology alignment and locked-memory limits matter too.
+RDMA lets a NIC read and write another machine's memory directly, bypassing the remote CPU and kernel network stack, which gives microsecond latency, high bandwidth and low CPU use — which can benefit NCCL collectives in distributed training and high-performance storage. InfiniBand is a dedicated fabric with native RDMA, lossless by design, managed by a subnet manager. RoCE v2 carries RDMA over routable Ethernet, reusing existing infrastructure, but deployments may use PFC to limit queue drops and ECN to signal congestion. GPUDirect RDMA lets the NIC access GPU memory directly, which depends on the PCIe path. NVIDIA documents a shared root complex as the main topology requirement, and a shared switch is often the fastest path. In Kubernetes, the Pod's primary network still comes from the normal CNI. The RDMA NIC or its SR-IOV virtual functions are exposed as an extended resource through a device plugin or assigned through a compatible DRA driver and attached as a second interface through Multus. Topology alignment and locked-memory limits matter too.
 
 </Fragment>
 
@@ -546,11 +546,11 @@ RDMA lets a NIC read and write another machine's memory directly, bypassing the 
 
 **Visual:** [RDMA and InfiniBand fundamentals](#rdma-and-infiniband-fundamentals)
 
-**Follow-ups:** 為什麼 RoCE 需要 lossless？· GPUDirect 為什麼依賴 PCIe 拓撲？· Multus 的角色？
+**Follow-ups:** RoCE 的 lossy 與 lossless 配置如何處理壅塞？· GPUDirect 為什麼依賴 PCIe 拓撲？· Multus 的角色？
 
 **Common mistakes:** 說 RDMA 走 Pod 的主要 CNI 網路；忽略 NUMA / PCIe 拓撲。
 
-**Sources:** NVIDIA networking、Multus、SR-IOV network device plugin 文件（未鏡像，未驗證）
+**Sources:** [NVIDIA GPUDirect RDMA，Supported Systems](https://docs.nvidia.com/cuda/gpudirect-rdma/) · [NVIDIA PeerDirect](https://networking-docs.nvidia.com/doca/sdk/NVIDIA-PeerDirect) · [NVIDIA RoCE modes](https://docs.nvidia.com/networking-ethernet-software/nvue-reference/Set-and-Unset-Commands/QoS/) · [SR-IOV Network Device Plugin，Multus](https://github.com/k8snetworkplumbingwg/sriov-network-device-plugin#option-1---multus)
 
 </Question>
 
@@ -593,4 +593,5 @@ I'd go bottom-up because each layer depends on the one below. First the hardware
 - Kubernetes docs: [Device Plugins](https://kubernetes.io/docs/concepts/extend-kubernetes/compute-storage-net/device-plugins/) · [Schedule GPUs](https://kubernetes.io/docs/tasks/manage-gpus/scheduling-gpus/) · [Control Topology Management Policies on a node](https://kubernetes.io/docs/tasks/administer-cluster/topology-manager/) · [Control CPU Management Policies on the Node](https://kubernetes.io/docs/tasks/administer-cluster/cpu-management-policies/) · [Utilizing the NUMA-aware Memory Manager](https://kubernetes.io/docs/tasks/administer-cluster/memory-manager/) · [Dynamic Resource Allocation](https://kubernetes.io/docs/concepts/resource-management/dynamic-resource-allocation/)
 - Source (v1.37.3): `pkg/features/kube_features.go`（`DynamicResourceAllocation`、`DRAExtendedResource`、`DRAPrioritizedList`、`DRAResourceClaimDeviceStatus`、`DRADeviceTaints`、`DRAPartitionableDevices`、`DRAConsumableCapacity`、`KubeletPodResourcesGet`）
 - KEPs: KEP-3573 Device plugin · KEP-4009 CDI devices in the device plugin API · KEP-693 Topology Manager · KEP-1769 Memory Manager · KEP-4622 Topology Manager `max-allowable-numa-nodes` · KEP-3063 Dynamic Resource Allocation · KEP-4381 DRA structured parameters · KEP-5004 DRA extended resource · KEP-4671 Gang scheduling
-- External（未在本 repo `sources/` 中鏡像，未驗證）: [Metal3](https://metal3.io/) · [OpenStack Ironic](https://docs.openstack.org/ironic/latest/) · [iPXE](https://ipxe.org/) · [DMTF Redfish](https://www.dmtf.org/standards/redfish) · [KVM](https://linux-kvm.org/) · [QEMU](https://www.qemu.org/docs/master/) · [NVIDIA GPU Operator](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/) · [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/) · [NVIDIA DCGM](https://docs.nvidia.com/datacenter/dcgm/latest/) · [Container Device Interface](https://github.com/cncf-tags/container-device-interface) · [Multus CNI](https://github.com/k8snetworkplumbingwg/multus-cni)
+- Bare-metal / virtualization: [Metal3 Provisioning](https://book.metal3.io/bmo/provisioning) · [Metal3 Supported Hardware](https://book.metal3.io/bmo/supported_hardware.html) · [iPXE Chainloading](https://ipxe.org/howto/chainloading) · [DMTF Redfish](https://www.dmtf.org/standards/redfish) · [Ironic IPMI driver](https://docs.openstack.org/ironic/latest/admin/drivers/ipmitool.html) · [Linux KVM API](https://docs.kernel.org/virt/kvm/api.html) · [QEMU System Emulation](https://www.qemu.org/docs/master/system/introduction.html)。
+- GPU / RDMA: [NVIDIA GPU Operator 26.7 Getting Started](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/26.7/getting-started.html) · [NVIDIA Container Toolkit Architecture](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/arch-overview.html) · [NVIDIA GPU time-slicing](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/26.7/gpu-sharing.html) · [NVIDIA DCGM Exporter](https://docs.nvidia.com/datacenter/cloud-native/gpu-telemetry/latest/dcgm-exporter.html) · [DCGM Exporter Kubernetes transformation](https://github.com/NVIDIA/dcgm-exporter/blob/main/internal/pkg/transformation/kubernetes.go) · [NVIDIA GPUDirect RDMA，Supported Systems](https://docs.nvidia.com/cuda/gpudirect-rdma/) · [NVIDIA PeerDirect](https://networking-docs.nvidia.com/doca/sdk/NVIDIA-PeerDirect) · [NVIDIA RoCE modes](https://docs.nvidia.com/networking-ethernet-software/nvue-reference/Set-and-Unset-Commands/QoS/) · [SR-IOV Network Device Plugin，Multus](https://github.com/k8snetworkplumbingwg/sriov-network-device-plugin#option-1---multus)。

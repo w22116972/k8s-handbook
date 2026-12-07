@@ -587,7 +587,10 @@ $ kubectl exec -n data ingestor-74c6-p8x1 -- du -sh /tmp/debug
 
 - 兩個症狀訊息一樣，但可能是**不同層**的限制。先分開它們。
 - 對應用程式：讀 `/proc/<pid>/limits` 的 `Max open files`，並和 `/proc/<pid>/fd` 的數量比較。
-- 對 `kubectl logs -f`：這條路徑是 kubelet 在 node 上用 inotify 監看 log 檔，所以要看 **node 上的 inotify 限制**。
+- 對 `kubectl logs -f`：v1.37.3 的 kubelet 讀到 log 檔 EOF、仍需 follow 時，`cri-client` 會建立 fsnotify watcher 監看該檔所在的目錄。Linux backend 呼叫 `InotifyInit1`，所以要查 **node 上的 inotify 限制**。
+
+**Sources:** kubernetes/kubernetes@v1.37.3 · `pkg/kubelet/kuberuntime/kuberuntime_logs.go`（`ReadLogs`）· `staging/src/k8s.io/cri-client/pkg/logs/logs.go`（`ReadLogs`）· `vendor/github.com/fsnotify/fsnotify/backend_inotify.go`（`newBackend`）。Linux v6.12 的初始 user namespace 預設 128 個 instances，部署可用 sysctl 覆寫。[Linux v6.12 inotify_user_setup](https://github.com/torvalds/linux/blob/v6.12/fs/notify/inotify/inotify_user.c#L797-L818)。
+
 - 什麼改變了？containerd 升級。
 
 </details>
@@ -624,6 +627,7 @@ node-08$ sysctl fs.inotify.max_user_instances
 fs.inotify.max_user_instances = 128
 node-08$ find /proc/*/fd -lname 'anon_inode:inotify' 2>/dev/null | wc -l
 128
+# 此模擬 node 使用 128 作為上限。
 # 這台 node 上有 60 個 Pod 帶 config-reloader sidecar，每個建立 2 個 inotify instance
 ```
 
@@ -635,7 +639,7 @@ node-08$ find /proc/*/fd -lname 'anon_inode:inotify' 2>/dev/null | wc -l
 兩個獨立的根因，症狀訊息相同：
 
 1. **應用程式**：containerd 2.x 的 node 上，容器繼承 soft limit 1024。Python 不會自動把 soft limit 提高到 hard limit，尖峰時的連線數超過 1024，`accept()` 回傳 `EMFILE`。在 containerd 1.7 的 node 上 limit 是 1048576，所以從來沒有發生過。
-2. **`kubectl logs -f`**：node 上的 inotify instances 被大量 config-reloader sidecar 用完（預設上限 128，以 user 為單位；容器內的 root 和 host 上的 root 在沒有 user namespace 時是同一個 user）。kubelet 為了 follow log 需要建立新的 inotify instance 而失敗。
+2. **`kubectl logs -f`**：node 上的 inotify instances 被大量 config-reloader sidecar 用完（此模擬 node 上限為 128，以 user 為單位；容器內的 root 和 host 上的 root 在沒有 user namespace 時是同一個 user）。kubelet 為了 follow log 需要建立新的 inotify instance 而失敗。
 
 </details>
 

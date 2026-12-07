@@ -110,7 +110,7 @@ CSI（Container Storage Interface）是 container orchestrator 與儲存 driver 
 ```mermaid
 sequenceDiagram
   accTitle: From PVC creation to a running Pod with WaitForFirstConsumer
-  accDescr: A user creates a PVC and a Pod. The scheduler's VolumeBinding plugin filters nodes by topology and capacity, picks a node, and writes the selected-node annotation onto the PVC. The PV controller marks the claim with the provisioner name. external-provisioner sees the PVC, calls CreateVolume with that node's topology, and creates a PV that kube-apiserver binds to the PVC. The scheduler then binds the Pod to the node. The attach/detach controller creates a VolumeAttachment, external-attacher calls ControllerPublishVolume and sets attached to true. The kubelet waits for the attachment, calls NodeStageVolume once per node to format and mount the device at a staging path, then NodePublishVolume to bind-mount it into the Pod's directory, and starts the containers.
+  accDescr: A user creates a PVC and a Pod. The scheduler's VolumeBinding plugin filters nodes by topology and capacity, picks a node, and writes the selected-node annotation onto the PVC. The PV controller marks the claim with the provisioner name. external-provisioner sees the PVC, calls CreateVolume with that node's topology, and creates a PV that kube-apiserver binds to the PVC. The scheduler then binds the Pod to the node. The attach/detach controller creates a VolumeAttachment, external-attacher calls ControllerPublishVolume and sets attached to true. The kubelet waits for the attachment, calls NodeStageVolume at a shared node path when the driver supports staging, then NodePublishVolume to bind-mount it into the Pod's directory, and starts the containers.
   autonumber
   participant A as kube-apiserver
   participant S as kube-scheduler
@@ -132,21 +132,21 @@ sequenceDiagram
   T->>T: ControllerPublishVolume
   T->>A: status.attached = true
   A--)K: watch Pod and attachment
-  K->>N: NodeStageVolume (format + mount at staging path)
+  K->>N: NodeStageVolume (if STAGE_UNSTAGE_VOLUME is supported)
   K->>N: NodePublishVolume (bind mount into Pod)
   Note over K: containers start
 ```
 
 逐步對應的 CSI 呼叫：
 
-| 步驟      | CSI RPC                   | 觸發者                                       | 作用範圍         | 典型動作                                                                                         |
-| --------- | ------------------------- | -------------------------------------------- | ---------------- | ------------------------------------------------------------------------------------------------ |
-| Provision | `CreateVolume`            | external-provisioner（看到 PVC）             | Cluster          | 在雲端 / 陣列上建立 volume，回傳 `volume_id` 與 topology                                         |
-| Attach    | `ControllerPublishVolume` | external-attacher（看到 `VolumeAttachment`） | Volume × node    | 把雲端磁碟接到 VM、在陣列上做 LUN masking                                                        |
-| Stage     | `NodeStageVolume`         | kubelet                                      | **每 node 一次** | 找到裝置、必要時 format、mount 到 node 的 global staging 路徑                                    |
-| Publish   | `NodePublishVolume`       | kubelet                                      | **每 Pod 一次**  | 從 staging 路徑 bind mount 到 `/var/lib/kubelet/pods/<uid>/volumes/kubernetes.io~csi/<pv>/mount` |
+| 步驟      | CSI RPC                   | 觸發者                                       | 作用範圍                    | 典型動作                                                                                         |
+| --------- | ------------------------- | -------------------------------------------- | --------------------------- | ------------------------------------------------------------------------------------------------ |
+| Provision | `CreateVolume`            | external-provisioner（看到 PVC）             | Cluster                     | 在雲端 / 陣列上建立 volume，回傳 `volume_id` 與 topology                                         |
+| Attach    | `ControllerPublishVolume` | external-attacher（看到 `VolumeAttachment`） | Volume × node               | 把雲端磁碟接到 VM、在陣列上做 LUN masking                                                        |
+| Stage     | `NodeStageVolume`         | kubelet                                      | **每個 volume / node 共用** | 找到裝置、必要時 format、mount 到 node 的 global staging 路徑                                    |
+| Publish   | `NodePublishVolume`       | kubelet                                      | **每 Pod 一次**             | 從 staging 路徑 bind mount 到 `/var/lib/kubelet/pods/<uid>/volumes/kubernetes.io~csi/<pv>/mount` |
 
-拆成 stage 與 publish 的原因：同一顆 `ReadWriteOnce` volume 在同一台 node 上可以給多個 Pod 用，format 與裝置 mount 只做一次（stage），每個 Pod 只需要一次便宜的 bind mount（publish）。刪除時順序相反：`NodeUnpublishVolume` → `NodeUnstageVolume` → `ControllerUnpublishVolume` →（PVC 刪除且 policy 為 `Delete` 時）`DeleteVolume`。
+拆成 stage 與 publish 的原因：同一顆 `ReadWriteOnce` volume 在同一台 node 上可以給多個 Pod 用。支援 `STAGE_UNSTAGE_VOLUME` 的 driver 可共用該 volume 在 node 上的 staging path，再為每個 Pod publish 至各自的 target path。Stage 與 publish 的具體動作由 driver 決定。刪除時順序相反：`NodeUnpublishVolume` → `NodeUnstageVolume` → `ControllerUnpublishVolume` →（PVC 刪除且 policy 為 `Delete` 時）`DeleteVolume`。
 
 Provisioning 的事件路徑可以直接在 PVC 上看到。PV controller 判斷要交給外部 provisioner 時會發出 `ExternalProvisioning` event（`pkg/controller/volume/persistentvolume/pv_controller.go`）：
 
@@ -160,7 +160,9 @@ Events:
   Normal  Provisioning          12s   ebs.csi.aws.com_csi-controller-7d9…  External provisioner is provisioning volume for claim "shop/data-db-0"
 ```
 
-前兩個 event 的文字來自 v1.37.3 原始碼；`Provisioning` 來自 external-provisioner（未在本 repo 鏡像，格式為近似）。只看到 `ExternalProvisioning` 而沒有 provisioner 的後續 event，代表 **provisioner 沒在跑、沒有 leader、或 driver 名稱不符**。
+前兩個 event 的文字來自 Kubernetes v1.37.3。`Provisioning` 的訊息由 external-provisioner v6.4.1 引用的 controller library 產生。若只看到 `ExternalProvisioning`，可檢查 provisioner 是否運作、是否已有 leader，以及 driver 名稱是否一致。
+
+**Sources:** kubernetes-csi/external-provisioner@v6.4.1 · `pkg/controller/controller.go`（`csiProvisioner.Provision`）· `vendor/sigs.k8s.io/sig-storage-lib-external-provisioner/v13/controller/controller.go`（`provisionClaimOperation`、`provisionVolumeErrorHandling`）。
 
 ### Volume topology and WaitForFirstConsumer
 
@@ -213,6 +215,10 @@ Scheduler 對 volume 的拒絕原因（`pkg/scheduler/framework/plugins/volumebi
 
 實務上 RWO 的「單一 node」限制常常來自**後端本身**（雲端區塊磁碟一次只能接到一台 VM），A/D controller 在 attach 前也會檢查：volume 已接在別台 node 時，新 Pod 收到 `FailedAttachVolume` event，v1.37 的訊息以 `Waiting for detach` 開頭（舊版本的文字是 `Multi-Attach error`，社群仍沿用這個名稱）。
 
+v1.37.3 的 attach/detach controller 查 desired state 裡仍在其他已 attach 節點上使用該卷的 Pods。查不到時，`FailedAttachVolume` 的後半段是 `Volume is already exclusively attached…`。查到時則顯示 `Volume is already used by…`，列出與收件 Pod 同 namespace 的 Pod 名稱，其他 namespace 只顯示數量。
+
+**Sources:** kubernetes/kubernetes@v1.37.3 · `pkg/controller/volume/attachdetach/reconciler/reconciler.go`（`reportMultiAttachError`）· `pkg/volume/util/operationexecutor/operation_executor.go`（`VolumeToAttach.GenerateMsg`、`generateVolumeMsg`）。
+
 ### StatefulSet storage behavior
 
 StatefulSet 的 `volumeClaimTemplates` 為每個 ordinal 建立固定名稱的 PVC：`<template>-<statefulset>-<ordinal>`（例如 `data-db-0`）。
@@ -241,7 +247,7 @@ Attach/detach controller 維護兩份狀態：**desired**（依 Pod 排程推導
 ### Volume limits, expansion and performance attributes
 
 - **每 node 可接的 volume 數**：雲端 VM 能接的磁碟數有上限。CSI driver 透過 `NodeGetInfo` 回報上限，kubelet 寫入 `CSINode.spec.drivers[].allocatable.count`，scheduler 的 `NodeVolumeLimits` plugin 會遵守（`concepts/storage/storage-limits.md`）。`MutableCSINodeAllocatableCount`（v1.36 GA）允許 driver 在執行時更新這個值。
-- **Volume expansion**：StorageClass `allowVolumeExpansion: true` 時，修改 PVC 的 `spec.resources.requests.storage` 會由 external-resizer 呼叫 `ControllerExpandVolume`，必要時 kubelet 再呼叫 `NodeExpandVolume` 擴充檔案系統。`RecoverVolumeExpansionFailure`（v1.34 GA）允許把失敗的擴充請求改回較小（但仍大於原始）的值。
+- **Volume expansion**：StorageClass `allowVolumeExpansion: true` 時，修改 PVC 的 `spec.resources.requests.storage` 會由 external-resizer 呼叫 `ControllerExpandVolume`，driver 回傳 `node_expansion_required` 時，kubelet 再透過 `NodeExpandVolume` 完成 node 端擴容。`RecoverVolumeExpansionFailure`（v1.34 GA）允許把失敗的擴充請求改回較小（但仍大於原始）的值。
 - **VolumeAttributesClass**（v1.34 GA）：把 IOPS、throughput 等**可變的效能屬性**從 StorageClass 分離出來，修改 PVC 的 `volumeAttributesClassName` 就能讓 driver 呼叫 `ControllerModifyVolume` 線上調整，不需要重建 volume（[Storage I/O latency](/k8s-handbook/troubleshooting/storage/#storage-io-latency)）。
 
 ## Component Interactions
@@ -343,14 +349,14 @@ CSI is a gRPC spec between the orchestrator and storage drivers. In Kubernetes, 
 
 **Common mistakes:** 說 kubelet 呼叫 `CreateVolume`；說 A/D controller 直接呼叫雲端 API。
 
-**Sources:** [Volumes — csi](https://kubernetes.io/docs/concepts/storage/volumes/#csi) · [CSI spec](https://github.com/container-storage-interface/spec/blob/master/spec.md)（未鏡像）· [Kubernetes CSI docs](https://kubernetes-csi.github.io/docs/)（未鏡像）
+**Sources:** [Volumes — csi](https://kubernetes.io/docs/concepts/storage/volumes/#csi) · [CSI spec v1.13.0](https://github.com/container-storage-interface/spec/blob/v1.13.0/spec.md)（`spec.md`，Controller 與 Node RPC）· [Kubernetes CSI docs](https://kubernetes-csi.github.io/docs/)（未鏡像）
 
 </Question>
 
 <Question id="stor-003">
 <Fragment slot="answer">
 
-There are four steps. CreateVolume is called by external-provisioner when it sees a PVC for its driver; it creates the volume in the backend, and the provisioner creates the PV. ControllerPublishVolume is called by external-attacher when the attach/detach controller creates a VolumeAttachment because a Pod using the volume was scheduled to a node — it's the cloud "attach disk to VM" step. Then the kubelet on that node calls NodeStageVolume once per node per volume: find the device, format it if needed, and mount it at a global staging path. Finally NodePublishVolume runs once per Pod, bind-mounting from the staging path into the Pod's volume directory. Stage and publish are split so a ReadWriteOnce volume used by several Pods on one node is formatted and mounted only once. Teardown runs in reverse: unpublish, unstage, controller unpublish, and finally DeleteVolume if the reclaim policy is Delete.
+There are four steps. CreateVolume is called by external-provisioner when it sees a PVC for its driver; it creates the volume in the backend, and the provisioner creates the PV. ControllerPublishVolume is called by external-attacher when the attach/detach controller creates a VolumeAttachment because a Pod using the volume was scheduled to a node — it's the cloud "attach disk to VM" step. If the driver supports staging, the kubelet calls NodeStageVolume to prepare a path shared by Pods on that node. NodePublishVolume then exposes the volume at each Pod's target path. Teardown runs in reverse: unpublish, unstage, controller unpublish, and finally DeleteVolume if the reclaim policy is Delete.
 
 </Fragment>
 
@@ -362,7 +368,7 @@ There are four steps. CreateVolume is called by external-provisioner when it see
 
 **Common mistakes:** 把 attach 與 mount 混為一談；說每個 Pod 都會重新 format。
 
-**Sources:** [CSI spec](https://github.com/container-storage-interface/spec/blob/master/spec.md)（未鏡像）· `pkg/controller/volume/attachdetach/` · `pkg/kubelet/volumemanager/`
+**Sources:** [CSI spec v1.13.0](https://github.com/container-storage-interface/spec/blob/v1.13.0/spec.md)（`spec.md`，Controller 與 Node RPC）· `pkg/controller/volume/attachdetach/` · `pkg/kubelet/volumemanager/`
 
 </Question>
 
@@ -519,4 +525,5 @@ Two reasons usually. The first is that the PVC is still in use: PVCs carry the p
 - Docs: [Persistent Volumes](https://kubernetes.io/docs/concepts/storage/persistent-volumes/) · [Storage Classes](https://kubernetes.io/docs/concepts/storage/storage-classes/) · [Dynamic Volume Provisioning](https://kubernetes.io/docs/concepts/storage/dynamic-provisioning/) · [Volumes — csi](https://kubernetes.io/docs/concepts/storage/volumes/#csi) · [Storage Capacity](https://kubernetes.io/docs/concepts/storage/storage-capacity/) · [Node-specific Volume Limits](https://kubernetes.io/docs/concepts/storage/storage-limits/) · [Volume Attributes Classes](https://kubernetes.io/docs/concepts/storage/volume-attributes-classes/) · [StatefulSets](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/) · [Configure a Security Context](https://kubernetes.io/docs/tasks/configure-pod-container/security-context/)
 - Source (v1.37.3): `pkg/controller/volume/persistentvolume/pv_controller.go`（`WaitForFirstConsumer`、`ExternalProvisioning`、`rescheduleProvisioning`）· `pkg/controller/volume/persistentvolume/pv_controller_base.go`（`volume.kubernetes.io/storage-provisioner`）· `pkg/controller/volume/attachdetach/reconciler/reconciler.go`（`maxWaitForUnmountDuration`）· `pkg/controller/volume/attachdetach/metrics/metrics.go`（`out-of-service`）· `pkg/scheduler/framework/plugins/volumebinding/binder.go`（拒絕原因）· `pkg/kubelet/volumemanager/` · `pkg/features/kube_features.go`（`SELinuxMount`、`SELinuxChangePolicy`、`VolumeAttributesClass`、`MutableCSINodeAllocatableCount`、`RecoverVolumeExpansionFailure`）
 - KEPs: KEP-557 CSI topology · KEP-1472 Storage capacity tracking · KEP-2485 ReadWriteOncePod · KEP-2268 Non-graceful node shutdown · KEP-3751 VolumeAttributesClass · KEP-1710 SELinux relabeling · KEP-2644 Honor PV reclaim policy
-- External（未在本 repo `sources/` 中鏡像）: [CSI spec](https://github.com/container-storage-interface/spec/blob/master/spec.md) · [Kubernetes CSI developer docs](https://kubernetes-csi.github.io/docs/)（sidecars、node-driver-registrar）
+- CSI: container-storage-interface/spec@v1.13.0 · `spec.md`（CreateVolume、ControllerPublishVolume、NodeStageVolume、NodePublishVolume、ControllerExpandVolume、NodeExpandVolume）。 kubernetes-csi/external-provisioner@v6.4.1 · `pkg/controller/controller.go`（`csiProvisioner.Provision`）· `vendor/sigs.k8s.io/sig-storage-lib-external-provisioner/v13/controller/controller.go`（`provisionClaimOperation`、`provisionVolumeErrorHandling`）。
+- Attach / resize: kubernetes-csi/external-attacher@v4.13.1 · `pkg/controller/csi_handler.go`（`syncAttach`）與 `pkg/attacher/attacher.go`（`Attach`）。kubernetes-csi/external-resizer@v2.3.1 · `pkg/resizer/csi_resizer.go`（`Resize`）與 `pkg/csi/client.go`（`Expand`）。

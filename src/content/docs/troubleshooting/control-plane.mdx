@@ -333,6 +333,8 @@ cp-3 的 etcd member 從兩週前就因為磁碟滿而 crash loop，但只有「
 
 ## etcd disk latency
 
+**Sources:** etcd-io/website@61bbfdf6a9df2cccb2de7e8fd33f0f8877ba3ae1 · `content/en/docs/v3.7/faq.md`（apply latency、leader heartbeat）與 `content/en/docs/v3.7/op-guide/hardware.md`（Disks）。[etcd v3.7 FAQ（etcd Authors，CC BY 4.0）](https://etcd.io/docs/v3.7/faq/) · [Hardware recommendations（etcd Authors，CC BY 4.0）](https://etcd.io/docs/v3.7/op-guide/hardware/)。
+
 **症狀：** 每天 01:00 到 01:40，API Server 延遲升高、etcd leader 變動數次，kube-controller-manager 重啟了 3 次。白天一切正常。
 
 **相關架構：** Raft 的每一次 commit 都要求多數 member 的 WAL 完成 `fdatasync`。WAL fsync 慢會讓 commit 變慢；leader 自己的磁碟慢甚至會讓它來不及送 heartbeat（預設 `--heartbeat-interval=100ms`、`--election-timeout=1000ms`），follower 便發起選舉。見 [Ch.03 Log replication and commit](/k8s-handbook/chapters/03-etcd/#log-replication-and-commit)。
@@ -404,7 +406,7 @@ etcd 的 data 目錄和其他資料共用同一顆雲端 burstable volume。每�
 
 **恢復驗證：**
 
-- WAL fsync 與 backend commit p99 回到毫秒等級，`slow fdatasync` 不再出現。
+- WAL fsync 與 backend commit p99 回到平常基線；etcd v3.7 FAQ 的排查參考值分別是低於 10 ms 與 25 ms，`slow fdatasync` 不再出現。
 - Leader 變動停止；API Server 的 `etcd_request_duration_seconds` 回到基線。
 - kube-controller-manager 的 Lease 持有者穩定，沒有新的重啟。
 

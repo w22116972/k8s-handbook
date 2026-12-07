@@ -204,14 +204,16 @@ Chart 重構把 Pod label 從 `app: payments` 改成 Kubernetes 建議的 `app.k
 
 ## CoreDNS failure
 
+**Sources:** coredns/coredns@v1.15.0 · `plugin/metrics/vars/vars.go`（`RequestCount`、`ResponseRcode`、`RequestDuration`）· `plugin/forward/README.md`（Metrics）。
+
 **症狀：** Cluster 擴展到 400 台 node 後，多個服務間歇性出現約 5 秒的請求延遲，部分請求以 DNS 解析逾時失敗。重試通常會成功。
 
-**相關架構：** kubelet 為 `ClusterFirst` 的 Pod 寫入 `nameserver <kube-dns ClusterIP>`、search domains `<ns>.svc.cluster.local svc.cluster.local cluster.local` 與 `options ndots:5`。少於 5 個點的名稱會先依序嘗試每個 search domain；每次查詢通常同時送 A 與 AAAA。glibc resolver 預設等待 5 秒才重試，這就是「5 秒延遲」的來源。見 [Ch.09 CoreDNS and Pod DNS resolution](/k8s-handbook/chapters/09-service-networking/#coredns-and-pod-dns-resolution)。
+**相關架構：** kubelet 為 `ClusterFirst` 的 Pod 寫入 `nameserver <kube-dns ClusterIP>`、search domains `<ns>.svc.cluster.local svc.cluster.local cluster.local` 與 `options ndots:5`。少於 5 個點的名稱會先依序嘗試每個 search domain；每次查詢通常同時送 A 與 AAAA。此模擬設定 client 的 DNS timeout 為 5 秒。glibc 2.41 的 `RES_TIMEOUT` 預設為 5 秒，實際 timeout 以 client 設定為準。[glibc 2.41 RES_TIMEOUT](https://github.com/bminor/glibc/blob/glibc-2.41/resolv/resolv.h#L63)。見 [Ch.09 CoreDNS and Pod DNS resolution](/k8s-handbook/chapters/09-service-networking/#coredns-and-pod-dns-resolution)。
 
 <details class="k-reveal">
 <summary>提示：初步調查策略</summary>
 
-- 5 秒的倍數 = DNS 封包遺失後的 resolver 重試，不是應用程式慢。
+- 延遲若接近 DNS timeout 的倍數，先用 client 封包時間線確認是否有重試。
 - 區分「CoreDNS 太忙」與「封包在途中被丟棄」：看 CoreDNS 自己的延遲與錯誤 metric，以及它的 CPU throttling。
 - 看查詢的**組成**：NXDOMAIN 的比例高，代表 search domain 展開造成放大。
 - 擴展 node 數量後才出現：什麼東西沒有跟著擴展？
@@ -238,7 +240,7 @@ Chart 重構把 Pod label 從 `app: payments` 改成 Kubernetes 建議的 `app.k
 coredns replicas                           2   (cpu limit 200m each)
 coredns_dns_requests_total rate            41k/s
 coredns_dns_responses_total by rcode       NOERROR 24%   NXDOMAIN 75%   SERVFAIL 1%
-coredns_dns_request_duration_seconds p99   1.8s
+coredns_dns_request_duration_seconds_bucket p99   1.8s
 container_cpu_cfs_throttled_periods ratio  0.71
 ```
 
@@ -297,6 +299,10 @@ CoreDNS 仍是安裝時的 2 個 replica，各有 200m 的 CPU limit。Cluster �
 </details>
 
 ## CNI failure
+
+containerd v2.4.3 預設載入字典序第一個 CNI config。若目錄有舊檔排在目前使用的設定之前，先核對載入的是哪個檔案及其解析結果。
+
+**Sources:** containernetworking/cni@v1.3.1 · `SPEC.md`（Execution Protocol，規格 v1.1.0）· `libcni/conf.go`（`ConfFiles`）與 `libcni/api.go`（`GetStatusNetworkList`、`GCNetworkList`）。containerd/go-cni@v1.1.14 · `opts.go`（`WithDefaultConf`、`loadFromConfDir`）。containerd/containerd@v2.4.3 · `internal/cri/server/service_linux.go`（`cniLoadOptions`）與 `internal/cri/config/config_unix.go`（`DefaultRuntimeConfig`）。
 
 **症狀：** 新加入的 GPU node group 中，所有 node 停在 `NotReady`。舊 node 正常。kubelet 在這些 node 上只啟動了 hostNetwork 的 Pod。
 
@@ -467,6 +473,8 @@ $ kubectl -n kube-system get pod -l component=kube-controller-manager -o yaml | 
 
 ## MTU mismatch
 
+**Sources:** [RFC 1191 §4](https://www.rfc-editor.org/rfc/rfc1191#section-4) · [RFC 8200 §4.5](https://www.rfc-editor.org/rfc/rfc8200#section-4.5) · [RFC 8900 §3](https://www.rfc-editor.org/rfc/rfc8900#section-3)。
+
 **症狀：** Cluster 的部分 node 搬到另一個透過 transit 連線的網段後，跨網段的 Pod 呼叫出現怪現象：health check 正常、小的 API 請求正常，但下載大檔案或 TLS 握手偶爾**卡住直到逾時**。
 
 **相關架構：** VXLAN 封裝每個封包增加 50 bytes。Pod 的 `eth0` MTU 必須是**整條路徑上最小的 MTU** 減去封裝 overhead。TCP 預設設定 DF，封包過大時中途的路由器丟棄它並回送 ICMP "Fragmentation Needed"；這個 ICMP 被擋時，Path MTU Discovery 失效，形成 **PMTUD black hole**。見 [Ch.08 MTU and fragmentation](/k8s-handbook/chapters/08-networking/#mtu-and-fragmentation)。
@@ -554,6 +562,8 @@ pod-a$ tcpdump -ni eth0 host 10.244.88.9
 </details>
 
 ## Conntrack saturation
+
+Linux v6.12 的 netfilter conntrack 預設 `TIME_WAIT` timeout 為 120 秒，可透過 `nf_conntrack_tcp_timeout_time_wait` 調整。[Linux v6.12 tcp_timeouts](https://github.com/torvalds/linux/blob/v6.12/net/netfilter/nf_conntrack_proto_tcp.c#L55-L70)。
 
 **症狀：** 某幾台 node 上的 Pod 間歇性出現新連線逾時，已建立的連線正常。問題集中在跑高流量 API gateway 的 node。
 
@@ -683,10 +693,10 @@ $ kubectl exec -n shop web-6f4d-2kq9 -- nslookup payments.pay
 $ kubectl exec -n shop web-6f4d-2kq9 -- wget -qO- -T 3 http://10.96.41.7
 wget: download timed out
 
-$ hubble observe --namespace shop --verdict DROPPED --last 3
-shop/web-6f4d-2kq9:40123 -> kube-system/coredns-5d7b-x2p:53 Policy denied DROPPED (UDP)
-shop/web-6f4d-2kq9:40123 -> kube-system/coredns-5d7b-x2p:53 Policy denied DROPPED (UDP)
-shop/web-6f4d-2kq9:51022 -> pay/payments-6c9d-4kq2m:8080 Policy denied DROPPED (TCP Flags: SYN)
+$ hubble observe --namespace shop --verdict DROPPED --last 3 -o compact
+Dec  7 10:21:04.118: shop/web-6f4d-2kq9:40123 (ID:21877) <> kube-system/coredns-5d7b-x2p:53 (ID:11452) Policy denied DROPPED (UDP)
+Dec  7 10:21:09.121: shop/web-6f4d-2kq9:40123 (ID:21877) <> kube-system/coredns-5d7b-x2p:53 (ID:11452) Policy denied DROPPED (UDP)
+Dec  7 10:21:10.401: shop/web-6f4d-2kq9:51022 (ID:21877) <> pay/payments-6c9d-4kq2m:8080 (ID:8812) Policy denied DROPPED (TCP Flags: SYN)
 ```
 
 </details>
@@ -731,6 +741,8 @@ shop/web-6f4d-2kq9:51022 -> pay/payments-6c9d-4kq2m:8080 Policy denied DROPPED (
 
 ## Ingress 502-504
 
+模擬 access log 依 ingress-nginx 文件的預設欄位順序排列。實際叢集可用 `log-format-upstream` 覆寫。[ingress-nginx Log format](https://kubernetes.github.io/ingress-nginx/user-guide/nginx-configuration/log-format/)。
+
 **症狀：** 每次 `checkout` 服務 rollout 時，Ingress 回傳一波 502，持續約 10 到 20 秒。另外，產生報表的 `/export` 端點固定在 60 秒時回傳 504。
 
 **相關架構：** Ingress controller 本身是一個 Pod，它 watch EndpointSlice，直接把請求送到 Pod IP（多數實作不經過 ClusterIP）。Pod 刪除時，**kubelet 送 SIGTERM** 與 **EndpointSlice 移除 endpoint、各個 consumer 更新** 是平行發生的，沒有先後保證。見 [Ch.09 Graceful termination and endpoint propagation](/k8s-handbook/chapters/09-service-networking/#graceful-termination-and-endpoint-propagation)、[Ingress and Gateway API](/k8s-handbook/chapters/09-service-networking/#ingress-and-gateway-api)。
@@ -762,9 +774,9 @@ shop/web-6f4d-2kq9:51022 -> pay/payments-6c9d-4kq2m:8080 Policy denied DROPPED (
 
 ```text title="模擬 (simulated) — Ingress controller log（nginx 型實作）"
 14:20:03 [error] connect() failed (111: Connection refused) while connecting to upstream, upstream: "http://10.244.7.31:8080/cart"
-14:20:03 "POST /cart HTTP/1.1" 502 upstream=10.244.7.31:8080 upstream_status=502
-14:20:09 "GET /cart HTTP/1.1" 502 upstream=10.244.7.31:8080 upstream_status=502
-14:31:44 "GET /export?month=11 HTTP/1.1" 504 request_time=60.001 upstream=10.244.5.12:8080
+192.0.2.31 - - [07/Dec/2026:14:20:03 +0000] "POST /cart HTTP/1.1" 502 150 "-" "curl" 140 0.002 [shop-cart-80] [] 10.244.7.31:8080 0 0.001 502 req-001
+192.0.2.31 - - [07/Dec/2026:14:20:09 +0000] "GET /cart HTTP/1.1" 502 150 "-" "curl" 118 0.002 [shop-cart-80] [] 10.244.7.31:8080 0 0.001 502 req-002
+192.0.2.31 - - [07/Dec/2026:14:31:44 +0000] "GET /export?month=11 HTTP/1.1" 504 160 "-" "curl" 125 60.001 [shop-export-80] [] 10.244.5.12:8080 0 60.000 504 req-003
 ```
 
 ```text title="模擬 (simulated) — 終止時間軸（Pod 10.244.7.31）"
@@ -818,6 +830,8 @@ shop/web-6f4d-2kq9:51022 -> pay/payments-6c9d-4kq2m:8080 Policy denied DROPPED (
 
 ## Cilium datapath failure
 
+**Sources:** cilium/cilium@v1.20.5 · `pkg/monitor/api/drop.go`（`errors`、`DropReasonExt`）· `pkg/monitor/datapath_drop.go`（`DropNotify.DumpInfo`）· `hubble/pkg/printer/printer.go`（`GetFlowType`、`WriteProtoFlow`）· `pkg/maps/metricsmap/metricsmap.go`（`DropForwardReason`、`Collect`） · `Documentation/security/network/proxy/envoy.rst`（Deployment as DaemonSet）。
+
 **症狀：** 使用 Cilium（取代 kube-proxy）的 cluster，在批次任務期間，跑在小型 node 上的 Pod 間歇性無法建立新連線（包括到 ClusterIP 的連線），大型 node 正常。`cilium-dbg status` 顯示 agent 健康。
 
 **相關架構：** Cilium 用 eBPF 程式處理 Service 負載平衡、NAT 與 policy，狀態存放在 BPF map 中。所有 BPF map 都有容量上限；conntrack 與 NAT 等大型 map 預設依 node 記憶體比例（`--bpf-map-dynamic-size-ratio`，例如 0.0025 代表系統記憶體的 0.25%）決定大小，並有最小值。Map 滿時，新條目無法插入，新連線被丟棄。見 [Ch.10 Cilium and eBPF](/k8s-handbook/chapters/10-cilium-ebpf/)。
@@ -834,12 +848,12 @@ shop/web-6f4d-2kq9:51022 -> pay/payments-6c9d-4kq2m:8080 Policy denied DROPPED (
 <details class="k-reveal">
 <summary>假設與區分證據</summary>
 
-| 假設                       | 區分證據                                                                                       |
-| -------------------------- | ---------------------------------------------------------------------------------------------- |
-| Conntrack / NAT BPF map 滿 | `cilium_bpf_map_pressure` 對 CT 或 NAT map 接近或達到 1.0；drop 原因與 map 插入失敗相關        |
-| Policy 拒絕                | Drop 原因是 `Policy denied`；與 node 大小無關                                                  |
-| Agent 不可用               | `cilium-dbg status` 失敗；新 Pod 無法取得 endpoint；既有連線仍可運作（BPF 程式仍在 kernel 中） |
-| Endpoint regeneration 失敗 | `cilium_endpoint_regenerations_total` 的失敗計數增加；只有特定 Pod 受影響                      |
+| 假設                       | 區分證據                                                                                |
+| -------------------------- | --------------------------------------------------------------------------------------- |
+| Conntrack / NAT BPF map 滿 | `cilium_bpf_map_pressure` 對 CT 或 NAT map 接近或達到 1.0；drop 原因與 map 插入失敗相關 |
+| Policy 拒絕                | Drop 原因是 `Policy denied`；與 node 大小無關                                           |
+| Agent 不可用               | `cilium-dbg status` 失敗；新 Pod 無法取得 endpoint；既有連線在此模擬配置仍可運作        |
+| Endpoint regeneration 失敗 | `cilium_endpoint_regenerations_total` 的失敗計數增加；只有特定 Pod 受影響               |
 
 </details>
 
@@ -850,9 +864,9 @@ shop/web-6f4d-2kq9:51022 -> pay/payments-6c9d-4kq2m:8080 Policy denied DROPPED (
 cilium_bpf_map_pressure{map_name="cilium_ct4_global",  node="small-07"}   1.00
 cilium_bpf_map_pressure{map_name="cilium_snat_v4_external", node="small-07"} 0.97
 cilium_bpf_map_pressure{map_name="cilium_ct4_global",  node="large-02"}   0.31
-rate(cilium_drop_count_total{node="small-07"}[5m]) by (reason)
-  "CT: Map insertion failed"   1840/s
-  "Policy denied"                 2/s
+sum by (reason) (rate(cilium_drop_count_total{node="small-07"}[5m]))
+  {reason="CT: Map insertion failed"}   1840/s
+  {reason="Policy denied"}                 2/s
 ```
 
 ```text title="模擬 (simulated) — node 規格"
@@ -893,7 +907,7 @@ Conntrack 與 NAT map 的大小依 node 記憶體比例計算，4 GiB 的小型 
 <details class="k-reveal">
 <summary>面試追問</summary>
 
-- **Cilium agent 重啟時，既有的連線會中斷嗎？** BPF 程式與 map 留在 kernel 中，datapath 繼續運作；agent 回來後重新接管。但 agent 不在時，新 Pod、新 policy 與新 Service 不會被處理。
+- **Cilium agent 重啟時，既有的連線會中斷嗎？** 此情境假設所需路由與代理仍可用。Cilium v1.20.5 的 BGP speaker 隨 agent 重啟，peer 撤路可能中斷流量。BGP Graceful Restart 與獨立部署的 Envoy 能在各自的條件下維持所需轉送。[Cilium v1.20.5 BGP Control Plane，Restarting an Agent](https://docs.cilium.io/en/stable/network/bgp-control-plane/bgp-control-plane-operation/#restarting-an-agent) · [Cilium v1.20.5 Envoy Deployment](https://github.com/cilium/cilium/blob/v1.20.5/Documentation/security/network/proxy/envoy.rst)。
 - **eBPF 取代 kube-proxy 的好處與代價？** 好處是 O(1) 的 map 查詢、不必整批重寫 iptables、更好的觀測性；代價是需要較新的 kernel、除錯需要不同的工具，且容量上限換成了 BPF map。
 - **為什麼 policy map 也可能滿？** 每個 endpoint 的 policy map 預設 16k 條目（identity + port + protocol 組合）；非常寬泛的規則與大量 identity 會把它填滿。
 

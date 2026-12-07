@@ -212,7 +212,11 @@ Leader election 本身運作正常：controller-manager 與 scheduler 的 leader
 
 **症狀：** 平台團隊執行 kubeadm 的 control plane 升級（v1.36 → v1.37）。`kubeadm upgrade apply` 在第一台 control plane node 失敗並回報已回滾。同一時間，另一條 pipeline 已經把一個 worker node group 的 kubelet 升級到 v1.37。
 
-**相關架構：** 升級順序是**先 control plane、後 node**，一次一個 minor 版本。kubelet 不可以比 kube-apiserver 新；可以比它舊，最多 3 個 minor 版本（Version Skew Policy）。kubeadm 升級 control plane 時，若新的元件無法正常啟動，會回滾該元件。Feature gate 在 GA 並鎖定一段時間後會被**移除**，移除後再指定它會讓元件無法啟動。
+**相關架構：** 升級順序是**先 control plane、後 node**，一次一個 minor 版本。v1.37 的 kubelet skew 規則允許 kubelet 最多舊 3 個 minor，且不得比任何可能連到的 kube-apiserver 新。HA 升級若同時有 v1.36 與 v1.37 API servers，kubelet 支援 v1.34–v1.36。[Version Skew Policy（Kubernetes Authors，CC BY 4.0）](https://kubernetes.io/releases/version-skew-policy/#supported-version-skew)（kubernetes/website@ee8a16e892f40c5da58832f70c85c5cc31f852ca · `content/en/releases/version-skew-policy.md`，kubelet）。kubeadm v1.37.3 等待新 static Pod 啟動失敗時會嘗試還原備份的 manifests。
+
+**Sources:** kubernetes/kubernetes@v1.37.3 · `cmd/kubeadm/app/phases/upgrade/staticpods.go`（`upgradeComponent`、`rollbackOldManifests`）。
+
+Feature gate 在 GA 並鎖定一段時間後會被**移除**，移除後再指定它會讓元件無法啟動。
 
 <details class="k-reveal">
 <summary>提示：初步調查策略</summary>
@@ -240,9 +244,11 @@ Leader election 本身運作正常：controller-manager 與 scheduler 的 leader
 <summary>模擬證據 <span class="k-sim">模擬 SIMULATED</span></summary>
 
 ```text title="模擬 (simulated) — cp-1 上的 kubeadm upgrade apply 輸出（節錄）"
-[upgrade/staticpods] Moving new manifest to "/etc/kubernetes/manifests/kube-apiserver.yaml"
+[upgrade/staticpods] Moving new manifest to "/etc/kubernetes/manifests/kube-apiserver.yaml" and backing up old manifest to "/etc/kubernetes/tmp/kubeadm-backup-manifests-2026-12-07-22-10-41/kube-apiserver.yaml"
 [upgrade/staticpods] Waiting for the kubelet to restart the component
-[upgrade/apply] FATAL: couldn't upgrade control plane. kubeadm has tried to recover everything into the earlier state. Errors faced: static Pod hash for component kube-apiserver on Node cp-1 did not change after 5m0s: timed out waiting for the condition
+[upgrade/staticpods] This can take up to 5m0s
+# rollback error text (excerpt)
+couldn't upgrade control plane. kubeadm has tried to recover everything into the earlier state. Errors faced: static Pod hash for component kube-apiserver on Node cp-1 did not change after 5m0s: timed out waiting for the condition
 
 cp-1$ crictl logs $(crictl ps -a --name kube-apiserver -q | head -1) 2>&1 | tail -1
 E1207 22:10:41 "command failed" err="unrecognized feature gate: RelaxedDNSSearchValidation"
@@ -302,6 +308,8 @@ $ kubectl get nodes -o custom-columns=NAME:.metadata.name,KUBELET:.status.nodeIn
 
 ## PDB blocking drain
 
+**Sources:** kubernetes/kubernetes@v1.37.3 · `staging/src/k8s.io/kubectl/pkg/drain/drain.go`（`evictPods`）· `staging/src/k8s.io/kubectl/pkg/cmd/drain/drain.go`（`EvictErrorRetryDelay`）· `pkg/registry/core/pod/storage/eviction.go`（`checkAndDecrement`）。
+
 **症狀：** 每月的 node 輪替作業卡住：`kubectl drain` 在 node-17 上無限重試，cluster autoscaler 也無法縮減這台 node。訊息指出某個 Pod 會違反 disruption budget。
 
 **相關架構：** `kubectl drain` 使用 **Eviction API**，它會檢查 PodDisruptionBudget；不允許時回傳 `429 Too Many Requests`，drain 會重試。PDB controller 計算 `currentHealthy`、`desiredHealthy` 與 `disruptionsAllowed`。`unhealthyPodEvictionPolicy` 決定 running 但 not ready 的 Pod 能否被驅逐：`IfHealthyBudget`（未設定時的行為）只在應用程式未受干擾時允許；`AlwaysAllow` 總是允許，官方文件建議使用它。
@@ -333,7 +341,7 @@ $ kubectl get nodes -o custom-columns=NAME:.metadata.name,KUBELET:.status.nodeIn
 ```text title="模擬 (simulated)"
 $ kubectl drain node-17 --ignore-daemonsets --delete-emptydir-data
 evicting pod search/indexer-5b8d-2xk9
-error when evicting pods/"indexer-5b8d-2xk9" -n "search" (will retry after 5s): Cannot evict pod as it would violate the pod's disruption budget.
+error when evicting pods/"indexer-5b8d-2xk9" -n "search" (will retry after 5s): Cannot evict pod as it would violate the pod's disruption budget.: TooManyRequests: The disruption budget indexer needs 3 healthy pods and has 2 currently
 ...
 
 $ kubectl get pdb -n search indexer -o jsonpath='{.spec}{"\n"}{.status}{"\n"}'

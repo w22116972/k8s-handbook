@@ -253,9 +253,9 @@ options ndots:5
 | Plugin                       | 作用                                                                                    |
 | ---------------------------- | --------------------------------------------------------------------------------------- |
 | `kubernetes`                 | 用 informer watch Services / EndpointSlices，回答 `cluster.local` 的查詢；`ttl 30`      |
-| `forward . /etc/resolv.conf` | 其他名稱轉給 CoreDNS Pod 所在 node 的 upstream resolver                                 |
-| `cache 30`                   | 快取回應 30 秒                                                                          |
-| `loop`                       | 偵測轉發迴圈（例如 node 的 resolv.conf 指向 127.0.0.53 的 systemd-resolved stub）並終止 |
+| `forward . /etc/resolv.conf` | 按 CoreDNS 程序讀到的 `/etc/resolv.conf` 選 upstream；重用連線並執行健康檢查            |
+| `cache 30`                   | 設定快取的 TTL 上限為 30 秒；記錄的快取時間亦取決於回應 TTL 與最小 TTL 設定             |
+| `loop`                       | 啟動時對 server block 的第一個 zone 發 HINFO probe；同一 probe 被看到超過兩次就終止程序 |
 | `health` / `ready`           | Liveness（含 `lameduck 5s`）與 readiness                                                |
 
 **NodeLocal DNSCache** 在每個 node 跑一個 DaemonSet 快取，Pod 的查詢打到本機的 link-local 位址：跳過 DNAT 與 conntrack（減少 [conntrack races](https://github.com/kubernetes/kubernetes/issues/56903) 與 UDP entry 佔滿 table），快取 miss 時改用 TCP 連 CoreDNS（`tasks/administer-cluster/nodelocaldns.md`）。
@@ -268,6 +268,10 @@ options ndots:5
 | 資源模型 | 單一 Ingress 物件                                  | **Role-oriented**：GatewayClass（基礎設施提供者）→ Gateway（叢集管理者）→ HTTPRoute / GRPCRoute（應用團隊） |
 | 協定     | HTTP(S) only                                       | HTTP、gRPC，以及 TLS / TCP / UDP routes（依實作支援程度）                                                   |
 | 進階功能 | 靠各家 annotation，不可攜                          | Header matching、權重分流、mirroring、跨 namespace 委派（ReferenceGrant）寫進 spec                          |
+
+Gateway API v1.7.0 的 Standard bundle 包含 HTTPRoute（v0.5.0 起）、GRPCRoute（v1.1.0 起）、TLSRoute（v1.5.0 起）、TCPRoute 與 UDPRoute（v1.6.0 起）。Experimental bundle 另提供試驗中的資源與欄位。實際可用能力仍取決於 controller 的 conformance。
+
+跨 namespace 的 Route → backend 引用由 backend 所在 namespace 建立 `ReferenceGrant` 授權（v0.6.0 起進入 Standard）。跨 namespace 的 Route → Gateway 綁定則使用 Route 的 `parentRefs`，並由 Gateway listener 的 `allowedRoutes` 控制。
 
 兩者都只是 API；真正處理流量的是 controller 部署的 proxy（Envoy、NGINX、HAProxy）或雲端 L7 LB。大多數實作**直接打 Pod IP**（從 EndpointSlices 取得），不經過 ClusterIP，所以 L7 proxy 自己負責 per-request 負載平衡、重試與 health check。
 
@@ -568,7 +572,7 @@ A headless Service sets clusterIP to None, so there's no virtual IP, kube-proxy 
 <Question id="svc-010">
 <Fragment slot="answer">
 
-With the default dnsPolicy ClusterFirst, the kubelet writes the Pod's resolv.conf: the nameserver is the kube-dns Service ClusterIP, the search list is namespace.svc.cluster.local, svc.cluster.local and cluster.local, and the options are ndots:5. So a short name like "web" resolves within the Pod's own namespace. The query goes through kube-proxy's DNAT to a CoreDNS Pod. CoreDNS answers cluster names from its informer cache of Services and EndpointSlices, and forwards everything else to the upstream resolver from its node's resolv.conf. The cost of ndots:5 is that any name with fewer than five dots is tried with each search domain first. Resolving api.example.com means three NXDOMAIN lookups before the real one, for both A and AAAA — up to eight queries. Fixes: use a trailing dot for external FQDNs, lower ndots per Pod via dnsConfig, and rely on caching or NodeLocal DNSCache.
+With the default dnsPolicy ClusterFirst, the kubelet writes the Pod's resolv.conf: the nameserver is the kube-dns Service ClusterIP, the search list is namespace.svc.cluster.local, svc.cluster.local and cluster.local, and the options are ndots:5. So a short name like "web" resolves within the Pod's own namespace. The query goes through kube-proxy's DNAT to a CoreDNS Pod. CoreDNS answers cluster names from its informer cache of Services and EndpointSlices, and forwards everything else to the upstream resolver from the resolv.conf that CoreDNS reads. The cost of ndots:5 is that any name with fewer than five dots is tried with each search domain first. Resolving api.example.com means three NXDOMAIN lookups before the real one, for both A and AAAA — up to eight queries. Fixes: use a trailing dot for external FQDNs, lower ndots per Pod via dnsConfig, and rely on caching or NodeLocal DNSCache.
 
 </Fragment>
 
@@ -587,11 +591,11 @@ With the default dnsPolicy ClusterFirst, the kubelet writes the Pod's resolv.con
 <Question id="svc-011">
 <Fragment slot="answer">
 
-A five-second delay is the glibc resolver timeout, so a query or its reply was lost and retried. The classic cause is a conntrack race: glibc sends the A and AAAA queries in parallel from the same socket, so both packets have the same five-tuple. Both go through DNAT to the DNS ClusterIP at the same moment, the two conntrack inserts race, and one packet is dropped — visible as insert_failed in conntrack -S. Other causes are a full conntrack table, CoreDNS overloaded or throttled by CPU limits, slow upstream resolvers, or UDP loss. Fixes: deploy NodeLocal DNSCache so Pods query a local cache without DNAT, and it uses TCP to CoreDNS; set the single-request-reopen resolver option for glibc clients; reduce query volume with FQDNs or lower ndots; and scale CoreDNS and remove tight CPU limits on it.
+A delay in five-second steps suggests a resolver retry if the client timeout is five seconds. A UDP conntrack race is one possibility noted in the Kubernetes NodeLocal DNSCache documentation. I would look at packet captures and conntrack counters to distinguish that hypothesis from a slow DNS server. Other causes are a full conntrack table, CoreDNS overloaded or throttled by CPU limits, slow upstream resolvers, or UDP loss. Fixes: deploy NodeLocal DNSCache so Pods query a local cache without DNAT, and it uses TCP to CoreDNS; set the single-request-reopen resolver option for glibc clients; reduce query volume with FQDNs or lower ndots; and scale CoreDNS and remove tight CPU limits on it.
 
 </Fragment>
 
-「5 秒」這個數字是線索：它是 resolver 的 timeout，不是網路延遲。說出 `insert_failed` 與 NodeLocal DNSCache 就足夠深入。
+先核對 client 的 DNS timeout 設定與封包時間線。glibc 2.41 的 `RES_TIMEOUT` 預設 5 秒，可以設定覆寫。歷史事故記錄過 UDP conntrack 競爭造成的 DNS timeout。Linux v6.12 的確認路徑會嘗試合併或處理 tuple clash，無法處理才會丟包。應用看到 5 秒延遲時，先用封包時間線查是哪一種情況。[glibc 2.41 RES_TIMEOUT](https://github.com/bminor/glibc/blob/glibc-2.41/resolv/resolv.h#L63) · [Linux v6.12 nf_ct_resolve_clash](https://github.com/torvalds/linux/blob/v6.12/net/netfilter/nf_conntrack_core.c#L1054-L1125) · [Weave #3287](https://github.com/weaveworks/weave/issues/3287)。
 
 **Visual:** [CoreDNS and Pod DNS resolution](#coredns-and-pod-dns-resolution)、[DNS troubleshooting](#dns)
 
@@ -606,7 +610,7 @@ A five-second delay is the glibc resolver timeout, so a query or its reply was l
 <Question id="svc-012">
 <Fragment slot="answer">
 
-Both are APIs for north-south L7 traffic implemented by a controller and its proxy. Ingress is a single networking.k8s.io v1 object for HTTP and HTTPS host and path routing. Anything beyond that — rewrites, header matching, timeouts, canaries — lives in controller-specific annotations, so it isn't portable, and the API is now frozen. Gateway API is a set of CRDs that the Kubernetes project recommends instead. It's role-oriented: a GatewayClass belongs to the infrastructure provider, a Gateway with its listeners to the platform team, and HTTPRoute or GRPCRoute objects to app teams, which attach across namespaces with explicit permission. Header matching, weighted traffic splitting and mirroring are in the spec, and it supports gRPC plus TLS, TCP and UDP routes depending on the implementation. Either way, most implementations route directly to Pod IPs from EndpointSlices, not through the ClusterIP.
+Both define north-south routing that a controller implements through a proxy or load balancer. Ingress is a single networking.k8s.io v1 object for HTTP and HTTPS host and path routing. Anything beyond that — rewrites, header matching, timeouts, canaries — lives in controller-specific annotations, so it isn't portable, and the API is now frozen. Gateway API is a set of CRDs that the Kubernetes project recommends instead. It's role-oriented: a GatewayClass belongs to the infrastructure provider, a Gateway with its listeners to the platform team, and HTTPRoute or GRPCRoute objects to app teams, which attach across namespaces when the listener allows it. A backend in another namespace needs a ReferenceGrant in that backend’s namespace. Header matching, weighted traffic splitting and mirroring are in the spec. The v1.7.0 Standard bundle includes HTTP, gRPC, TLS, TCP and UDP routes. Check which route kinds the controller supports. Either way, most implementations route directly to Pod IPs from EndpointSlices, not through the ClusterIP.
 
 </Fragment>
 
@@ -614,7 +618,7 @@ Both are APIs for north-south L7 traffic implemented by a controller and its pro
 
 **Visual:** [Ingress and Gateway API](#ingress-and-gateway-api)
 
-**Follow-ups:** Gateway API 怎麼做跨 namespace 授權？（ReferenceGrant）· Ingress 502 vs 504 的差別？· 從 Ingress 遷移到 Gateway API 的策略？
+**Follow-ups:** 跨 namespace 綁 Gateway 與引用 backend 各由誰授權？（allowedRoutes / ReferenceGrant）· Ingress 502 vs 504 的差別？· 從 Ingress 遷移到 Gateway API 的策略？
 
 **Common mistakes:** 說 Gateway API 是內建資源；說 Ingress controller 經過 ClusterIP 送流量。
 
@@ -681,4 +685,6 @@ When a Pod is deleted, two things start in parallel and neither waits for the ot
 - Docs: [Service](https://kubernetes.io/docs/concepts/services-networking/service/) · [Virtual IPs and Service Proxies](https://kubernetes.io/docs/reference/networking/virtual-ips/) · [EndpointSlices](https://kubernetes.io/docs/concepts/services-networking/endpoint-slices/) · [Service Internal Traffic Policy](https://kubernetes.io/docs/concepts/services-networking/service-traffic-policy/) · [DNS for Services and Pods](https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/) · [Customizing DNS Service](https://kubernetes.io/docs/tasks/administer-cluster/dns-custom-nameservers/) · [Using NodeLocal DNSCache](https://kubernetes.io/docs/tasks/administer-cluster/nodelocaldns/) · [Ingress](https://kubernetes.io/docs/concepts/services-networking/ingress/) · [Gateway API](https://kubernetes.io/docs/concepts/services-networking/gateway/) · [Debug Services](https://kubernetes.io/docs/tasks/debug/debug-application/debug-service/)
 - Source (v1.37.3): `cmd/kube-proxy/app/server_linux.go`（預設 mode、IPVS deprecation）、`pkg/proxy/iptables/proxier.go`（chains、機率、masquerade、hairpin、REJECT）、`pkg/proxy/nftables/proxier.go`（`kube-proxy` table、verdict maps、`numgen`）、`pkg/proxy/conntrack/cleanup.go`（UDP stale entries）、`pkg/proxy/endpointslicecache.go`、`pkg/proxy/apis/config/v1alpha1/defaults.go`（sync periods、masquerade bit）、`pkg/kubelet/network/dns/dns.go`（`ndots:5`、search list）、`pkg/features/kube_features.go`（`NFTablesProxyMode`、`KubeProxyIPVS`、`MultiCIDRServiceAllocator`、`PreferSameTrafficDistribution`、`KubeProxyNFTablesLocalhostNodePorts`）
 - KEPs: KEP-3866 nftables kube-proxy backend · KEP-1880 Multiple Service CIDRs · KEP-752 EndpointSlice API · KEP-1669 Proxy terminating endpoints · KEP-4444 Traffic distribution · KEP-1860 LoadBalancer `ipMode`
-- External（未在本 repo `sources/` 中鏡像）: [Gateway API project](https://gateway-api.sigs.k8s.io/) · [CoreDNS plugins](https://coredns.io/plugins/) · [kubernetes/kubernetes#56903](https://github.com/kubernetes/kubernetes/issues/56903)（DNS conntrack race）
+- Gateway API: kubernetes-sigs/gateway-api@v1.7.0 · `site/content/en/docs/concepts/versioning.md`（Release Channels）· `site/content/en/reference/api-types/referencegrant.md`（Structure、Exceptions）· `site/content/en/reference/api-types/` 的各 Route 頁面（Standard Channel）· `config/crd/standard/kustomization.yaml`。
+- CoreDNS: coredns/coredns@v1.15.0 · `plugin/loop/README.md`（Description、Limitations）· `plugin/cache/README.md`（Syntax）· `plugin/forward/README.md`（Description、Syntax、Metrics）。
+- External: [kubernetes/kubernetes#56903](https://github.com/kubernetes/kubernetes/issues/56903)（DNS conntrack race）

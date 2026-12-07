@@ -98,7 +98,7 @@ Allocated resources:  memory  13.5Gi (90%)
           cause: '一般 node pool 的 memory requests 已滿（新版本的 request 提高）；GPU nodes 的 taint 是正確的保護。',
           fix: [
             '確認 4Gi 是否合理（right-size requests）',
-            '擴充一般 node pool（Cluster Autoscaler / Karpenter 會因為 Pending Pods 觸發）',
+            '如果新 node 放得下該 Pod，擴充有餘額的一般 node group，或讓 Karpenter 使用允許相容 instance types 的 NodePool',
           ],
           link: {
             label: '情境：Insufficient resources',
