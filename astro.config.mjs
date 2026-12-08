@@ -41,16 +41,7 @@ export default defineConfig({
       },
       plugins: [starlightLinksValidator({ errorOnFallbackPages: false })],
       sidebar: [
-        {
-          label: '開始',
-          items: [
-            { label: '學習儀表板', link: '/' },
-            { slug: 'roadmap' },
-            { slug: 'conventions' },
-            { slug: 'questions' },
-            { slug: 'review' },
-          ],
-        },
+        { label: 'Overview', link: '/' },
         {
           label: 'Part I · Control Plane',
           items: [
@@ -96,6 +87,7 @@ export default defineConfig({
           label: '互動實驗室 Labs',
           items: [{ autogenerate: { directory: 'labs' } }],
         },
+        { label: '題庫 Questions', link: '/questions/' },
       ],
     }),
   ],

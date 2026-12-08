@@ -1,6 +1,6 @@
 /* ==========================================================================
    k8s-handbook visual system
-   Component color legend (keep in sync with Mermaid classDefs, see /conventions/):
+   Component color legend (keep in sync with Mermaid classDefs, see the Overview page):
      cp    Control Plane      blue
      store etcd / state       purple
      node  Node / data plane  green
