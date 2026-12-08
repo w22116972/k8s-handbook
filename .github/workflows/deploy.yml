@@ -1,12 +1,11 @@
 name: Deploy to GitHub Pages
 
-# Manual trigger only: nothing is published until someone runs this workflow
-# from the Actions tab. To deploy on every push to main, add:
-#   push:
-#     branches: [main]
+# Deploys on every push to main, and can also be run manually from the Actions tab.
 # Requires Settings → Pages → Source: "GitHub Actions". Internal links assume the
 # repository (and therefore the base path) is named k8s-handbook.
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
