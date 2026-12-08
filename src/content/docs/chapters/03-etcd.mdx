@@ -24,6 +24,13 @@ etcd 是 Kubernetes 唯一的 source of truth。面試會從分散式系統基�
 
 > **etcd = 一個以 Raft 複製的 append-only log，加上一個以 revision 為版本的 key-value MVCC store（bbolt）。**
 
+名詞先講清楚：
+
+- **Raft**：共識演算法；由一個 leader 決定寫入順序，多數成員確認後才算數。
+- **WAL（write-ahead log）**：每個成員在磁碟上的日誌檔；寫入先落 WAL，當機後可據此重放。
+- **MVCC（multi-version concurrency control）**：每次寫入不覆蓋舊值，而是產生一個新版本，以全域遞增的 **revision** 編號；因此可以讀「某個 revision 時的狀態」，也能從某個 revision 開始 watch。
+- **bbolt**：etcd 底層實際存資料的嵌入式 B+tree 資料庫檔案。
+
 1. 所有寫入先由 **leader** 附加到 Raft log。
 2. 複製到**多數**成員並寫入各自的 **WAL（fsync 到磁碟）** 後，該 entry 才算 **committed**。
 3. Committed entry 依序 apply 到 MVCC store，產生新的全域 **revision**。

@@ -8,8 +8,6 @@ import { Tabs, TabItem, Steps, LinkCard } from '@astrojs/starlight/components';
 
 ## Learning Objectives
 
-面試中「Kubernetes 架構」不是要你背元件清單，而是看你能不能回答三件事：
-
 - **誰擁有哪一份狀態**（state ownership）：etcd 裡的 object 由誰寫、誰讀、誰負責讓它變成真的。
 - **元件之間怎麼溝通**：同步 request 還是 asynchronous watch；誰主動連線誰。
 - **壞掉時會怎樣**：哪些功能立刻停止、哪些可以繼續運作、恢復後如何收斂。
@@ -18,13 +16,46 @@ import { Tabs, TabItem, Steps, LinkCard } from '@astrojs/starlight/components';
 
 ## Mental Model
 
-> **Kubernetes = 一個有 schema、有權限控管、可以 watch 的資料庫（kube-apiserver + etcd）+ 一群各自獨立的 control loop。**
+> **Kubernetes = 一個共享的「狀態資料庫」（kube-apiserver + etcd）+ 一群各自獨立、反覆比對狀態的程式（control loop）。**
 
-- 使用者寫入的是 **desired state**（`spec`）。
-- 每個 controller / agent 讀取 desired state、觀察真實世界，然後採取行動，並把 **observed state** 寫回 `status`。
-- 沒有任何元件「呼叫」另一個元件去做事。Scheduler 不會呼叫 kubelet；Deployment controller 不會呼叫 Scheduler。它們只是**讀寫同一個 API**，再各自對 watch 到的變化做反應。
+先把這句話拆成兩半。
 
-這就是 **level-triggered reconciliation**：controller 關心的是「現在的狀態和期望差多少」，而不是「剛剛發生了什麼事件」。即使漏掉事件、重啟、網路中斷，只要重新 List 一次，就能從目前狀態繼續收斂。
+**1. 共享的狀態資料庫 = Kubernetes API**
+
+本章說的「API」，指的都是 **kube-apiserver 對外提供的 Kubernetes REST API**。cluster 裡的每樣東西（Deployment、Pod、Node、Service…）都是這個 API 裡的一筆 **object**，各有固定網址，例如：
+
+```text
+/apis/apps/v1/namespaces/default/deployments/web   ← 一個 Deployment
+/api/v1/namespaces/default/pods/web-7d9f-abc12     ← 一個 Pod
+```
+
+- kube-apiserver 負責權限檢查、格式驗證，再把 object 存進 **etcd**；etcd 只有 kube-apiserver 能直接存取。
+- 它比一般資料庫多一個能力：**watch** — client 可以開一條長連線，訂閱「某類 object 有變動就通知我」。
+- 對 client 來說，常用的操作只有：**List**（一次讀出某類 object 的全部現況）、**Watch**（之後持續接收變動）、**Create / Update / Patch / Delete**（寫入）。
+
+**2. 一群 control loop**
+
+kubectl、Scheduler、各種 controller、每台 node 上的 kubelet，全部都只是這個 API 的 **client**。每個 client 做同一件事：
+
+<Steps>
+
+1. List + Watch 自己負責的那類 object，取得 **desired state**（使用者寫在 `spec` 的期望）。
+2. 觀察真實世界（容器是否在跑、Pod 數量夠不夠…）。
+3. 有差距就行動：可能是再寫一筆 object 到 API，或在 node 上真的啟動容器。
+4. 把觀察結果（**observed state**）寫回 object 的 `status`。
+
+</Steps>
+
+**所以元件之間不互相呼叫。** Scheduler 不會呼叫 kubelet；Deployment controller 不會呼叫 Scheduler。具體來說：
+
+- Scheduler 只是把 Pod object 的 `spec.nodeName` 寫成 `node-1`（透過 API）。
+- node-1 上的 kubelet 一直在 watch「`nodeName` 是我的 Pod」，於是收到通知、自己去啟動容器。
+
+兩者從頭到尾不知道彼此的位址，唯一的交集是 **API 裡同一筆 Pod object**。
+
+**為什麼這樣設計：level-triggered reconciliation**
+
+controller 每次行動依據的是「**現在的狀態和期望差多少**」（level），而不是「剛剛收到了哪個事件」（edge）。因此即使漏掉事件、controller 重啟、網路中斷，只要重新 List 一次現況、重新比對，就能接著收斂 — 不需要補收錯過的事件。
 
 | 傳統 imperative 系統          | Kubernetes                                   |
 | ----------------------------- | -------------------------------------------- |
@@ -141,15 +172,15 @@ sequenceDiagram
 
 3. **持久化**：API Server 以 etcd transaction 寫入，etcd 回傳新的 revision，API Server 把它作為 object 的 `resourceVersion` 回給 client。**此時 kubectl 就已經結束了** — 後續一切都是非同步的。
 
-4. **Deployment controller**（在 kube-controller-manager 內）透過 Shared Informer 收到 ADDED 事件，計算出需要一個新的 ReplicaSet（以 pod-template-hash 命名），建立它並設 `ownerReferences`。
+4. **Deployment controller**（在 kube-controller-manager 內）透過 Shared Informer（client-go 提供的 List + Watch + 本地快取元件，見 [Shared Informer](/k8s-handbook/chapters/05-controllers/#shared-informers)）收到「Deployment 新增」事件，計算出需要一個新的 ReplicaSet（名稱後綴是 Pod template 的 hash，所以 template 一改就會產生新的 ReplicaSet），建立它並在 `ownerReferences` 記下「我屬於這個 Deployment」。
 
 5. **ReplicaSet controller** 看到 ReplicaSet 期望 3 個但實際 0 個，建立 3 個 Pod。這些 Pod 的 `spec.nodeName` 是空的。
 
-6. **Scheduler** watch 所有 `spec.nodeName` 為空的 Pod，經過 Filter/Score 選出 node，然後對 `pods/binding` subresource 發 POST。**Scheduler 不會連 kubelet。**
+6. **Scheduler** watch 所有 `spec.nodeName` 為空的 Pod，先 Filter（刪掉資源不足、不符 affinity/taint 的 node），再 Score（替剩下的 node 打分），選出 node 後對 `pods/binding` subresource 發 POST — 效果就是把 Pod 的 `spec.nodeName` 填上。**Scheduler 不會連 kubelet。**
 
-7. **kubelet** 只 watch `spec.nodeName=<自己>` 的 Pod。看到新 Pod 後，透過 CRI 請 runtime 建 sandbox（含 network namespace，期間 runtime 呼叫 CNI）、拉 image、建立並啟動容器。
+7. **kubelet** 只 watch `spec.nodeName=<自己>` 的 Pod。看到新 Pod 後，透過 CRI（kubelet 與 containerd 等 container runtime 之間的 gRPC 介面）請 runtime 建 sandbox（Pod 共用的隔離環境，含 network namespace；建立期間 runtime 呼叫 CNI 配置網路）、拉 image、建立並啟動容器。
 
-8. kubelet 把 Pod phase / conditions 寫回 `pods/status`。當 Pod Ready 後，**EndpointSlice controller** 將 Pod IP 加入對應 Service 的 EndpointSlice，kube-proxy（或 eBPF datapath）再據此更新轉發規則。
+8. kubelet 把 Pod phase / conditions 寫回 `pods/status`。當 Pod Ready 後，**EndpointSlice controller** 將 Pod IP 加入對應 Service 的 EndpointSlice，kube-proxy（或 Cilium 等 eBPF datapath）watch 到後更新轉發規則，Service 的流量才開始導到這個 Pod。
 
 </Steps>
 

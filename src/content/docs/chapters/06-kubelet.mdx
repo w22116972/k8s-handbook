@@ -18,6 +18,10 @@ kubelet 是 control plane 與 Linux 之間的翻譯者。面試會考：
 
 > **kubelet = 每個 node 上的 Pod controller。** 它的 desired state 是「綁定到本 node 的 Pod（+ static Pod）」，observed state 來自 container runtime（經由 CRI 與 PLEG），然後持續 reconcile，並把結果寫回 Pod status 與 Node status。
 
+- **Static Pod**：kubelet 直接從本機目錄（`staticPodPath`；kubeadm 設為 `/etc/kubernetes/manifests`）讀取的 Pod，不經 API Server 決定；kubeadm 的 control plane 元件就是這樣啟動的。
+- **PLEG（Pod Lifecycle Event Generator）**：kubelet 內部定期向 runtime 查詢容器狀態、與上次結果比對、產生「容器啟動 / 結束」事件的元件。它卡住時 kubelet 會判定自己不健康 → Node NotReady。
+- **Node Lease**：`kube-node-lease` namespace 裡每個 node 一筆的輕量 object；kubelet 定期更新它作為心跳，比更新整個 `Node.status` 便宜得多。
+
 kubelet 不排程、不決定 Pod 該存在與否；它只負責「把指派給我的 Pod 正確地跑起來、回報真實狀態、在資源不足時保護 node」。
 
 ## Architecture

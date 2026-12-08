@@ -12,12 +12,12 @@ kube-apiserver 是整個 cluster 的**唯一閘道與狀態入口**。面試中�
 
 - 一個 request 從進來到寫入 etcd 經過哪些階段、各階段失敗時的錯誤碼。
 - List/Watch、resourceVersion、watch cache 如何讓成千上萬個 client 不打爆 etcd。
-- 為什麼 webhook 能讓整個 cluster 「看起來掛了」，以及 APF 如何保護 API Server。
+- 為什麼 webhook 能讓整個 cluster 「看起來掛了」，以及 APF（API Priority and Fairness，API Server 內建的分級限流）如何保護 API Server。
 - 如何排查 API Server latency。
 
 ## Mental Model
 
-> API Server 是一個**無狀態、可水平擴展**的 REST 服務：前半段是安全與政策 pipeline，後半段是對 etcd 的版本化儲存層，外加一個為 watch 優化的記憶體快取。
+> API Server 是一個**無狀態、可水平擴展**的 REST 服務：前半段是安全與政策 pipeline，後半段是對 etcd 的版本化儲存層，外加一個為 watch 優化的記憶體快取（**watch cache**：API Server 自己 watch etcd，把每種 resource 的最新狀態與近期變更保留在記憶體）。
 
 - **無狀態**：多個 API Server replica 共用同一個 etcd；任何一台都能處理任何 request。
 - **所有語意都在這裡**：defaulting、validation、版本轉換、admission policy、稽核。
