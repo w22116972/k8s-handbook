@@ -1,47 +1,70 @@
-name: Deploy to GitHub Pages
+name: Build and deploy to GitHub Pages
 
-# Deploys on every push to main, and can also be run manually from the Actions tab.
+# One workflow for both jobs (previously ci.yml + deploy.yml built the site twice per push).
+# Pull requests: full validation, no deploy.
+# Pushes to main (or a manual run): the same validation, then publish dist/.
 # Requires Settings → Pages → Source: "GitHub Actions". Internal links assume the
 # repository (and therefore the base path) is named k8s-handbook.
 on:
   push:
     branches: [main]
+    paths-ignore: ['*.md', 'LICENSE']
+  pull_request:
+    paths-ignore: ['*.md', 'LICENSE']
   workflow_dispatch:
 
+# Least privilege: the workflow token can only read; the deploy job alone gets Pages rights.
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
+# PRs: a newer push cancels the older run. main: never cancel a deploy halfway.
 concurrency:
-  group: pages
-  cancel-in-progress: false
+  group: pages-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SITE: https://${{ github.repository_owner }}.github.io
+      BASE_PATH: /k8s-handbook
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      # Actions are pinned to full commit SHAs (tags can be moved); the comment names the release.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
           cache: npm
       - run: npm ci
-      - run: npm run build
-        env:
-          SITE: https://${{ github.repository_owner }}.github.io
-          BASE_PATH: /k8s-handbook
-      - run: node scripts/validate-dist.mjs
-      - uses: actions/upload-pages-artifact@v3
+      - name: Format
+        run: npm run format:check
+      - name: Type and content check
+        run: npm run check
+      - name: Mermaid syntax
+        run: npm run check:mermaid
+      - name: Build (includes internal link validation and Pagefind)
+        run: npm run build
+      - name: Lab links
+        run: node scripts/validate-dist.mjs
+      - if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: dist
 
   deploy:
+    if: github.event_name != 'pull_request'
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

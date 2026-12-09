@@ -83,7 +83,7 @@ Links rendered by the labs are client-side, so the build's link validator cannot
 - Roadmap (eight-week path with key question IDs) and conventions pages are written.
 - `SOURCES.md` records every upstream repository with its pinned ref, license, purpose and retrieval date, plus the sources that were not retrieved.
 - `LICENSE`: content under CC BY 4.0, code under MIT.
-- `.github/workflows/ci.yml` runs the full Definition of Done on pull requests and pushes to `main`. `.github/workflows/deploy.yml` builds and deploys to GitHub Pages on every push to `main` (and can be run manually via `workflow_dispatch`).
+- `.github/workflows/deploy.yml` runs the full Definition of Done on pull requests and pushes to `main`; on `main` (or a manual `workflow_dispatch`) it then deploys `dist/` to GitHub Pages. Changes to root-level `*.md` files and `LICENSE` do not trigger it.
 
 ### Verification notes
 
