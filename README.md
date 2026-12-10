@@ -19,7 +19,7 @@ npm run validate       # all of the above + lab link check (scripts/validate-dis
 npm run sources        # clone pinned upstream sources into sources/ (for verification only)
 ```
 
-Project conventions are in [`CLAUDE.md`](CLAUDE.md), and the original brief is in [`init.md`](init.md).
+Project conventions (for people and AI agents) are in [`AGENTS.md`](AGENTS.md), and the original brief is in [`init.md`](init.md).
 
 ## Implementation Status
 
