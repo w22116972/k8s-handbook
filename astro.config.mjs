@@ -32,7 +32,7 @@ export default defineConfig({
         'Interview-oriented, visual Kubernetes internals handbook for experienced infrastructure engineers (zh-TW, English terminology).',
       defaultLocale: 'root',
       locales: { root: { label: '繁體中文', lang: 'zh-TW' } },
-      customCss: ['./src/styles/custom.css'],
+      customCss: ['./src/styles/tokens.css', './src/styles/starlight.css', './src/styles/custom.css'],
       lastUpdated: false,
       pagination: true,
       tableOfContents: { minHeadingLevel: 2, maxHeadingLevel: 3 },

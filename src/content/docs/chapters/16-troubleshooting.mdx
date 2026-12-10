@@ -55,12 +55,12 @@ flowchart LR
   inc --> kern["Kernel and network<br/>dmesg · PSI · conntrack · tcpdump"]:::net
   inc --> cloud["Cloud provider<br/>instance status · quotas · audit"]:::ext
   api -. "needs kube-apiserver" .-> apidep[(kube-apiserver)]:::cp
-  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
-  classDef store fill:#ede9fe,stroke:#7c3aed,color:#0f172a
-  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
-  classDef net fill:#ffedd5,stroke:#ea580c,color:#0f172a
-  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
-  classDef fail fill:#fee2e2,stroke:#dc2626,color:#0f172a
+  classDef cp fill:#d2e3fc,stroke:#1a73e8,color:#202124
+  classDef store fill:#f3e5f5,stroke:#8e24aa,color:#202124
+  classDef node fill:#ceead6,stroke:#188038,color:#202124
+  classDef net fill:#fedfc8,stroke:#e8710a,color:#202124
+  classDef ext fill:#e8eaed,stroke:#5f6368,color:#202124
+  classDef fail fill:#fad2cf,stroke:#d93025,color:#202124
 ```
 
 上圖的重點：**只有第一個來源依賴 API Server**。當 `kubectl` 不能用時，你仍然可以 SSH 到 node 看 journal、用 `crictl` 看容器、查 Prometheus、看雲端 console。事前就要確保這些路徑存在（break-glass 存取、node 上的 debug 工具、獨立於 cluster 的監控）。
@@ -157,11 +157,11 @@ flowchart TD
   q -->|"Running, not Ready"| rd["Readiness probe failing<br/>dependency · slow start · wrong port"]:::node
   q -->|"Ready, no traffic"| svc["Service path<br/>EndpointSlice · selector · policy · proxy"]:::net
   q -->|"Terminating forever"| term["Finalizers · node unreachable<br/>volume detach · kubelet down"]:::fail
-  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
-  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
-  classDef net fill:#ffedd5,stroke:#ea580c,color:#0f172a
-  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
-  classDef fail fill:#fee2e2,stroke:#dc2626,color:#0f172a
+  classDef cp fill:#d2e3fc,stroke:#1a73e8,color:#202124
+  classDef node fill:#ceead6,stroke:#188038,color:#202124
+  classDef net fill:#fedfc8,stroke:#e8710a,color:#202124
+  classDef ext fill:#e8eaed,stroke:#5f6368,color:#202124
+  classDef fail fill:#fad2cf,stroke:#d93025,color:#202124
 ```
 
 Pod 的狀態直接告訴你「**哪個 loop 停在哪一步**」：
@@ -212,8 +212,8 @@ flowchart TD
   le -->|"more LIST load"| api
   ev -->|"more writes"| api
   guard["Node lifecycle controller<br/>slows or stops eviction<br/>when a zone is disrupted"]:::cp -.->|limits| ev
-  classDef fail fill:#fee2e2,stroke:#dc2626,color:#0f172a
-  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
+  classDef fail fill:#fad2cf,stroke:#d93025,color:#202124
+  classDef cp fill:#d2e3fc,stroke:#1a73e8,color:#202124
 ```
 
 :::caution[簡化模型]

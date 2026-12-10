@@ -44,8 +44,8 @@ flowchart LR
   f -- no feasible node --> uq[unschedulablePods]:::fail
   uq -- cluster event + QueueingHint --> bq[backoffQ 1s→10s]:::cp
   bq --> aq
-  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
-  classDef fail fill:#fee2e2,stroke:#dc2626,color:#0f172a
+  classDef cp fill:#d2e3fc,stroke:#1a73e8,color:#202124
+  classDef fail fill:#fad2cf,stroke:#d93025,color:#202124
 ```
 
 **圖解重點：**
@@ -156,9 +156,9 @@ flowchart TB
     w2 --> w3[Selected node in zone-b<br/>annotation selected-node]:::cp
     w3 --> w4[Provisioner creates PV in zone-b]:::store
   end
-  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
-  classDef store fill:#ede9fe,stroke:#7c3aed,color:#0f172a
-  classDef fail fill:#fee2e2,stroke:#dc2626,color:#0f172a
+  classDef cp fill:#d2e3fc,stroke:#1a73e8,color:#202124
+  classDef store fill:#f3e5f5,stroke:#8e24aa,color:#202124
+  classDef fail fill:#fad2cf,stroke:#d93025,color:#202124
 ```
 
 詳見 [第 11 章 Volume topology](/k8s-handbook/chapters/11-storage/#volume-topology-and-waitforfirstconsumer)。

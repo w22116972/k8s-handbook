@@ -44,9 +44,9 @@ flowchart TB
   runc --> kernel[Linux kernel<br/>namespaces · cgroup v2<br/>OverlayFS · seccomp · caps]:::ext
   shim -. parent / sub-reaper .-> procs[container processes]:::node
   kernel --- procs
-  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
-  classDef store fill:#ede9fe,stroke:#7c3aed,color:#0f172a
-  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
+  classDef node fill:#ceead6,stroke:#188038,color:#202124
+  classDef store fill:#f3e5f5,stroke:#8e24aa,color:#202124
+  classDef ext fill:#e8eaed,stroke:#5f6368,color:#202124
 ```
 
 由上而下的分工：
@@ -95,8 +95,8 @@ flowchart TD
   bu --> bp["kubepods-burstable-pod#lt;uid#gt;.slice"]:::node
   bp --> c1["cri-containerd-#lt;id#gt;.scope<br/>app"]:::node
   bp --> c2["cri-containerd-#lt;id#gt;.scope<br/>pause"]:::node
-  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
-  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
+  classDef node fill:#ceead6,stroke:#188038,color:#202124
+  classDef ext fill:#e8eaed,stroke:#5f6368,color:#202124
 ```
 
 - 三層：**QoS 層**（kubepods / burstable / besteffort）→ **Pod 層** → **容器層**。kubelet 管理前兩層，容器層由 runtime（runc）依 CRI 傳來的 `LinuxContainerResources` 建立。
@@ -171,8 +171,8 @@ flowchart LR
   ev --> evp[Evict whole Pod<br/>phase Failed, reason Evicted]:::fail
   n --> fast{Pressure faster<br/>than sampling?}:::node
   fast -->|yes| goom[Global OOM kill<br/>highest oom_score]:::fail
-  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
-  classDef fail fill:#fee2e2,stroke:#dc2626,color:#0f172a
+  classDef node fill:#ceead6,stroke:#188038,color:#202124
+  classDef fail fill:#fad2cf,stroke:#d93025,color:#202124
 ```
 
 |            | Container OOM kill                  | kubelet eviction                            | Global (node) OOM kill                 |

@@ -48,11 +48,11 @@ flowchart LR
   gw["Gateway / Ingress<br/>controller"]:::net -. watch .-> api
   kp --> rules["iptables / nftables / IPVS<br/>rules on each node"]:::net
   ccm --> lb["Cloud load balancer"]:::ext
-  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
-  classDef store fill:#ede9fe,stroke:#7c3aed,color:#0f172a
-  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
-  classDef net fill:#ffedd5,stroke:#ea580c,color:#0f172a
-  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
+  classDef cp fill:#d2e3fc,stroke:#1a73e8,color:#202124
+  classDef store fill:#f3e5f5,stroke:#8e24aa,color:#202124
+  classDef node fill:#ceead6,stroke:#188038,color:#202124
+  classDef net fill:#fedfc8,stroke:#e8710a,color:#202124
+  classDef ext fill:#e8eaed,stroke:#5f6368,color:#202124
 ```
 
 每個元件只負責一段，彼此**只透過 API** 溝通：
@@ -126,8 +126,8 @@ flowchart LR
   svc -->|"p = 1/2"| sepb["KUBE-SEP-B<br/>DNAT 10.244.2.20:8080"]:::node
   svc -->|"else"| sepc["KUBE-SEP-C<br/>DNAT 10.244.3.30:8080"]:::node
   sepa & sepb & sepc --> post["POSTROUTING → KUBE-POSTROUTING<br/>MASQUERADE if mark 0x4000"]:::net
-  classDef net fill:#ffedd5,stroke:#ea580c,color:#0f172a
-  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
+  classDef net fill:#fedfc8,stroke:#e8710a,color:#202124
+  classDef node fill:#ceead6,stroke:#188038,color:#202124
 ```
 
 ```text

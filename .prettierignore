@@ -4,3 +4,7 @@ node_modules/
 sources/
 package-lock.json
 init.md
+
+# Copied verbatim from site-design-guide; do not reformat
+src/styles/tokens.css
+src/styles/starlight.css

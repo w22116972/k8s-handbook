@@ -54,8 +54,8 @@ flowchart TB
   end
   raft -->|AppendEntries / heartbeat<br/>peer TLS :2380| F1[follower 1]:::store
   raft -->|AppendEntries / heartbeat| F2[follower 2]:::store
-  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
-  classDef store fill:#ede9fe,stroke:#7c3aed,color:#0f172a
+  classDef cp fill:#d2e3fc,stroke:#1a73e8,color:#202124
+  classDef store fill:#f3e5f5,stroke:#8e24aa,color:#202124
 ```
 
 - Client port `2379`（API Server 連線），peer port `2380`（成員間 Raft）。
@@ -150,7 +150,7 @@ flowchart LR
   accDescr: Compaction removes old revisions logically, which frees pages inside the bbolt file but does not shrink the file. Defragmentation rewrites the bbolt file to return free pages to the filesystem and blocks the member while running.
   a[Many revisions<br/>of each key]:::store -->|Compaction<br/>logical, cluster-wide via Raft| b[Old revisions removed<br/>free pages inside db file]:::store
   b -->|Defragmentation<br/>physical, per member, blocking| c[db file rewritten<br/>disk space returned]:::store
-  classDef store fill:#ede9fe,stroke:#7c3aed,color:#0f172a
+  classDef store fill:#f3e5f5,stroke:#8e24aa,color:#202124
 ```
 
 | 操作                | 層級                         | 做什麼                                    | 影響                                                                  |

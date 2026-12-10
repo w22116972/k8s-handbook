@@ -26,10 +26,10 @@ flowchart TB
   s2["Objects not reconciled"]:::ext --> k{"Pending Pods have<br/>FailedScheduling events?"}
   k -- "no events at all" --> sch["Scheduler unavailable"]:::fail
   k -- "Pods never created" --> kcm["Controller Manager unavailable"]:::fail
-  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
-  classDef store fill:#ede9fe,stroke:#7c3aed,color:#0f172a
-  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
-  classDef fail fill:#fee2e2,stroke:#dc2626,color:#0f172a
+  classDef cp fill:#d2e3fc,stroke:#1a73e8,color:#202124
+  classDef store fill:#f3e5f5,stroke:#8e24aa,color:#202124
+  classDef ext fill:#e8eaed,stroke:#5f6368,color:#202124
+  classDef fail fill:#fad2cf,stroke:#d93025,color:#202124
 ```
 
 這張圖是**分流**，不是診斷：它告訴你先去看哪一個情境。兩個入口對應 [Ch.16](/k8s-handbook/chapters/16-troubleshooting/#mental-model) 的資料路徑（client 看到錯誤）與控制路徑（物件沒有被 reconcile）。

@@ -51,9 +51,9 @@ flowchart LR
   sched["kube-scheduler<br/>(requests only)"]:::cp -. "watch Pending" .-> api
   ca["Cluster Autoscaler /<br/>Karpenter (add-on)"]:::cp -. "watch unschedulable Pods,<br/>nodes" .-> api
   ca -->|"create / delete<br/>instances"| cloud["Cloud provider API"]:::ext
-  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
-  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
-  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
+  classDef cp fill:#d2e3fc,stroke:#1a73e8,color:#202124
+  classDef node fill:#ceead6,stroke:#188038,color:#202124
+  classDef ext fill:#e8eaed,stroke:#5f6368,color:#202124
 ```
 
 | 控制迴圈           | 位置                     | 輸入                                        | 輸出                                      | 時間尺度               |
@@ -148,8 +148,8 @@ flowchart TB
   desired --> max["Multiple metrics:<br/>take the largest"]:::cp
   max --> behavior["Apply behavior policies<br/>+ stabilization window"]:::cp
   behavior --> scale["Update scale subresource"]:::cp
-  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
-  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
+  classDef cp fill:#d2e3fc,stroke:#1a73e8,color:#202124
+  classDef ext fill:#e8eaed,stroke:#5f6368,color:#202124
 ```
 
 逐步重點（`concepts/workloads/autoscaling/horizontal-pod-autoscale.md`）：

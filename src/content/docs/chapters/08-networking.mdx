@@ -49,10 +49,10 @@ flowchart TB
   cni -->|exec| ipam["IPAM plugin"]:::store
   cni -->|"netns, veth, IP, routes"| dp["Node datapath<br/>veth · bridge or routes · VXLAN<br/>netfilter or eBPF"]:::net
   agent -->|"routes, tunnels, policy"| dp
-  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
-  classDef store fill:#ede9fe,stroke:#7c3aed,color:#0f172a
-  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
-  classDef net fill:#ffedd5,stroke:#ea580c,color:#0f172a
+  classDef cp fill:#d2e3fc,stroke:#1a73e8,color:#202124
+  classDef store fill:#f3e5f5,stroke:#8e24aa,color:#202124
+  classDef node fill:#ceead6,stroke:#188038,color:#202124
+  classDef net fill:#fedfc8,stroke:#e8710a,color:#202124
 ```
 
 兩條路徑要分開看：
@@ -89,8 +89,8 @@ flowchart LR
   subgraph routed [L3 routed mode]
     a2["Pod A eth0<br/>10.244.1.10"]:::node --- l1[lxcA]:::net --- rt["host routing / eBPF<br/>10.244.1.10/32 dev lxcA<br/>10.244.1.11/32 dev lxcB"]:::net --- l2[lxcB]:::net --- b2["Pod B eth0<br/>10.244.1.11"]:::node
   end
-  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
-  classDef net fill:#ffedd5,stroke:#ea580c,color:#0f172a
+  classDef node fill:#ceead6,stroke:#188038,color:#202124
+  classDef net fill:#fedfc8,stroke:#e8710a,color:#202124
 ```
 
 上圖：bridge 模式下同 node 的兩個 Pod 在同一個 L2 網段，封包經過 bridge 交換、不需要 host routing；routed 模式下 host 是一台 router，每個 Pod 一條 `/32` route，所以 Pod 之間的流量一定經過 host 的 L3 決策（也就一定經過 policy 掛點）。
@@ -323,9 +323,9 @@ flowchart TD
   i1 -- yes --> i2{"From B's node, or matches<br/>the ingress rules of any such policy?"}
   i2 -- no --> deny
   i2 -- yes --> allow
-  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
-  classDef fail fill:#fee2e2,stroke:#dc2626,color:#0f172a
-  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
+  classDef node fill:#ceead6,stroke:#188038,color:#202124
+  classDef fail fill:#fad2cf,stroke:#d93025,color:#202124
+  classDef ext fill:#e8eaed,stroke:#5f6368,color:#202124
 ```
 
 語意重點（`concepts/services-networking/network-policies.md`）：

@@ -58,9 +58,9 @@ flowchart LR
   w1 -->|Lister: read| idx
   w1 -->|create / update / patch status| api
   w1 -. error: AddRateLimited .-> q
-  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
-  classDef store fill:#ede9fe,stroke:#7c3aed,color:#0f172a
-  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
+  classDef cp fill:#d2e3fc,stroke:#1a73e8,color:#202124
+  classDef store fill:#f3e5f5,stroke:#8e24aa,color:#202124
+  classDef node fill:#ceead6,stroke:#188038,color:#202124
 ```
 
 **圖解重點：**
@@ -155,9 +155,9 @@ flowchart TB
   rs1 --> p1
   rs1 --> p2
   gc[Garbage collector<br/>graph of ownerReferences]:::store -. deletes orphaned dependents .-> p1
-  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
-  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
-  classDef store fill:#ede9fe,stroke:#7c3aed,color:#0f172a
+  classDef cp fill:#d2e3fc,stroke:#1a73e8,color:#202124
+  classDef node fill:#ceead6,stroke:#188038,color:#202124
+  classDef store fill:#f3e5f5,stroke:#8e24aa,color:#202124
 ```
 
 | 機制               | 用途                                                                                                            |
@@ -322,10 +322,10 @@ flowchart TB
   rec --> client
   client -->|writes| api
   client -->|reads| cache
-  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
-  classDef store fill:#ede9fe,stroke:#7c3aed,color:#0f172a
-  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
-  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
+  classDef cp fill:#d2e3fc,stroke:#1a73e8,color:#202124
+  classDef store fill:#f3e5f5,stroke:#8e24aa,color:#202124
+  classDef node fill:#ceead6,stroke:#188038,color:#202124
+  classDef ext fill:#e8eaed,stroke:#5f6368,color:#202124
 ```
 
 | 元件                         | client-go 對應           | 注意事項                                                                                        |

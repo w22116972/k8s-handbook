@@ -1,5 +1,7 @@
 /* ==========================================================================
    k8s-handbook visual system
+   Base tokens: tokens.css + starlight.css (copied from site-design-guide v1.0.0, do not edit).
+   The --k-* names below are project aliases onto the shared roles (DESIGN.md §3).
    Component color legend (keep in sync with Mermaid classDefs, see the Overview page):
      cp    Control Plane      blue
      store etcd / state       purple
@@ -10,17 +12,16 @@
    ========================================================================== */
 
 :root {
-  --k-cp: #2563eb;
-  --k-store: #7c3aed;
-  --k-node: #16a34a;
-  --k-net: #ea580c;
-  --k-ext: #64748b;
-  --k-fail: #dc2626;
-  --k-foundation: #0891b2;
-  --k-intermediate: #ca8a04;
-  --k-advanced: #c026d3;
-  --k-radius: 0.6rem;
-  --sl-content-width: 50rem;
+  --k-cp: var(--d-control);
+  --k-store: var(--d-state);
+  --k-node: var(--d-node);
+  --k-net: var(--d-network);
+  --k-ext: var(--d-external);
+  --k-fail: var(--d-failure);
+  --k-foundation: var(--lv-foundation);
+  --k-intermediate: var(--lv-intermediate);
+  --k-advanced: var(--lv-advanced);
+  --k-radius: var(--radius-m);
 }
 
 /* ---------- Reading progress ---------- */
@@ -330,7 +331,7 @@
 /* ---------- Diagrams ---------- */
 .sl-markdown-content pre.mermaid,
 .sl-markdown-content .mermaid {
-  background: #ffffff;
+  background: var(--surface);
   border: 1px solid var(--sl-color-gray-5);
   border-radius: var(--k-radius);
   padding: 0.75rem;
@@ -339,11 +340,16 @@
 }
 :root[data-theme='dark'] .sl-markdown-content pre.mermaid,
 :root[data-theme='dark'] .sl-markdown-content .mermaid {
-  background: #0f172a;
+  background: var(--surface);
 }
 .sl-markdown-content .mermaid svg {
   max-width: 100%;
   height: auto;
+}
+/* Subgraph boxes follow the theme tokens instead of Mermaid's default yellow. */
+.sl-markdown-content .mermaid .cluster rect {
+  fill: var(--surface-2) !important;
+  stroke: var(--outline) !important;
 }
 .k-figure-caption {
   font-size: var(--sl-text-sm);

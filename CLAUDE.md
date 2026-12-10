@@ -89,3 +89,10 @@ All four must pass. Report failures honestly; never claim upstream verification 
 7. Add `<Question>`s (+ register in `src/data/questions/<NN-slug>.ts`).
 8. Technical accuracy review against the misconception list in `init.md` §19.
 9. Run Definition of Done; update README → Implementation Status.
+
+## UI / Design
+
+- 遵守 site-design-guide（https://github.com/w22116972/site-design-guide）的 DESIGN.md 與 VISUALIZATION.md，目前採用 v1.0.0。
+- 樣式只用 tokens 變數，不寫死色碼。`--k-*` 是對應到共用語意角色的別名（`cp`=control 藍、`store`=state 紫、`node`=node 綠、`net`=network 橘、`ext`=external 灰、`fail`=failure 紅）。Mermaid classDef 用 Material 色：`cp fill:#d2e3fc,stroke:#1a73e8`、`store fill:#f3e5f5,stroke:#8e24aa`、`node fill:#ceead6,stroke:#188038`、`net fill:#fedfc8,stroke:#e8710a`、`ext fill:#e8eaed,stroke:#5f6368`、`fail fill:#fad2cf,stroke:#d93025`，文字色一律 `color:#202124`。
+- 圖表工具依 VISUALIZATION.md §1，以學習效果選擇：關係、時序、狀態用 Mermaid；數值用 Chart.js；互動機制用 D3；精確示意圖用手寫 SVG。
+- `src/styles/tokens.css` 和 `src/styles/starlight.css` 是從 site-design-guide 複製來的，不要直接修改。

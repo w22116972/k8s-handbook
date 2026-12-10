@@ -45,9 +45,9 @@ flowchart LR
   st -->|PATCH pods/status| api
   nl[Node status + Lease]:::node -->|Lease renew 10s<br/>status 10s / report 5m| api
   ev[Eviction manager]:::node --> pw
-  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
-  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
-  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
+  classDef cp fill:#d2e3fc,stroke:#1a73e8,color:#202124
+  classDef node fill:#ceead6,stroke:#188038,color:#202124
+  classDef ext fill:#e8eaed,stroke:#5f6368,color:#202124
 ```
 
 | 子系統           | 職責                                                                 |
@@ -194,9 +194,9 @@ flowchart TB
   still -- yes --> rank[Rank Pods:<br/>1 usage > requests?<br/>2 Pod priority<br/>3 usage relative to requests]:::node
   rank --> evict[Evict one Pod<br/>phase Failed, reason Evicted]:::fail
   evict --> obs
-  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
-  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
-  classDef fail fill:#fee2e2,stroke:#dc2626,color:#0f172a
+  classDef cp fill:#d2e3fc,stroke:#1a73e8,color:#202124
+  classDef node fill:#ceead6,stroke:#188038,color:#202124
+  classDef fail fill:#fad2cf,stroke:#d93025,color:#202124
 ```
 
 - v1.37 Linux 預設 hard thresholds：`memory.available<100Mi`、`nodefs.available<10%`、`nodefs.inodesFree<5%`、`imagefs.available<15%`、`imagefs.inodesFree<5%`。

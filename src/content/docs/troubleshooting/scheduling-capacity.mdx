@@ -22,11 +22,11 @@ flowchart TB
   m --> r3["node affinity or selector,<br/>pod anti-affinity"]:::node
   m --> r4["topology spread constraints"]:::node
   m --> r5["PersistentVolume node affinity,<br/>unbound PVC"]:::store
-  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
-  classDef store fill:#ede9fe,stroke:#7c3aed,color:#0f172a
-  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
-  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
-  classDef fail fill:#fee2e2,stroke:#dc2626,color:#0f172a
+  classDef cp fill:#d2e3fc,stroke:#1a73e8,color:#202124
+  classDef store fill:#f3e5f5,stroke:#8e24aa,color:#202124
+  classDef node fill:#ceead6,stroke:#188038,color:#202124
+  classDef ext fill:#e8eaed,stroke:#5f6368,color:#202124
+  classDef fail fill:#fad2cf,stroke:#d93025,color:#202124
 ```
 
 v1.37 的原因字串來自各 filter plugin，例如 `Insufficient cpu`（NodeResourcesFit）、`node(s) had untolerated taint(s)`（TaintToleration）、`node(s) didn't match Pod's node affinity/selector`（NodeAffinity）、`node(s) didn't match pod anti-affinity rules`（InterPodAffinity）、`node(s) didn't match pod topology spread constraints`（PodTopologySpread）、`node(s) were unschedulable`（NodeUnschedulable，即被 cordon）。

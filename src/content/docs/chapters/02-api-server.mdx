@@ -42,9 +42,9 @@ flowchart LR
   reg -->|gRPC Txn| etcd[(etcd)]:::store
   reg --> wc[(Watch cache)]:::store
   etcd -. watch .-> wc
-  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
-  classDef store fill:#ede9fe,stroke:#7c3aed,color:#0f172a
-  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
+  classDef cp fill:#d2e3fc,stroke:#1a73e8,color:#202124
+  classDef store fill:#f3e5f5,stroke:#8e24aa,color:#202124
+  classDef ext fill:#e8eaed,stroke:#5f6368,color:#202124
 ```
 
 上圖是**簡化的順序**；實作上 audit 在 authentication 後開始記錄，APF 位於 authentication 之後、authorization 之前（APF 需要知道 user 身份才能分類，詳見 handler chain `staging/src/k8s.io/apiserver/pkg/server/config.go` 的 `DefaultBuildHandlerChain`）。讀取 request（GET/LIST/WATCH）不經過 admission。
@@ -95,9 +95,9 @@ flowchart TB
   v3 --> ok{All allowed?}
   ok -- yes --> store[(Persist to etcd)]:::store
   ok -- no --> deny[Request denied]:::fail
-  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
-  classDef store fill:#ede9fe,stroke:#7c3aed,color:#0f172a
-  classDef fail fill:#fee2e2,stroke:#dc2626,color:#0f172a
+  classDef cp fill:#d2e3fc,stroke:#1a73e8,color:#202124
+  classDef store fill:#f3e5f5,stroke:#8e24aa,color:#202124
+  classDef fail fill:#fad2cf,stroke:#d93025,color:#202124
 ```
 
 為什麼 **mutating 在前、validating 在後**？因為 validating 必須看到「最終要寫入的物件」；如果 validating 先執行，之後的 mutation 可能讓物件違反政策。Mutating webhooks 依序呼叫，`reinvocationPolicy: IfNeeded` 允許在後續 mutation 改變物件時再呼叫一次；validating webhooks 則**平行呼叫**。
@@ -210,9 +210,9 @@ flowchart LR
   store --> l[LIST rv=0 / consistent LIST<br/>from cache]:::ext
   ring --> w1[WATCH client 1]:::ext
   ring --> w2[WATCH client 2..N<br/>kubelets, controllers]:::ext
-  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
-  classDef store fill:#ede9fe,stroke:#7c3aed,color:#0f172a
-  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
+  classDef cp fill:#d2e3fc,stroke:#1a73e8,color:#202124
+  classDef store fill:#f3e5f5,stroke:#8e24aa,color:#202124
+  classDef ext fill:#e8eaed,stroke:#5f6368,color:#202124
 ```
 
 - 每個 API Server、每種 resource 對 etcd 只開**一條** watch，再 fan-out 給所有 client — 這是 5,000 個 kubelet 能同時 watch Pod 的關鍵。
@@ -234,10 +234,10 @@ flowchart LR
   q --> seats[Concurrency seats<br/>share of total server limit]:::cp
   q -- queues full / timeout --> r429[429 + Retry-After]:::fail
   fs --> ex[exempt: system:masters<br/>health checks]:::node
-  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
-  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
-  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
-  classDef fail fill:#fee2e2,stroke:#dc2626,color:#0f172a
+  classDef cp fill:#d2e3fc,stroke:#1a73e8,color:#202124
+  classDef node fill:#ceead6,stroke:#188038,color:#202124
+  classDef ext fill:#e8eaed,stroke:#5f6368,color:#202124
+  classDef fail fill:#fad2cf,stroke:#d93025,color:#202124
 ```
 
 - 總併發上限仍來自 `--max-requests-inflight` + `--max-mutating-requests-inflight`（預設 400 + 200），APF 啟用時兩者相加後**依 priority level 的 nominal shares 分配**。

@@ -26,9 +26,9 @@ flowchart TB
   w -- "exit 137, OOMKilled" --> o["OOMKilled<br/>cgroup memory.max"]:::fail
   w -- "latency, low avg CPU" --> t["CPU throttling<br/>cgroup cpu.max"]:::node
   w -- "too many open files" --> f["FD exhaustion<br/>rlimit or inotify"]:::fail
-  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
-  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
-  classDef fail fill:#fee2e2,stroke:#dc2626,color:#0f172a
+  classDef node fill:#ceead6,stroke:#188038,color:#202124
+  classDef ext fill:#e8eaed,stroke:#5f6368,color:#202124
+  classDef fail fill:#fad2cf,stroke:#d93025,color:#202124
 ```
 
 Node `Ready` 的三種值各自指向不同的元件：`Unknown` 表示 control plane 聽不到 kubelet，`False` 表示 kubelet 活著但回報問題，`True` 加上 pressure condition 表示 kubelet 正在因為資源壓力採取行動。見 [Ch.16 Reading Node status](/k8s-handbook/chapters/16-troubleshooting/#reading-node-status)。

@@ -59,10 +59,10 @@ flowchart TB
   kubelet -->|"capacity nvidia.com/gpu,<br/>labels from GFD"| api
   sched["kube-scheduler"]:::cp -. watch .-> api
   kubelet -->|"Allocate → device specs"| rt
-  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
-  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
-  classDef net fill:#ffedd5,stroke:#ea580c,color:#0f172a
-  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
+  classDef cp fill:#d2e3fc,stroke:#1a73e8,color:#202124
+  classDef node fill:#ceead6,stroke:#188038,color:#202124
+  classDef net fill:#fedfc8,stroke:#e8710a,color:#202124
+  classDef ext fill:#e8eaed,stroke:#5f6368,color:#202124
 ```
 
 這張圖有兩個不同的控制迴圈：**管理叢集**透過 BMC 管理實體機器的生命週期；**工作叢集**內，GPU Operator 管理 node 上的軟體堆疊，device plugin 把結果回報給 kubelet。兩者唯一的交集是「node 加入叢集」這一刻。

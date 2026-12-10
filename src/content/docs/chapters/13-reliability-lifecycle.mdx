@@ -59,10 +59,10 @@ flowchart TB
   e1 <-->|"Raft peer :2380"| e2
   e2 <-->|"Raft peer :2380"| e3
   e1 <-->|"Raft peer :2380"| e3
-  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
-  classDef store fill:#ede9fe,stroke:#7c3aed,color:#0f172a
-  classDef net fill:#ffedd5,stroke:#ea580c,color:#0f172a
-  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
+  classDef cp fill:#d2e3fc,stroke:#1a73e8,color:#202124
+  classDef store fill:#f3e5f5,stroke:#8e24aa,color:#202124
+  classDef net fill:#fedfc8,stroke:#e8710a,color:#202124
+  classDef ext fill:#e8eaed,stroke:#5f6368,color:#202124
 ```
 
 - **API server 是 active-active**：每個副本都能處理請求，因為狀態都在 etcd，API server 本身（除了 watch cache）是無狀態的。
@@ -226,9 +226,9 @@ flowchart LR
   etcdca --> aec["apiserver-etcd-client"]:::cp
   fpca --> fpc["front-proxy-client<br/>(aggregated APIs)"]:::cp
   sa --> tokens["ServiceAccount tokens<br/>(JWT signatures)"]:::node
-  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
-  classDef store fill:#ede9fe,stroke:#7c3aed,color:#0f172a
-  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
+  classDef cp fill:#d2e3fc,stroke:#1a73e8,color:#202124
+  classDef store fill:#f3e5f5,stroke:#8e24aa,color:#202124
+  classDef node fill:#ceead6,stroke:#188038,color:#202124
 ```
 
 讀這張圖：Kubernetes 用**多個獨立的信任根**，每個只負責一種關係。

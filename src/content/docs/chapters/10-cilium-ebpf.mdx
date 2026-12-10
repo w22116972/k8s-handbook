@@ -50,10 +50,10 @@ flowchart LR
   agent -->|"compile + load programs,<br/>update maps"| kernel["Linux kernel<br/>eBPF programs + BPF maps"]:::net
   hubble["Hubble server<br/>(inside agent)"]:::node -. "perf ring events" .-> kernel
   relay["hubble-relay"]:::ext -->|gRPC| hubble
-  classDef cp fill:#dbeafe,stroke:#2563eb,color:#0f172a
-  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
-  classDef net fill:#ffedd5,stroke:#ea580c,color:#0f172a
-  classDef ext fill:#f1f5f9,stroke:#64748b,color:#0f172a
+  classDef cp fill:#d2e3fc,stroke:#1a73e8,color:#202124
+  classDef node fill:#ceead6,stroke:#188038,color:#202124
+  classDef net fill:#fedfc8,stroke:#e8710a,color:#202124
+  classDef ext fill:#e8eaed,stroke:#5f6368,color:#202124
 ```
 
 | 元件                      | 位置               | 職責                                                                                          | 在封包路徑上？                     |
@@ -106,8 +106,8 @@ flowchart LR
   pod -->|"connect / sendmsg"| sock["cgroup socket hooks<br/>socket-LB"]:::net
   sock --> egress["tc ingress on host-side veth<br/>(from Pod: bpf_lxc)"]:::net
   egress --> tcout["tc egress<br/>physical device"]:::net
-  classDef net fill:#ffedd5,stroke:#ea580c,color:#0f172a
-  classDef node fill:#dcfce7,stroke:#16a34a,color:#0f172a
+  classDef net fill:#fedfc8,stroke:#e8710a,color:#202124
+  classDef node fill:#ceead6,stroke:#188038,color:#202124
 ```
 
 | Hook                    | 位置                                             | 能看到什麼                  | Cilium 的用途                                                                |
